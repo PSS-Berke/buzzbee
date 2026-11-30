@@ -13,3 +13,17 @@ export const SAMPLE_RESERVATION: ReservationPayload = {
   source: 'product-page',
   location: 'elmhurst',
 };
+
+/** A booking from /senior-booking, for previewing the Senior Booking emails. */
+export const SAMPLE_SENIOR_RESERVATION: ReservationPayload = {
+  ...SAMPLE_RESERVATION,
+  mattresses: ['Nod', 'Dream'],
+  notes: 'Bringing my daughter.',
+  source: 'senior-booking',
+};
+
+/** A booking from /sale-booking, for previewing the Sale Booking emails. */
+export const SAMPLE_SALE_RESERVATION: ReservationPayload = {
+  ...SAMPLE_RESERVATION,
+  source: 'sale-booking',
+};
