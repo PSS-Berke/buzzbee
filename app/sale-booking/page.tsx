@@ -15,11 +15,11 @@ export default function SaleBookingPage() {
           <span className="text-gold">30% off</span> every showroom bed.
         </>
       }
-      intro="Through December 31. Book a private visit to our Elmhurst showroom and try every bed before you choose."
+      intro="Through December 31, plus an extra 10% off every Wednesday and Saturday. Book a private visit to our Elmhurst showroom and try every bed before you choose."
       highlights={[
         { value: '30%', label: 'off every showroom bed' },
         { value: 'Dec 31', label: 'last day of the sale' },
-        { value: 'Free', label: 'visit, no obligation' },
+        { value: '+10%', label: 'extra off Wednesdays and Saturdays' },
       ]}
       formTitle="Book your sale visit"
       formNote="Takes about a minute. Pick your time and it's confirmed."
@@ -35,14 +35,14 @@ export default function SaleBookingPage() {
         },
         {
           title: 'Sale prices at the visit',
-          body: 'Every showroom bed is 30% off through December 31, whether you order that day or later in the month.',
+          body: 'Every showroom bed is 30% off through December 31. Visit on a Wednesday or Saturday and take an extra 10% off the sale price.',
         },
         {
           title: 'Sleep on it at home',
           body: 'Every bed comes with a 100-night home trial and a 10-year warranty.',
         },
       ]}
-      finePrint="Applies to showroom beds. Studio Go is not included. Sale ends December 31, 2026."
+      finePrint="Applies to showroom beds. Studio Go is not included. The extra 10% comes off the sale price on Wednesdays and Saturdays. Sale ends December 31, 2026."
     />
   );
 }
