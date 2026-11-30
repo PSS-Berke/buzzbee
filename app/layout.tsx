@@ -9,6 +9,7 @@ import { CartProvider } from "@/contexts/CartContext";
 import CartDrawer from "@/components/cart/CartDrawer";
 import ScrollToTop from "@/components/layout/ScrollToTop";
 import { Analytics } from "@vercel/analytics/next";
+import AttributionCapture from "@/components/analytics/AttributionCapture";
 
 // Meta Pixel for the "Busby Website" dataset (My Busby business in Events Manager).
 const META_PIXEL_ID = "1824635118812873";
@@ -161,6 +162,7 @@ export default function RootLayout({
           <CartDrawer />
         </CartProvider>
         <Analytics />
+        <AttributionCapture />
       </body>
     </html>
   );

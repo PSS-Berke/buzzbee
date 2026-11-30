@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { readAttribution } from '@/lib/attribution';
 import Link from 'next/link';
 import { ArrowRight, Check } from 'lucide-react';
 import { addDays, bookingDateError, formatSlot, showroomToday } from '@/lib/slots';
@@ -253,6 +254,7 @@ function Picker() {
           mattresses: [],
           notes: '',
           gclid: gclidRef.current,
+          attribution: readAttribution(),
           bb_check: data.get('bb_check')?.toString() || '',
           source: SOURCE_IN_PERSON,
         }),

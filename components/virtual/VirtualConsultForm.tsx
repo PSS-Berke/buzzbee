@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import { readAttribution } from '@/lib/attribution';
 import { Loader2 } from 'lucide-react';
 import { SOURCE_VIRTUAL_NATIONAL } from '@/lib/consult';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
@@ -210,6 +211,7 @@ export default function VirtualConsultForm() {
       bb_check: data.get('bb_check')?.toString() || '',
       source: SOURCE_VIRTUAL_NATIONAL,
       gclid: gclidRef.current,
+      attribution: readAttribution(),
     };
 
     try {

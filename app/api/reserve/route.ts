@@ -6,6 +6,7 @@ import { sendAdminReservationEmail, sendUserReservationEmail } from '@/lib/email
 import { bookingDateError, isValidSlot } from '@/lib/slots';
 import { isOpenSlot } from '@/lib/availability';
 import { getClientIp, rateLimit } from '@/lib/rate-limit';
+import { describeAttribution, sanitizeAttribution } from '@/lib/attribution';
 
 export const runtime = 'nodejs';
 
@@ -30,6 +31,7 @@ interface ReservePayload {
   source?: string;
   preferredTime?: string; // free-text "when works for you" on request-a-visit
   gclid?: string; // Google Ads click id, for per-lead attribution
+  attribution?: unknown; // first and latest touch (lib/attribution.ts); cleaned below
   bb_check?: string; // honeypot
 }
 
@@ -132,8 +134,18 @@ export async function POST(req: NextRequest) {
   // Stash the Google Ads click id alongside the notes. The reservations table
   // has a fixed column set, so folding it in here gives us per-lead attribution
   // (which campaign / keyword produced this booking) without a schema migration.
+  // Where the visitor came from (ad, search, link), captured on arrival by
+  // AttributionCapture and sent by every booking form. The click id falls back
+  // to the one remembered site-wide, so a visitor who landed from an ad and
+  // booked on another page still carries it.
+  const cleanAttribution = sanitizeAttribution(payload.attribution);
+  const cameFrom = describeAttribution(cleanAttribution);
   const cleanNotes = notes?.trim() || '';
-  const cleanGclid = gclid?.trim().slice(0, 200) || '';
+  const cleanGclid =
+    (gclid?.trim() || cleanAttribution?.last?.gclid || cleanAttribution?.first?.gclid || '').slice(
+      0,
+      200
+    );
   const cleanPreferred = preferredTime?.trim().slice(0, 300) || '';
   const notesParts = [
     cleanPreferred ? `Prefers: ${cleanPreferred}` : '',
@@ -141,6 +153,11 @@ export async function POST(req: NextRequest) {
     cleanGclid ? `[gclid: ${cleanGclid}]` : '',
   ].filter(Boolean);
   const notesWithAttribution = notesParts.join('\n\n');
+  // The saved booking keeps the source in its notes (fixed column set, no
+  // migration); the team email shows it in its own "Came from" row instead.
+  const notesToSave = [notesWithAttribution, cameFrom ? `[came from: ${cameFrom.oneLine}]` : '']
+    .filter(Boolean)
+    .join('\n\n');
 
   const record = {
     name: name.trim(),
@@ -149,7 +166,7 @@ export async function POST(req: NextRequest) {
     preferred_date: date,
     time_slot: timeSlot,
     mattresses: mattresses ?? [],
-    notes: notesWithAttribution || null,
+    notes: notesToSave || null,
     source: source || 'reserve-elmhurst',
     location: elmhurstStore.slug,
   };
@@ -191,7 +208,11 @@ export async function POST(req: NextRequest) {
   // Both sends are independent and non-fatal — run them concurrently so the
   // booking response waits on the slower one, not the sum.
   await Promise.all([
-    sendAdminReservationEmail(record).catch((err) =>
+    sendAdminReservationEmail({
+      ...record,
+      notes: notesWithAttribution || null,
+      came_from: cameFrom?.lines,
+    }).catch((err) =>
       console.error('[reserve] admin notification failed', err)
     ),
     emailRl.allowed
