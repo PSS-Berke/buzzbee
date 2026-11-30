@@ -518,6 +518,8 @@ export interface ReservationPayload {
   notes: string | null;
   source: string;
   location: string;
+  /** Where the visitor came from (team email only), from describeAttribution. */
+  came_from?: string[];
 }
 
 function formatPreferredDate(input: string | null): { full: string; short: string } | null {
@@ -1348,6 +1350,12 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
   }
   rows.push(['Location', escapeHtml(store.name)]);
   rows.push(['Source', escapeHtml(payload.source)]);
+  rows.push([
+    'Came from',
+    payload.came_from?.length
+      ? payload.came_from.map(escapeHtml).join('<br />')
+      : 'Not recorded',
+  ]);
 
   const rowsHtml = rows
     .map(
@@ -1403,6 +1411,7 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
     payload.notes ? `Notes:      ${payload.notes}` : '',
     `Location:   ${store.name}`,
     `Source:     ${payload.source}`,
+    `Came from:  ${payload.came_from?.length ? payload.came_from.join('\n            ') : 'Not recorded'}`,
     '',
     `Reply to this email to reach ${payload.name} directly.`,
   ]

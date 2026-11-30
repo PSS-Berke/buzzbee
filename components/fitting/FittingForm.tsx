@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useEffect, useRef, useState } from 'react';
+import { readAttribution } from '@/lib/attribution';
 import { Loader2 } from 'lucide-react';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
 import { useAvailability } from '@/hooks/useAvailability';
@@ -90,6 +91,7 @@ export default function FittingForm() {
       bb_check: data.get('bb_check')?.toString() || '',
       source: 'book-a-fitting',
       gclid: gclidRef.current,
+      attribution: readAttribution(),
     };
 
     try {

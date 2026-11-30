@@ -1,6 +1,7 @@
 'use client';
 
 import { FormEvent, useEffect, useRef, useState } from 'react';
+import { readAttribution } from '@/lib/attribution';
 import { Check, Store, Video } from 'lucide-react';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
 import { openSlotsForDate } from '@/lib/availability';
@@ -171,6 +172,7 @@ export default function ReserveForm() {
       email,
       phone,
       gclid: gclidRef.current,
+      attribution: readAttribution(),
       date,
       timeSlot: slot,
       mattresses: toTry,
