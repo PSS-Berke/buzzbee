@@ -538,6 +538,11 @@ const JOIN_HELP =
 /** The Busby mailbox that owns the Teams meetings (see lib/teams.ts). */
 const MEETING_MAILBOX = () => process.env.MS_MEETING_MAILBOX?.trim() || 'kiosk@mybusby.com';
 
+/** Automatic links are Teams; a link made by hand (e.g. Google Meet) has no lobby note. */
+function isTeamsLink(url: string): boolean {
+  return /^https:\/\/teams\.microsoft\.com\//.test(url);
+}
+
 /** Primary pill button, the same style as the reminder emails' main action. */
 function primaryButton(href: string, label: string): string {
   return `<td class="btn" align="center" style="border-radius:999px;background:#203552;mso-padding-alt:14px 28px;">
@@ -1537,7 +1542,11 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
       ? ([
           [
             'Join link',
-            `<a href="${escapeHtml(joinUrl)}" style="color:#203552;">Join the video call</a><br/><span style="font-size:13px;color:#8a8174;">Host: join signed in as ${escapeHtml(MEETING_MAILBOX())} so you can let the customer in from the lobby. It's on that calendar too.</span>`,
+            `<a href="${escapeHtml(joinUrl)}" style="color:#203552;">Join the video call</a>${
+              isTeamsLink(joinUrl)
+                ? `<br/><span style="font-size:13px;color:#8a8174;">Host: join signed in as ${escapeHtml(MEETING_MAILBOX())} so you can let the customer in from the lobby. It's on that calendar too.</span>`
+                : ''
+            }`,
           ],
         ] as Array<[string, string]>)
       : []),
@@ -1630,7 +1639,9 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
             : 'In-person fitting'
     }`,
     joinUrl ? `Join link:  ${joinUrl}` : '',
-    joinUrl ? `Host:       join signed in as ${MEETING_MAILBOX()} to let the customer in` : '',
+    joinUrl && isTeamsLink(joinUrl)
+      ? `Host:       join signed in as ${MEETING_MAILBOX()} to let the customer in`
+      : '',
     `When:       ${whenText}`,
     `Name:       ${payload.name}`,
     `Email:      ${payload.email}`,
