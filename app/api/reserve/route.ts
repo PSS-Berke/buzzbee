@@ -1,12 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { canonicalizeEmail, isValidEmail, normalizePhone } from '@/lib/submissions';
 import { elmhurstStore } from '@/data/store';
-import { insertReservation, SlotTakenError } from '@/lib/db';
+import { insertReservation, setReservationMeeting, SlotTakenError } from '@/lib/db';
 import { sendAdminReservationEmail, sendUserReservationEmail } from '@/lib/email';
 import { bookingDateError, isValidSlot } from '@/lib/slots';
 import { isOpenSlot } from '@/lib/availability';
 import { getClientIp, rateLimit } from '@/lib/rate-limit';
 import { describeAttribution, sanitizeAttribution } from '@/lib/attribution';
+import { isVirtualSource } from '@/lib/consult';
+import { createVideoMeeting } from '@/lib/teams';
 
 export const runtime = 'nodejs';
 
@@ -171,8 +173,9 @@ export async function POST(req: NextRequest) {
     location: elmhurstStore.slug,
   };
 
+  let reservationId: number;
   try {
-    await insertReservation(record);
+    reservationId = await insertReservation(record);
   } catch (err) {
     if (err instanceof SlotTakenError) {
       return NextResponse.json(
@@ -193,6 +196,35 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // Video bookings get a Teams meeting on the Busby calendar, and the link goes
+  // into the emails below. Any failure here is logged and the booking carries on
+  // without a link: the team alert then says to send one by hand, as before.
+  let meetingUrl: string | null = null;
+  if (isVirtualSource(record.source)) {
+    try {
+      const meeting = await createVideoMeeting({
+        name: record.name,
+        email: record.email,
+        phone: record.phone,
+        date: record.preferred_date,
+        timeSlot: record.time_slot,
+        mattresses: record.mattresses,
+        // The kiosk calendar gets what the customer wrote, not the ad attribution.
+        notes: notesWithAttribution || null,
+      });
+      if (meeting) {
+        meetingUrl = meeting.joinUrl;
+        await setReservationMeeting(reservationId, meeting.joinUrl, meeting.eventId).catch((err) =>
+          // The emails still carry the link; only the reminders will lack it.
+          console.error('[reserve] could not save meeting link', err)
+        );
+      }
+    } catch (err) {
+      console.error('[reserve] Teams meeting failed; team must send a link by hand', err);
+    }
+  }
+  const emailPayload = { ...record, meeting_url: meetingUrl };
+
   // Per-recipient cap on the CUSTOMER confirmation, applied only AFTER a
   // successful booking — so slot-taken/failed retries never burn a real
   // customer's daily allowance, and the booking is never blocked. Over the cap
@@ -209,14 +241,14 @@ export async function POST(req: NextRequest) {
   // booking response waits on the slower one, not the sum.
   await Promise.all([
     sendAdminReservationEmail({
-      ...record,
+      ...emailPayload,
       notes: notesWithAttribution || null,
       came_from: cameFrom?.lines,
     }).catch((err) =>
       console.error('[reserve] admin notification failed', err)
     ),
     emailRl.allowed
-      ? sendUserReservationEmail(record).catch((err) =>
+      ? sendUserReservationEmail(emailPayload).catch((err) =>
           console.error('[reserve] user email failed', err)
         )
       : Promise.resolve(),

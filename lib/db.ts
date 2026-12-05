@@ -104,15 +104,19 @@ export class SlotTakenError extends Error {
   }
 }
 
-export async function insertReservation(input: ReservationInput): Promise<void> {
+/** Inserts the booking and returns its id. */
+export async function insertReservation(input: ReservationInput): Promise<number> {
   try {
-    await sql()`
+    const rows = (await sql()`
       insert into reservations
         (name, email, phone, preferred_date, time_slot, mattresses, notes, source, location)
       values
         (${input.name}, ${input.email}, ${input.phone}, ${input.preferred_date},
          ${input.time_slot}, ${input.mattresses}, ${input.notes}, ${input.source}, ${input.location})
-    `;
+      returning id
+    `) as Array<{ id: number | string }>;
+    // bigserial comes back from the driver as a string.
+    return Number(rows[0].id);
   } catch (err: unknown) {
     // Postgres unique-violation code = 23505. The only unique index on this table
     // is reservations_date_slot_uniq, so any 23505 here is the slot-taken case.
@@ -121,6 +125,19 @@ export async function insertReservation(input: ReservationInput): Promise<void> 
     }
     throw err;
   }
+}
+
+/** Store the Teams meeting created for a video booking. */
+export async function setReservationMeeting(
+  id: number,
+  meetingUrl: string,
+  meetingEventId: string
+): Promise<void> {
+  await sql()`
+    update reservations
+       set meeting_url = ${meetingUrl}, meeting_event_id = ${meetingEventId}
+     where id = ${id}
+  `;
 }
 
 export async function getBookedSlots(date: string): Promise<string[]> {
@@ -144,6 +161,8 @@ export interface ReminderClaim {
   notes: string | null;
   source: string;
   location: string;
+  /** Teams join link, for video bookings created with automatic links on. */
+  meeting_url: string | null;
 }
 
 /**
@@ -170,7 +189,7 @@ export async function claimRemindersForDate(date: string): Promise<ReminderClaim
        and reminder_sent_at is null
     returning id, name, email, phone,
               to_char(preferred_date, 'YYYY-MM-DD') as preferred_date,
-              time_slot, mattresses, notes, source, location
+              time_slot, mattresses, notes, source, location, meeting_url
   `) as ReminderClaim[];
 }
 
@@ -212,7 +231,7 @@ export async function claimStartingSoon(
              between now() and now() + make_interval(mins => ${windowMinutes})
     returning id, name, email, phone,
               to_char(preferred_date, 'YYYY-MM-DD') as preferred_date,
-              time_slot, mattresses, notes, source, location
+              time_slot, mattresses, notes, source, location, meeting_url
   `) as ReminderClaim[];
 }
 

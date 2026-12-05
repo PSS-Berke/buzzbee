@@ -520,6 +520,31 @@ export interface ReservationPayload {
   location: string;
   /** Where the visitor came from (team email only), from describeAttribution. */
   came_from?: string[];
+  /** Teams join link, when the booking is a video call and one was created. */
+  meeting_url?: string | null;
+}
+
+/** The join link for a video booking, or null (in-person, or link not made). */
+function joinUrlFor(payload: ReservationPayload): string | null {
+  return isVirtualSource(payload.source) && payload.meeting_url ? payload.meeting_url : null;
+}
+
+// Teams and Meet both join in a desktop browser but send phones and tablets to
+// their app. Say so up front so nobody is surprised by an install screen a minute
+// before the call. Worded to fit either, since a link can be made by hand.
+const JOIN_HELP =
+  'On a computer it opens in your web browser. On a phone or tablet, you may be asked to install a free app first, so give yourself a few minutes.';
+
+/** The Busby mailbox that owns the Teams meetings (see lib/teams.ts). */
+const MEETING_MAILBOX = () => process.env.MS_MEETING_MAILBOX?.trim() || 'kiosk@mybusby.com';
+
+/** Primary pill button, the same style as the reminder emails' main action. */
+function primaryButton(href: string, label: string): string {
+  return `<td class="btn" align="center" style="border-radius:999px;background:#203552;mso-padding-alt:14px 28px;">
+                    <a href="${escapeHtml(href)}" target="_blank" rel="noopener" style="display:inline-block;padding:14px 28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;font-weight:600;color:#faf8f5;text-decoration:none;border-radius:999px;">
+                      ${escapeHtml(label)}
+                    </a>
+                  </td>`;
 }
 
 function formatPreferredDate(input: string | null): { full: string; short: string } | null {
@@ -549,11 +574,13 @@ function calendarEventFor(payload: ReservationPayload): CalendarEvent | null {
   // Same calendar block either way, but a video call must not put the showroom
   // address in the location field: the invitee would drive to Elmhurst.
   if (isVirtualSource(payload.source)) {
+    const joinUrl = joinUrlFor(payload);
     return {
       title: 'Busby video consultation',
-      description:
-        'Your join link arrives by email before the call. Reply to your confirmation email to change anything.',
-      location: 'Video call',
+      description: joinUrl
+        ? `Join the call: ${joinUrl}\n\n${JOIN_HELP}\n\nReply to your confirmation email to change anything.`
+        : 'Your join link arrives by email before the call. Reply to your confirmation email to change anything.',
+      location: joinUrl ?? 'Video call',
       date: payload.preferred_date,
       timeSlot: payload.time_slot,
     };
@@ -579,6 +606,7 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
   // the email — the date pill, the calendar attachment, the reply-to-us line —
   // is identical, so only the location block and the wording change.
   const virtual = isVirtualSource(payload.source);
+  const joinUrl = joinUrlFor(payload);
   const date = formatPreferredDate(payload.preferred_date);
   const slotPretty = payload.time_slot ? formatSlot(payload.time_slot) : null;
   const calEvent = calendarEventFor(payload);
@@ -783,7 +811,10 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
                       <tr>
                         <td style="padding:6px 0 0 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#203552;font-size:16px;line-height:1.5;">
                           ${
-                            virtual
+                            joinUrl
+                              ? `<a href="${escapeHtml(joinUrl)}" target="_blank" rel="noopener" style="color:#203552;font-weight:600;text-decoration:none;border-bottom:1px solid #F3A51D;">Join the video call</a><br/>
+                          <span style="color:#5a6577;font-size:14px;">This link is yours to keep. ${escapeHtml(JOIN_HELP)}</span>`
+                              : virtual
                               ? `Rob will email you a link before your call. It opens in your browser, so there is nothing to download.`
                               : `${escapeHtml(store.address.street)}<br/>
                           ${escapeHtml(store.address.city)}, ${escapeHtml(store.address.state)} ${escapeHtml(store.address.zip)}<br/>
@@ -822,11 +853,17 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
             <td class="px" style="padding:24px 40px 0 40px;">
               <table role="presentation" cellpadding="0" cellspacing="0" border="0" class="btn-row">
                 <tr>
-                  <td class="btn" align="center" style="border-radius:999px;border:1.5px solid #203552;mso-padding-alt:13px 28px;">
+                  ${
+                    joinUrl
+                      ? primaryButton(joinUrl, 'Join the video call')
+                      : virtual
+                      ? ''
+                      : `<td class="btn" align="center" style="border-radius:999px;border:1.5px solid #203552;mso-padding-alt:13px 28px;">
                     <a href="${store.mapsLink}" target="_blank" rel="noopener" style="display:inline-block;padding:12px 26px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px;font-weight:600;color:#203552;text-decoration:none;border-radius:999px;">
                       Get directions
                     </a>
-                  </td>
+                  </td>`
+                  }
                 </tr>
               </table>
             </td>
@@ -849,7 +886,7 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
           <tr>
             <td class="px" style="padding:20px 40px 40px 40px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:1.6;color:#8a8174;">
               ${escapeHtml(store.name)} · ${escapeHtml(addressText)}<br/>
-              You're receiving this because you reserved a visit at mybusby.com.
+              You're receiving this because you ${virtual ? 'booked a video call' : 'reserved a visit'} at mybusby.com.
             </td>
           </tr>
         </table>
@@ -882,7 +919,9 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
         ]
       : []),
     '',
-    ...(virtual
+    ...(joinUrl
+      ? ['HOW TO JOIN', `Join the video call: ${joinUrl}`, JOIN_HELP]
+      : virtual
       ? [
           'HOW TO JOIN',
           'Rob will email you a link before your call. It opens in your browser,',
@@ -919,7 +958,7 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
     '',
     '---',
     `${store.name} · ${addressText}`,
-    `You're receiving this because you reserved a visit at mybusby.com.`,
+    `You're receiving this because you ${virtual ? 'booked a video call' : 'reserved a visit'} at mybusby.com.`,
   ]
     .filter((line) => line !== '')
     .join('\n');
@@ -951,7 +990,9 @@ export async function sendUserReservationEmail(payload: ReservationPayload): Pro
         ? {
             attachments: [
               {
-                filename: 'busby-showroom-visit.ics',
+                filename: isVirtualSource(payload.source)
+                  ? 'busby-video-call.ics'
+                  : 'busby-showroom-visit.ics',
                 content: Buffer.from(ics, 'utf8').toString('base64'),
                 contentType: 'text/calendar; charset=utf-8; method=PUBLISH',
               },
@@ -972,8 +1013,14 @@ export function renderUserReminderEmail(payload: ReservationPayload): {
   const slotPretty = payload.time_slot ? formatSlot(payload.time_slot) : null;
   // First name only — a reminder should read like a note, not a form letter.
   const firstName = payload.name.trim().split(/\s+/)[0] || payload.name;
+  // A video booking must not get the showroom address: the customer would drive
+  // to Elmhurst. It gets the join link instead, or a pointer to the team.
+  const virtual = isVirtualSource(payload.source);
+  const joinUrl = joinUrlFor(payload);
 
-  const preheader = slotPretty
+  const preheader = virtual
+    ? `Your Busby video call is today${slotPretty ? ` at ${slotPretty}` : ''}.${joinUrl ? ' Your join link is inside.' : ''}`
+    : slotPretty
     ? `Your Busby visit is today at ${slotPretty}. ${store.address.street}, ${store.address.city}.`
     : `Your Busby visit is today. ${store.address.street}, ${store.address.city}.`;
 
@@ -1012,7 +1059,7 @@ export function renderUserReminderEmail(payload: ReservationPayload): {
 <meta name="x-apple-disable-message-reformatting" />
 <meta name="color-scheme" content="light only" />
 <meta name="supported-color-schemes" content="light only" />
-<title>Your Busby visit is today</title>
+<title>${virtual ? 'Your Busby video call is today' : 'Your Busby visit is today'}</title>
 <style>
   :root { color-scheme: light only; supported-color-schemes: light only; }
   @media only screen and (max-width: 600px) {
@@ -1054,7 +1101,9 @@ export function renderUserReminderEmail(payload: ReservationPayload): {
           <tr>
             <td class="px" style="padding:24px 40px 0 40px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#3a4a64;font-size:16px;line-height:1.65;">
               ${
-                slotPretty
+                virtual
+                  ? `Just a note that your video call with us is today${slotPretty ? ` at <strong style="color:#203552;">${escapeHtml(slotPretty)}</strong>` : ''} (Central time). No need to come in — we'll talk over video.`
+                  : slotPretty
                   ? `Just a note that we're expecting you at <strong style="color:#203552;">${escapeHtml(slotPretty)}</strong> in Elmhurst. Wear something you can lie down in — the only way to know a mattress is to spend ten minutes on it.`
                   : `Just a note that we're expecting you in Elmhurst today. Wear something you can lie down in — the only way to know a mattress is to spend ten minutes on it.`
               }
@@ -1067,12 +1116,19 @@ export function renderUserReminderEmail(payload: ReservationPayload): {
                   <td style="padding:28px 28px 24px 28px;">
                     <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
                       <tr>
-                        <td style="font-family:Georgia,'Times New Roman',serif;color:#D4792C;font-size:11px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;">Where</td>
+                        <td style="font-family:Georgia,'Times New Roman',serif;color:#D4792C;font-size:11px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;">${virtual ? 'How to join' : 'Where'}</td>
                       </tr>
                       <tr>
                         <td style="padding:6px 0 0 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#203552;font-size:16px;line-height:1.5;">
-                          ${escapeHtml(store.address.street)}<br/>
-                          ${escapeHtml(store.address.city)}, ${escapeHtml(store.address.state)} ${escapeHtml(store.address.zip)}
+                          ${
+                            joinUrl
+                              ? `<a href="${escapeHtml(joinUrl)}" target="_blank" rel="noopener" style="color:#203552;font-weight:600;text-decoration:none;border-bottom:1px solid #F3A51D;">Join the video call</a><br/>
+                          <span style="color:#5a6577;font-size:14px;">${escapeHtml(JOIN_HELP)}</span>`
+                              : virtual
+                              ? `Use the link we emailed you for this call. Can't find it? Reply to this email or call us and we'll send it again.`
+                              : `${escapeHtml(store.address.street)}<br/>
+                          ${escapeHtml(store.address.city)}, ${escapeHtml(store.address.state)} ${escapeHtml(store.address.zip)}`
+                          }
                         </td>
                       </tr>
                       <tr>
@@ -1094,15 +1150,22 @@ export function renderUserReminderEmail(payload: ReservationPayload): {
             <td class="px" style="padding:24px 40px 0 40px;">
               <table role="presentation" cellpadding="0" cellspacing="0" border="0" class="btn-row">
                 <tr>
-                  <td class="btn" align="center" style="border-radius:999px;background:#203552;mso-padding-alt:14px 28px;">
+                  ${
+                    joinUrl
+                      ? `${primaryButton(joinUrl, 'Join the video call')}
+                  <td style="width:12px;font-size:0;line-height:0;">&nbsp;</td>`
+                      : virtual
+                      ? ''
+                      : `<td class="btn" align="center" style="border-radius:999px;background:#203552;mso-padding-alt:14px 28px;">
                     <a href="${store.mapsLink}" target="_blank" rel="noopener" style="display:inline-block;padding:14px 28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px;font-weight:600;color:#faf8f5;text-decoration:none;border-radius:999px;">
                       Get directions
                     </a>
                   </td>
-                  <td style="width:12px;font-size:0;line-height:0;">&nbsp;</td>
+                  <td style="width:12px;font-size:0;line-height:0;">&nbsp;</td>`
+                  }
                   <td class="btn" align="center" style="border-radius:999px;border:1.5px solid #203552;mso-padding-alt:13px 28px;">
                     <a href="tel:${escapeHtml(store.phoneE164)}" style="display:inline-block;padding:12px 26px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px;font-weight:600;color:#203552;text-decoration:none;border-radius:999px;">
-                      Call the showroom
+                      ${virtual ? 'Call us' : 'Call the showroom'}
                     </a>
                   </td>
                 </tr>
@@ -1127,7 +1190,7 @@ export function renderUserReminderEmail(payload: ReservationPayload): {
           <tr>
             <td class="px" style="padding:20px 40px 40px 40px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:12px;line-height:1.6;color:#8a8174;">
               ${escapeHtml(store.name)} · ${escapeHtml(addressText)}<br/>
-              You're receiving this because you reserved a visit at mybusby.com.
+              You're receiving this because you ${virtual ? 'booked a video call' : 'reserved a visit'} at mybusby.com.
             </td>
           </tr>
         </table>
@@ -1140,15 +1203,28 @@ export function renderUserReminderEmail(payload: ReservationPayload): {
   const text = [
     `Today's the day, ${firstName}.`,
     '',
-    slotPretty
-      ? `We're expecting you at ${slotPretty} today in Elmhurst.`
-      : `We're expecting you in Elmhurst today.`,
-    'Wear something you can lie down in — the only way to know a mattress is to spend ten minutes on it.',
-    '',
-    'WHERE',
-    store.address.street,
-    `${store.address.city}, ${store.address.state} ${store.address.zip}`,
-    `Directions: ${store.mapsLink}`,
+    ...(virtual
+      ? [
+          `Your video call with us is today${slotPretty ? ` at ${slotPretty}` : ''} (Central time). No need to come in — we'll talk over video.`,
+          '',
+          'HOW TO JOIN',
+          ...(joinUrl
+            ? [`Join the video call: ${joinUrl}`, JOIN_HELP]
+            : [
+                "Use the link we emailed you for this call. Can't find it? Reply to this email or call us and we'll send it again.",
+              ]),
+        ]
+      : [
+          slotPretty
+            ? `We're expecting you at ${slotPretty} today in Elmhurst.`
+            : `We're expecting you in Elmhurst today.`,
+          'Wear something you can lie down in — the only way to know a mattress is to spend ten minutes on it.',
+          '',
+          'WHERE',
+          store.address.street,
+          `${store.address.city}, ${store.address.state} ${store.address.zip}`,
+          `Directions: ${store.mapsLink}`,
+        ]),
     '',
     'PHONE',
     `${store.phone} (tel:${store.phoneE164})`,
@@ -1160,15 +1236,14 @@ export function renderUserReminderEmail(payload: ReservationPayload): {
     '',
     '---',
     `${store.name} · ${addressText}`,
-    `You're receiving this because you reserved a visit at mybusby.com.`,
+    `You're receiving this because you ${virtual ? 'booked a video call' : 'reserved a visit'} at mybusby.com.`,
   ]
     .filter((line) => line !== '')
     .join('\n');
 
+  const kind = virtual ? 'video call' : 'showroom visit';
   return {
-    subject: slotPretty
-      ? `Today at ${slotPretty} — your Busby showroom visit.`
-      : 'Today — your Busby showroom visit.',
+    subject: slotPretty ? `Today at ${slotPretty} — your Busby ${kind}.` : `Today — your Busby ${kind}.`,
     html,
     text,
   };
@@ -1203,6 +1278,11 @@ export function renderUserStartingSoonEmail(payload: ReservationPayload): {
   const addressText = formatAddress(store.address);
   const slotPretty = payload.time_slot ? formatSlot(payload.time_slot) : null;
   const firstName = payload.name.trim().split(/\s+/)[0] || payload.name;
+  const virtual = isVirtualSource(payload.source);
+  const joinUrl = joinUrlFor(payload);
+  const heading = virtual
+    ? `Your video call starts soon, ${firstName}.`
+    : `See you in a few minutes, ${firstName}.`;
 
   const html = `<!doctype html>
 <html lang="en">
@@ -1212,7 +1292,7 @@ export function renderUserStartingSoonEmail(payload: ReservationPayload): {
 <meta name="x-apple-disable-message-reformatting" />
 <meta name="color-scheme" content="light only" />
 <meta name="supported-color-schemes" content="light only" />
-<title>Your Busby visit starts soon</title>
+<title>${virtual ? 'Your Busby video call starts soon' : 'Your Busby visit starts soon'}</title>
 <style>
   :root { color-scheme: light only; supported-color-schemes: light only; }
   @media only screen and (max-width: 600px) {
@@ -1227,7 +1307,13 @@ export function renderUserStartingSoonEmail(payload: ReservationPayload): {
 </head>
 <body style="margin:0;padding:0;background:#faf8f5;">
   <div style="display:none;visibility:hidden;mso-hide:all;height:0;width:0;overflow:hidden;font-size:1px;line-height:1px;color:#faf8f5;opacity:0;">
-    ${escapeHtml(`${store.address.street}, ${store.address.city}. See you in a few minutes.`)}
+    ${escapeHtml(
+      virtual
+        ? joinUrl
+          ? 'Tap the button inside to join.'
+          : "Use the link we emailed you, or call us if you can't find it."
+        : `${store.address.street}, ${store.address.city}. See you in a few minutes.`
+    )}
   </div>
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#faf8f5;">
     <tr>
@@ -1241,7 +1327,7 @@ export function renderUserStartingSoonEmail(payload: ReservationPayload): {
           <tr>
             <td class="px" style="padding:28px 40px 0 40px;">
               <h1 class="h1" style="margin:0;font-family:Georgia,'Times New Roman',serif;font-weight:400;font-size:34px;line-height:1.1;color:#203552;letter-spacing:-0.01em;">
-                See you in a few minutes, ${escapeHtml(firstName)}.
+                ${escapeHtml(heading)}
               </h1>
             </td>
           </tr>
@@ -1258,20 +1344,33 @@ export function renderUserStartingSoonEmail(payload: ReservationPayload): {
           </tr>
           <tr>
             <td class="px" style="padding:24px 40px 0 40px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#203552;font-size:17px;line-height:1.55;">
-              <strong>${escapeHtml(store.address.street)}</strong><br/>
-              ${escapeHtml(store.address.city)}, ${escapeHtml(store.address.state)} ${escapeHtml(store.address.zip)}
+              ${
+                joinUrl
+                  ? `<span style="color:#5a6577;font-size:15px;">${escapeHtml(JOIN_HELP)}</span>`
+                  : virtual
+                  ? `Use the link we emailed you for this call. Can't find it? Call us and we'll get you connected.`
+                  : `<strong>${escapeHtml(store.address.street)}</strong><br/>
+              ${escapeHtml(store.address.city)}, ${escapeHtml(store.address.state)} ${escapeHtml(store.address.zip)}`
+              }
             </td>
           </tr>
           <tr>
             <td class="px" style="padding:24px 40px 0 40px;">
               <table role="presentation" cellpadding="0" cellspacing="0" border="0" class="btn-row">
                 <tr>
-                  <td class="btn" align="center" style="border-radius:999px;background:#203552;mso-padding-alt:14px 28px;">
+                  ${
+                    joinUrl
+                      ? `${primaryButton(joinUrl, 'Join the video call')}
+                  <td class="btn-spacer" style="width:12px;font-size:0;line-height:0;">&nbsp;</td>`
+                      : virtual
+                      ? ''
+                      : `<td class="btn" align="center" style="border-radius:999px;background:#203552;mso-padding-alt:14px 28px;">
                     <a href="${store.mapsLink}" target="_blank" rel="noopener" style="display:inline-block;padding:14px 28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;font-weight:600;color:#faf8f5;text-decoration:none;border-radius:999px;">
                       Directions
                     </a>
                   </td>
-                  <td class="btn-spacer" style="width:12px;font-size:0;line-height:0;">&nbsp;</td>
+                  <td class="btn-spacer" style="width:12px;font-size:0;line-height:0;">&nbsp;</td>`
+                  }
                   <td class="btn" align="center" style="border-radius:999px;border:1.5px solid #203552;mso-padding-alt:13px 28px;">
                     <a href="tel:${escapeHtml(store.phoneE164)}" style="display:inline-block;padding:13px 26px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:16px;font-weight:600;color:#203552;text-decoration:none;border-radius:999px;">
                       Call ${escapeHtml(store.phone)}
@@ -1283,7 +1382,7 @@ export function renderUserStartingSoonEmail(payload: ReservationPayload): {
           </tr>
           <tr>
             <td class="px" style="padding:28px 40px 0 40px;font-family:Georgia,'Times New Roman',serif;font-style:italic;font-size:16px;line-height:1.6;color:#203552;">
-              Running behind? Give us a call — we'll hold your spot.
+              ${virtual ? "Trouble joining? Give us a call — we'll help you get on." : "Running behind? Give us a call — we'll hold your spot."}
             </td>
           </tr>
           <tr>
@@ -1304,23 +1403,40 @@ export function renderUserStartingSoonEmail(payload: ReservationPayload): {
 </html>`;
 
   const text = [
-    `See you in a few minutes, ${firstName}.`,
+    heading,
     '',
-    slotPretty ? `Your visit starts at ${slotPretty}.` : 'Your visit starts shortly.',
-    '',
-    store.address.street,
-    `${store.address.city}, ${store.address.state} ${store.address.zip}`,
-    `Directions: ${store.mapsLink}`,
-    `Call: ${store.phone} (tel:${store.phoneE164})`,
-    '',
-    "Running behind? Give us a call — we'll hold your spot.",
+    ...(virtual
+      ? [
+          slotPretty ? `Your video call starts at ${slotPretty} (Central time).` : 'Your video call starts shortly.',
+          '',
+          ...(joinUrl
+            ? [`Join the video call: ${joinUrl}`, JOIN_HELP]
+            : ['Use the link we emailed you for this call.']),
+          `Call: ${store.phone} (tel:${store.phoneE164})`,
+          '',
+          "Trouble joining? Give us a call — we'll help you get on.",
+        ]
+      : [
+          slotPretty ? `Your visit starts at ${slotPretty}.` : 'Your visit starts shortly.',
+          '',
+          store.address.street,
+          `${store.address.city}, ${store.address.state} ${store.address.zip}`,
+          `Directions: ${store.mapsLink}`,
+          `Call: ${store.phone} (tel:${store.phoneE164})`,
+          '',
+          "Running behind? Give us a call — we'll hold your spot.",
+        ]),
     '',
     '---',
     `${store.name} · ${addressText}`,
   ].join('\n');
 
   return {
-    subject: slotPretty
+    subject: virtual
+      ? slotPretty
+        ? `Starting soon — your ${slotPretty} video call with Busby.`
+        : 'Starting soon — your video call with Busby.'
+      : slotPretty
       ? `Starting soon — your ${slotPretty} visit at Busby.`
       : 'Starting soon — your visit at Busby.',
     html,
@@ -1374,10 +1490,14 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
     ? `${date.full}${slotPretty ? ` at ${slotPretty}` : ''}`
     : (slotPretty ?? 'No date specified');
 
-  // A video booking needs a human action the in-person one doesn't: somebody has
-  // to send the join link. Put it in the subject so it survives a phone's
+  // A video booking needs a human action the in-person one doesn't. With an
+  // automatic Teams link, the customer already has it and the host just needs it
+  // too. Without one (not configured, or Microsoft failed), somebody has to send
+  // a link by hand. Either way it goes in the subject so it survives a phone's
   // notification preview, and at the top of the body so it can't be scrolled past.
   const virtual = isVirtualSource(payload.source);
+  const joinUrl = joinUrlFor(payload);
+  const videoPrefix = joinUrl ? 'VIDEO CALL — link sent — ' : 'VIDEO CALL — send join link — ';
 
   // Senior Booking: the store has to take the extra $300 off at the visit, so
   // say so where nobody can miss it.
@@ -1390,7 +1510,7 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
 
   const subject = `${
     virtual
-      ? 'VIDEO CALL — send join link — '
+      ? videoPrefix
       : senior
         ? 'SENIOR BOOKING ($300 off) — '
         : pageName
@@ -1404,13 +1524,23 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
     [
       'Type',
       virtual
-        ? '<strong>Video call — send the join link</strong>'
+        ? joinUrl
+          ? '<strong>Video call — the customer has the join link</strong>'
+          : '<strong>Video call — send the join link</strong>'
         : senior
           ? '<strong>Senior Booking: extra $300 off any showroom bed (65 and older)</strong>'
           : pageName
             ? `In-person fitting (${pageName} page)`
             : 'In-person fitting',
     ],
+    ...(joinUrl
+      ? ([
+          [
+            'Join link',
+            `<a href="${escapeHtml(joinUrl)}" style="color:#203552;">Join the video call</a><br/><span style="font-size:13px;color:#8a8174;">Host: join signed in as ${escapeHtml(MEETING_MAILBOX())} so you can let the customer in from the lobby. It's on that calendar too.</span>`,
+          ],
+        ] as Array<[string, string]>)
+      : []),
     ['When', escapeHtml(whenText)],
     ['Name', escapeHtml(payload.name)],
     [
@@ -1460,7 +1590,7 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
           <tr>
             <td style="padding:24px 28px 0 28px;">
               <div style="font-family:Georgia,'Times New Roman',serif;font-weight:700;letter-spacing:0.26em;font-size:12px;color:#8a8174;">BUSBY · INTERNAL</div>
-              <h1 style="margin:10px 0 0 0;font-family:Georgia,'Times New Roman',serif;font-weight:400;font-size:24px;color:#203552;">New showroom booking</h1>
+              <h1 style="margin:10px 0 0 0;font-family:Georgia,'Times New Roman',serif;font-weight:400;font-size:24px;color:#203552;">${virtual ? 'New video call booking' : 'New showroom booking'}</h1>
             </td>
           </tr>
           <tr>
@@ -1483,7 +1613,9 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
 
   const text = [
     virtual
-      ? 'NEW VIDEO CALL — someone must send the join link'
+      ? joinUrl
+        ? 'NEW VIDEO CALL — the customer has the join link'
+        : 'NEW VIDEO CALL — someone must send the join link'
       : senior
         ? 'NEW SENIOR BOOKING — extra $300 off any showroom bed (65 and older)'
         : 'New showroom booking',
@@ -1497,6 +1629,8 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
             ? `In-person fitting (${pageName} page)`
             : 'In-person fitting'
     }`,
+    joinUrl ? `Join link:  ${joinUrl}` : '',
+    joinUrl ? `Host:       join signed in as ${MEETING_MAILBOX()} to let the customer in` : '',
     `When:       ${whenText}`,
     `Name:       ${payload.name}`,
     `Email:      ${payload.email}`,
