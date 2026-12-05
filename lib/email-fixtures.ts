@@ -27,3 +27,12 @@ export const SAMPLE_SALE_RESERVATION: ReservationPayload = {
   ...SAMPLE_RESERVATION,
   source: 'sale-booking',
 };
+
+/** A national video consultation with an automatic Teams link. */
+export const SAMPLE_VIDEO_RESERVATION: ReservationPayload = {
+  ...SAMPLE_RESERVATION,
+  mattresses: [],
+  notes: 'Two twin XLs with adjustable bases.',
+  source: 'virtual-national',
+  meeting_url: 'https://teams.microsoft.com/l/meetup-join/sample',
+};

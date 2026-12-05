@@ -11,6 +11,7 @@ import {
   SAMPLE_SALE_RESERVATION,
   SAMPLE_SENIOR_RESERVATION,
   SAMPLE_SLEEP_GUIDE_TO,
+  SAMPLE_VIDEO_RESERVATION,
 } from '@/lib/email-fixtures';
 
 export interface EmailTemplateMeta {
@@ -91,6 +92,34 @@ export const EMAIL_TEMPLATES: Record<string, EmailTemplateMeta> = {
     recipient: 'RESERVATIONS_INBOX_EMAIL (team)',
     trigger: 'POST /api/reserve (source senior-booking)',
     render: () => renderAdminReservationEmail(SAMPLE_SENIOR_RESERVATION),
+  },
+  'user-video-reservation': {
+    title: 'User — video call confirmation',
+    description: 'Confirmation for a video booking, with the Teams join link.',
+    recipient: 'Video call submitter',
+    trigger: 'POST /api/reserve (video booking)',
+    render: () => renderUserReservationEmail(SAMPLE_VIDEO_RESERVATION),
+  },
+  'user-video-reminder': {
+    title: 'User — video call day-of reminder',
+    description: 'Morning-of reminder for a video booking: join link instead of the address.',
+    recipient: 'Video call submitter',
+    trigger: 'GET /api/cron/reminders (daily, 8am Central)',
+    render: () => renderUserReminderEmail(SAMPLE_VIDEO_RESERVATION),
+  },
+  'user-video-starting-soon': {
+    title: 'User — video call starting soon',
+    description: 'Final nudge for a video booking: a join button and a tap-to-call button.',
+    recipient: 'Video call submitter',
+    trigger: 'GET /api/cron/reminders-soon (every 5 min)',
+    render: () => renderUserStartingSoonEmail(SAMPLE_VIDEO_RESERVATION),
+  },
+  'admin-video-reservation': {
+    title: 'Internal — new video call notification',
+    description: 'Team alert for a video booking, with the join link and hosting note.',
+    recipient: 'RESERVATIONS_INBOX_EMAIL (team)',
+    trigger: 'POST /api/reserve (video booking)',
+    render: () => renderAdminReservationEmail(SAMPLE_VIDEO_RESERVATION),
   },
 };
 

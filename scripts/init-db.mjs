@@ -37,7 +37,9 @@ const statements = [
     location       text        not null,
     created_at     timestamptz not null default now(),
     reminder_sent_at       timestamptz,
-    final_reminder_sent_at timestamptz
+    final_reminder_sent_at timestamptz,
+    meeting_url            text,
+    meeting_event_id       text
   )`,
   `create index if not exists reservations_created_at_idx on reservations (created_at desc)`,
   `create index if not exists reservations_reminder_pending_idx

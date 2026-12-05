@@ -39,6 +39,7 @@ export async function sendClaimed(
     notes: string | null;
     source: string;
     location: string;
+    meeting_url: string | null;
   }) => Promise<void>,
   release: (id: number) => Promise<void>,
   label: string
@@ -56,6 +57,7 @@ export async function sendClaimed(
           notes: r.notes,
           source: r.source,
           location: r.location,
+          meeting_url: r.meeting_url,
         });
         return true;
       } catch (err) {
