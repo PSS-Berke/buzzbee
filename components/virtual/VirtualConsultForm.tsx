@@ -220,7 +220,12 @@ export default function VirtualConsultForm() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as { ok: boolean; error?: string; code?: string };
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        code?: string;
+        leadSent?: boolean;
+      };
       if (!json.ok) {
         if (res.status === 409 || json.code === 'slot_taken') {
           await fetchAvailability(date);
@@ -238,6 +243,7 @@ export default function VirtualConsultForm() {
       // Full page load, not a client-side push, so gtag.js re-runs and the
       // URL-based Google Ads conversion on /appointment/confirmed actually fires.
       const params = new URLSearchParams({ date, slot, mode: 'virtual' });
+      if (json.leadSent) params.set('lead', 'server');
       globalThis.location.assign(`/appointment/confirmed?${params}`);
     } catch {
       setStatus('error');

@@ -100,7 +100,12 @@ export default function FittingForm() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as { ok: boolean; error?: string; code?: string };
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        code?: string;
+        leadSent?: boolean;
+      };
       if (!json.ok) {
         if (res.status === 409 || json.code === 'slot_taken') {
           // Someone booked it between page load and submit. Refresh so the
@@ -120,6 +125,7 @@ export default function FittingForm() {
       // Full page load, not a client-side push, so gtag.js re-runs and the
       // URL-based Google Ads conversion on /appointment/confirmed actually fires.
       const params = new URLSearchParams({ date, slot });
+      if (json.leadSent) params.set('lead', 'server');
       globalThis.location.assign(`/appointment/confirmed?${params}`);
     } catch {
       setStatus('error');
