@@ -259,7 +259,12 @@ function Picker() {
           source: SOURCE_IN_PERSON,
         }),
       });
-      const json = (await res.json()) as { ok: boolean; error?: string; code?: string };
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        code?: string;
+        leadSent?: boolean;
+      };
       if (!json.ok) {
         const taken = res.status === 409 || json.code === 'slot_taken';
         if (taken) {
@@ -276,7 +281,9 @@ function Picker() {
       }
       window.gtag?.('event', 'store_reserve_submit', { method: 'home_quick_book' });
       // Full page load so the conversion page_view fires (see ReserveForm).
-      window.location.assign(`/appointment/confirmed?${new URLSearchParams({ date, slot, mode: 'in-person' })}`);
+      const params = new URLSearchParams({ date, slot, mode: 'in-person' });
+      if (json.leadSent) params.set('lead', 'server');
+      window.location.assign(`/appointment/confirmed?${params}`);
     } catch {
       setStatus('error');
       setErrorMsg('We couldn’t reach the server. Try once more, or email showroom@mybusby.com.');

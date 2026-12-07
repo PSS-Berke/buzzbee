@@ -7,7 +7,8 @@ import { bookingDateError, isValidSlot } from '@/lib/slots';
 import { isOpenSlot } from '@/lib/availability';
 import { getClientIp, rateLimit } from '@/lib/rate-limit';
 import { describeAttribution, sanitizeAttribution } from '@/lib/attribution';
-import { isVirtualSource } from '@/lib/consult';
+import { BOOKING_OFFERS, isVirtualSource, offerFromSource } from '@/lib/consult';
+import { sendServerLead } from '@/lib/ga-server';
 import { createVideoMeeting } from '@/lib/teams';
 
 export const runtime = 'nodejs';
@@ -237,9 +238,19 @@ export async function POST(req: NextRequest) {
     });
   }
 
+  // The GA4 booking conversion goes out from here, where no browser setting can
+  // drop it (lib/ga-server.ts). The page tells the browser not to send its own.
+  const offer = offerFromSource(record.source);
+  const leadPromise = sendServerLead({
+    cookieHeader: req.headers.get('cookie'),
+    leadSource: offer ? BOOKING_OFFERS[offer].source : 'booking',
+    bookingType: isVirtualSource(record.source) ? 'virtual' : 'in-person',
+  });
+
   // Both sends are independent and non-fatal — run them concurrently so the
   // booking response waits on the slower one, not the sum.
-  await Promise.all([
+  const [leadSent] = await Promise.all([
+    leadPromise,
     sendAdminReservationEmail({
       ...emailPayload,
       notes: notesWithAttribution || null,
@@ -258,5 +269,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.redirect(new URL('/locations/elmhurst?reserve=ok', req.url), 303);
   }
 
-  return NextResponse.json({ ok: true });
+  // leadSent: the GA4 conversion is already recorded, so the confirmation page
+  // must not send a second one.
+  return NextResponse.json({ ok: true, leadSent });
 }

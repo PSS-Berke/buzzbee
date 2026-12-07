@@ -54,9 +54,15 @@ const virtualSteps = [
 export default async function AppointmentConfirmedPage({
   searchParams,
 }: {
-  searchParams: Promise<{ date?: string; slot?: string; mode?: string; offer?: string }>;
+  searchParams: Promise<{
+    date?: string;
+    slot?: string;
+    mode?: string;
+    offer?: string;
+    lead?: string;
+  }>;
 }) {
-  const { date, slot, mode, offer: offerParam } = await searchParams;
+  const { date, slot, mode, offer: offerParam, lead } = await searchParams;
 
   const prettyDate = date ? formatBookedDate(date) : null;
   const prettySlot = slot && isValidSlot(slot) ? formatSlot(slot) : null;
@@ -83,6 +89,7 @@ export default async function AppointmentConfirmedPage({
           slot={slot}
           mode={isVirtual ? 'virtual' : 'in-person'}
           offer={offer}
+          serverLead={lead === 'server'}
         />
         {/* ── Confirmation ── */}
         <div className="text-center mb-12">

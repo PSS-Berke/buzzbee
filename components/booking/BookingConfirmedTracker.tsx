@@ -29,17 +29,23 @@ declare global {
  *
  * A refresh or a back-button return must not count the same booking twice, so
  * each date + slot + mode is remembered in sessionStorage once it has fired.
+ *
+ * `serverLead`: /api/reserve already sent `generate_lead` to GA4 from the server
+ * (lib/ga-server.ts), so the browser skips its own copy to avoid counting the
+ * booking twice. Everything else (Meta, the per-page events) still fires here.
  */
 export default function BookingConfirmedTracker({
   date,
   slot,
   mode,
   offer,
+  serverLead = false,
 }: {
   date?: string;
   slot?: string;
   mode: 'in-person' | 'virtual';
   offer?: BookingOffer;
+  serverLead?: boolean;
 }) {
   useEffect(() => {
     const key = `busby_lead_${date ?? ''}_${slot ?? ''}_${mode}${offer ? `_${offer}` : ''}`;
@@ -50,10 +56,12 @@ export default function BookingConfirmedTracker({
       // Storage can be unavailable (private mode); still send the event.
     }
     const info = offer ? BOOKING_OFFERS[offer] : undefined;
-    window.gtag?.('event', 'generate_lead', {
-      lead_source: info ? info.source : 'booking',
-      booking_type: mode,
-    });
+    if (!serverLead) {
+      window.gtag?.('event', 'generate_lead', {
+        lead_source: info ? info.source : 'booking',
+        booking_type: mode,
+      });
+    }
     window.fbq?.('track', 'Schedule', {
       booking_type: mode,
       ...(info ? { content_category: info.source } : {}),
@@ -63,6 +71,6 @@ export default function BookingConfirmedTracker({
       window.fbq?.('trackCustom', info.metaEvent, { booking_type: mode });
       track(info.name);
     }
-  }, [date, slot, mode, offer]);
+  }, [date, slot, mode, offer, serverLead]);
   return null;
 }

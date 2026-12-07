@@ -1,0 +1,121 @@
+import 'server-only';
+
+// Server-side copy of the GA4 `generate_lead` booking event, sent with the
+// GA4 Measurement Protocol the moment a booking is saved.
+//
+// Why: the browser event on /appointment/confirmed only reaches Google if the
+// visitor's browser lets gtag.js load and stays on the page long enough to send
+// it. Ad blockers, privacy browsers, in-app browsers and closing the tab right
+// away all drop it, and then a real booking never shows as a conversion in GA
+// or (through the GA import) in Google Ads. A server call can't be blocked.
+//
+// To keep the visit's source (and so the Google Ads click) on the conversion,
+// the event reuses the visitor's own GA client id and session id from the `_ga`
+// cookies, which the booking form's same-origin fetch already carries. A
+// visitor whose browser blocked GA has no cookie; the event is still counted,
+// just without a source.
+//
+// Needs GA_MP_API_SECRET (GA Admin > Data streams > Busby > Measurement
+// Protocol API secrets). Without it nothing is sent and the browser event
+// stays in charge, exactly as before.
+
+export const GA_MEASUREMENT_ID = 'G-QTPQJDTM2Z';
+
+const MP_URL = 'https://www.google-analytics.com/mp/collect';
+
+function readCookie(header: string | null | undefined, name: string): string | undefined {
+  if (!header) return undefined;
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1) continue;
+    if (part.slice(0, eq).trim() === name) {
+      try {
+        return decodeURIComponent(part.slice(eq + 1).trim());
+      } catch {
+        return part.slice(eq + 1).trim();
+      }
+    }
+  }
+  return undefined;
+}
+
+/** "GA1.1.1234567890.1733400000" -> "1234567890.1733400000". */
+export function clientIdFromGaCookie(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const m = /^GA\d\.\d+\.(\d+\.\d+)$/.exec(value.trim());
+  return m ? m[1] : undefined;
+}
+
+/**
+ * Session id from the stream cookie `_ga_<ID>`. Two formats are in the wild:
+ * "GS1.1.1733400000.3.1.1733400100.0.0.0" (third field) and
+ * "GS2.1.s1733400000$o3$g1$t1733400100$j0$l0$h0" (the `s` part).
+ */
+export function sessionIdFromStreamCookie(value: string | undefined): string | undefined {
+  if (!value) return undefined;
+  const v = value.trim();
+  const gs2 = /^GS2\.\d+\.s(\d+)/.exec(v);
+  if (gs2) return gs2[1];
+  const gs1 = /^GS1\.\d+\.(\d+)\./.exec(v);
+  return gs1 ? gs1[1] : undefined;
+}
+
+export function gaIdsFromCookies(cookieHeader: string | null | undefined): {
+  clientId?: string;
+  sessionId?: string;
+} {
+  const streamCookie = `_ga_${GA_MEASUREMENT_ID.replace(/^G-/, '')}`;
+  return {
+    clientId: clientIdFromGaCookie(readCookie(cookieHeader, '_ga')),
+    sessionId: sessionIdFromStreamCookie(readCookie(cookieHeader, streamCookie)),
+  };
+}
+
+function randomClientId(): string {
+  const rand = Math.floor(Math.random() * 2_147_483_647);
+  return `${rand}.${Math.floor(Date.now() / 1000)}`;
+}
+
+/**
+ * Sends one `generate_lead` to GA4 for a saved booking. Returns true when the
+ * event went out (so the browser should not send its own copy), false when it
+ * wasn't sent for any reason (the browser then sends it, as before). Never throws.
+ */
+export async function sendServerLead(opts: {
+  cookieHeader: string | null | undefined;
+  leadSource: string;
+  bookingType: 'in-person' | 'virtual';
+}): Promise<boolean> {
+  const secret = process.env.GA_MP_API_SECRET?.trim();
+  if (!secret) return false;
+
+  const { clientId, sessionId } = gaIdsFromCookies(opts.cookieHeader);
+  const params: Record<string, string | number> = {
+    lead_source: opts.leadSource,
+    booking_type: opts.bookingType,
+    sent_from: 'server',
+    engagement_time_msec: 1,
+  };
+  if (sessionId) params.session_id = sessionId;
+
+  const url = `${MP_URL}?${new URLSearchParams({ measurement_id: GA_MEASUREMENT_ID, api_secret: secret })}`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: clientId ?? randomClientId(),
+        events: [{ name: 'generate_lead', params }],
+      }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) {
+      console.error('[ga-server] generate_lead not accepted', res.status);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error('[ga-server] generate_lead failed; browser will send it', err);
+    return false;
+  }
+}

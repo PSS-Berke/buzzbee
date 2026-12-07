@@ -228,7 +228,12 @@ export default function ReserveForm({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload),
       });
-      const json = (await res.json()) as { ok: boolean; error?: string; code?: string };
+      const json = (await res.json()) as {
+        ok: boolean;
+        error?: string;
+        code?: string;
+        leadSent?: boolean;
+      };
       if (!json.ok) {
         if (res.status === 409 || json.code === 'slot_taken') {
           // Someone grabbed the slot between page-load and submit. Refresh
@@ -264,6 +269,8 @@ export default function ReserveForm({
         mode,
       });
       if (offer) params.set('offer', offer);
+      // The server already sent the GA4 conversion; the page must not repeat it.
+      if (json.leadSent) params.set('lead', 'server');
       window.location.assign(`/appointment/confirmed?${params}`);
     } catch {
       setStatus('error');
