@@ -62,6 +62,7 @@ const OFFER_SUBMIT_LABEL: Record<BookingOffer, string> = {
   sale: 'Book my sale visit',
   local: 'Book my private visit',
   'studio-go': 'Book my visit',
+  'sleep-tips': 'Book my free visit',
 };
 
 /**

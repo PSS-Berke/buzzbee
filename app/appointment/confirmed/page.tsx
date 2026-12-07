@@ -168,6 +168,21 @@ export default async function AppointmentConfirmedPage({
           </div>
         )}
 
+        {offer === 'sleep-tips' && (
+          <div className="rounded-3xl bg-navy text-white p-8 mb-8 text-center">
+            <p className="text-sm font-semibold uppercase tracking-[0.18em] text-gold">
+              Sleep tips from Robert
+            </p>
+            <p className="mt-2 text-2xl md:text-3xl font-serif leading-tight">
+              Bring your sleep questions.
+            </p>
+            <p className="mt-3 text-gray-300 leading-relaxed max-w-lg mx-auto">
+              Write them down before you come, TV setup included. Your visit is the time to ask
+              all of them.
+            </p>
+          </div>
+        )}
+
         {/* ── Where to go / how to join ── */}
         {isVirtual ? (
           <div className="border-2 border-gold/20 rounded-3xl bg-white shadow-sm shadow-gold/5 p-8 mb-8">

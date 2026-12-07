@@ -1509,7 +1509,7 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
   const senior = isSeniorSource(payload.source);
 
   // Booked on one of the other booking landing pages (Sale, Elmhurst, Studio
-  // Go): name the page so the team knows which ad it came from.
+  // Go, Sleep Tips): name the page so the team knows which ad it came from.
   const offer = offerFromSource(payload.source);
   const pageName = offer && offer !== 'senior' ? BOOKING_OFFERS[offer].name : null;
 
