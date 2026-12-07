@@ -58,8 +58,10 @@ export function isSeniorSource(source: string | null | undefined): boolean {
  * - sale: /sale-booking, Google Ads "BUS | Search | Sale"
  * - local: /elmhurst-booking, Google Ads "BUS | Search | Elmhurst Local"
  * - studio-go: /studio-go-booking, Google Ads "BUS | Search | Studio Go"
+ * - sleep-tips: /sleep-tips-booking, the boosted Instagram post about a TV in
+ *   the bedroom ("Want more sleep tips from Robert?")
  */
-export type BookingOffer = 'senior' | 'sale' | 'local' | 'studio-go';
+export type BookingOffer = 'senior' | 'sale' | 'local' | 'studio-go' | 'sleep-tips';
 
 export interface BookingOfferInfo {
   /** Internal name, used in the team email and analytics. */
@@ -102,6 +104,13 @@ export const BOOKING_OFFERS: Record<BookingOffer, BookingOfferInfo> = {
     source: 'studio-go-booking',
     gaEvent: 'studio_go_booking',
     metaEvent: 'StudioGoBooking',
+  },
+  'sleep-tips': {
+    name: 'Sleep Tips Booking',
+    path: '/sleep-tips-booking',
+    source: 'sleep-tips-booking',
+    gaEvent: 'sleep_tips_booking',
+    metaEvent: 'SleepTipsBooking',
   },
 };
 

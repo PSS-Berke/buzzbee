@@ -80,9 +80,9 @@ export const EMAIL_TEMPLATES: Record<string, EmailTemplateMeta> = {
   'admin-reservation-sale': {
     title: 'Internal — Sale Booking notification',
     description:
-      'The team notification for a booking from /sale-booking. Subject and Type name the page; Elmhurst and Studio Go bookings read the same with their own page name.',
+      'The team notification for a booking from /sale-booking. Subject and Type name the page; Elmhurst, Studio Go and Sleep Tips bookings read the same with their own page name.',
     recipient: 'RESERVATIONS_INBOX_EMAIL (team)',
-    trigger: 'POST /api/reserve (source sale-booking, elmhurst-booking or studio-go-booking)',
+    trigger: 'POST /api/reserve (source sale-booking, elmhurst-booking, studio-go-booking or sleep-tips-booking)',
     render: () => renderAdminReservationEmail(SAMPLE_SALE_RESERVATION),
   },
   'admin-reservation-senior': {
