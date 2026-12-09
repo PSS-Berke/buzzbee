@@ -30,6 +30,7 @@ const keyBenefits: Record<string, string> = {
   'studio-12': 'Motion Isolation',
   'studio-hybrid': 'Balanced Hybrid Feel',
   'studio-hybrid-firm': 'Same Build, Firmer Feel',
+  insatiable: 'Absolute Premium Luxury',
   'studio-go': 'Ready This Week',
 };
 

@@ -16,10 +16,11 @@ type SortKey = 'recommended' | 'price-asc' | 'price-desc';
 // Curated default order: interleaves the two lines so neither reads as "the other section".
 // Studio Go closes the top row on a desktop, which fits four across.
 const RECOMMENDED = [
+  'insatiable',
   'dream',
   'studio-hybrid',
-  'slumber',
   'studio-go',
+  'slumber',
   'doze',
   'studio-12',
   'nod',

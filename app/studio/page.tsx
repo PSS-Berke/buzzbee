@@ -8,7 +8,7 @@ import StudioDesignIndex from '@/components/studio/StudioDesignIndex';
 export const metadata = {
   title: 'Studio by Busby | Engineered Comfort',
   description:
-    'The Studio line — comfort designed by the numbers. Four builds, from essential foam to a pocketed-coil hybrid. American-made by Busby.',
+    'The Studio line — comfort designed by the numbers. Five builds, from essential foam to a natural-latex luxury hybrid. American-made by Busby.',
   alternates: { canonical: '/studio' },
 };
 
