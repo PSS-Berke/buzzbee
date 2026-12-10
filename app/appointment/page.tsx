@@ -9,7 +9,7 @@ import {
   CheckCircle,
   ExternalLink,
 } from 'lucide-react';
-import { SITE_URL } from '@/lib/site';
+import { SITE_URL, DEFAULT_OG_IMAGE } from '@/lib/site';
 import { elmhurstStore, formatAddress } from '@/data/store';
 import ReserveForm from '@/components/locations/ReserveForm';
 
@@ -24,6 +24,8 @@ export const metadata: Metadata = {
       'Try Busby mattresses in private at our Elmhurst showroom with a Sleep Guide.',
     url: `${SITE_URL}/appointment`,
     type: 'website',
+    siteName: 'Busby',
+    images: [DEFAULT_OG_IMAGE],
   },
 };
 
