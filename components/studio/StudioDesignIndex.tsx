@@ -9,6 +9,8 @@ export const studioSpecLines: Record<string, string> = {
   'studio-hybrid': 'Seven layers of premium foam over a pocketed-coil core — balanced, medium feel with zero motion transfer.',
   'studio-hybrid-firm':
     'The same pocketed-coil build as the Studio Hybrid, with a firmer comfort top for a flatter, more supportive surface.',
+  insatiable:
+    'Our most advanced bed. Natural latex, gel cooling, and zoned support over a pocketed-coil core, under a hand-tufted cover.',
 };
 
 export default function StudioDesignIndex({ products }: { products: Product[] }) {
@@ -23,7 +25,7 @@ export default function StudioDesignIndex({ products }: { products: Product[] })
             The Collection
           </span>
           <h2 className="font-sans text-3xl md:text-4xl font-semibold text-navy tracking-tight">
-            Four builds, indexed.
+            Five builds, indexed.
           </h2>
           <p className="text-navy/70 mt-4 max-w-xl mx-auto">
             Every Studio bed reads the same way — a number, a profile, and a spec you can trust.
@@ -31,7 +33,7 @@ export default function StudioDesignIndex({ products }: { products: Product[] })
         </div>
 
         {/* Hairline blueprint grid — gap-px over bg-grid draws 1px dividers between cards */}
-        <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px bg-grid border border-grid">
+        <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-px bg-grid border border-grid">
           {builds.map((p, i) => (
             <li key={p.slug}>
               <StudioSpecCard

@@ -12,8 +12,8 @@ export default function StudioHero() {
         </h1>
         <p className="text-navy/70 text-lg max-w-2xl mx-auto leading-relaxed">
           Studio strips sleep down to what matters: clean geometry, honest materials, and a
-          build you can read like a blueprint. Four builds, from essential foam to a
-          pocketed-coil hybrid. Zero guesswork.
+          build you can read like a blueprint. Five builds, from essential foam to a
+          natural-latex luxury hybrid. Zero guesswork.
         </p>
         <div className="w-16 h-px bg-clay mx-auto mt-8" />
       </div>

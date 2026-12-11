@@ -31,13 +31,13 @@ export default function StudioShowcase() {
             Sleep, by design.
           </h2>
           <p className="text-lg text-navy/70 max-w-xl mx-auto leading-relaxed">
-            Four builds, engineered by the numbers. Same Busby promise, a different design language.
+            Five builds, engineered by the numbers. Same Busby promise, a different design language.
           </p>
         </div>
 
         {/* Hairline blueprint grid — gap-px over bg-grid draws 1px dividers between cards */}
         <div className="mb-16">
-          <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-px bg-grid border border-grid">
+          <ul className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-px bg-grid border border-grid">
             {studioProducts.map((p, i) => (
               <li key={p.slug}>
                 <StudioSpecCard product={p} index={i + 1} descriptor={studioSpecLines[p.slug] ?? p.tagline} />

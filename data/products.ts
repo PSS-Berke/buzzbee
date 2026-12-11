@@ -607,6 +607,67 @@ const regularHomeLineProducts: Product[] = [
       { name: 'HD Base Foam', source: 'North Carolina, USA', certification: 'CertiPUR-US', description: 'Durable foundation layer' },
     ],
   },
+  // Insatiable — Sleep6's top luxury hybrid, sold at Busby under its own name.
+  // Build and photos from sleep6.com/products/insatiable; regular prices per
+  // Berke (2026-12-09). Sleep6 publishes no firmness rating, so the Medium feel
+  // below is a placeholder until Tag confirms it.
+  {
+    id: 'hl-studio-5',
+    slug: 'insatiable',
+    name: 'Insatiable',
+    brand: 'busby',
+    line: 'studio',
+    type: 'Hybrid',
+    tagline: 'The absolute premium sleep experience',
+    description:
+      'Insatiable is the most advanced bed we carry: an American-made luxury hybrid for sleepers who refuse to compromise. A hand-tufted cover made with natural materials sits over a natural latex comfort layer, a gel cooling system, zoned pressure relief, and a pocketed-coil core, so it sleeps cool, keeps your spine aligned, and lets partners move without feeling each other.',
+    price: 3599,
+    rating: 0,
+    reviewCount: 0,
+    images: [
+      '/images/products/studio/insatiable.webp',
+      '/images/products/studio/insatiable-room.webp',
+      '/images/products/studio/insatiable-profile.webp',
+    ],
+    sizes: [
+      { name: 'Twin', dimensions: '38" x 75"', price: 2799, inStock: true },
+      { name: 'Twin XL', dimensions: '38" x 80"', price: 2899, inStock: true },
+      { name: 'Full', dimensions: '54" x 75"', price: 3199, inStock: true },
+      { name: 'Queen', dimensions: '60" x 80"', price: 3599, inStock: true },
+      { name: 'King', dimensions: '76" x 80"', price: 3999, inStock: true },
+    ],
+    firmness: [
+      { level: 'Soft', description: 'Plush comfort with coil support', recommended: ['Side sleepers', 'Lighter body types'] },
+      { level: 'Medium', description: 'Zoned, balanced luxury comfort', recommended: ['All sleep positions', 'Couples'] },
+      { level: 'Firm', description: 'Supportive hybrid feel', recommended: ['Back sleepers', 'Stomach sleepers'] },
+    ],
+    selectedFirmness: 'Medium',
+    features: [
+      '5-layer luxury construction',
+      'Natural latex comfort layer',
+      'Gel-infused cooling system',
+      'Pocketed coil support core',
+      'Zero motion transfer',
+      '100% Fiber Glass Free',
+      'CertiPUR-US certified foams',
+      'Made in the USA',
+    ],
+    bestFor: ['Luxury seekers', 'Hot sleepers', 'Couples', 'All sleep positions'],
+    components: [
+      { name: 'Premium Surface', description: 'A hand-tufted cover made with natural materials gives instant softness with no chemical off-gassing.', materials: 'Hand-tufted natural-material cover' },
+      { name: 'Lumbar Support Layer', description: 'A reinforced transition layer firms up under the lower back to hold the spine in its natural curve.', materials: 'Reinforced transition foam' },
+      { name: 'Temperature Regulation Layer', description: 'Gel-infused, open-cell foams pull heat away from the body so you sleep cooler through the night.', materials: 'Gel-infused open-cell foam' },
+      { name: 'Zoned Pressure Relief Layer', description: 'Varying densities give the shoulders, hips, and lower back each the cushion or support they need, for side and back sleepers alike.', materials: 'Zoned comfort foam + natural latex' },
+      { name: 'Pocketed Coil Support Core', description: 'Individually wrapped coils move independently, giving deep support with zero motion transfer between partners.', materials: 'Individually wrapped coils' },
+    ],
+    materials: [
+      { name: 'Hand-Tufted Cover', source: 'USA', certification: 'Natural materials', description: 'Hand-finished cover made with natural materials.' },
+      { name: 'Natural Latex', source: 'USA', certification: 'Natural', description: 'Responsive, breathable comfort layer.' },
+      { name: 'Gel-Infused Foam', source: 'USA', certification: 'CertiPUR-US', description: 'Open-cell cooling foam that wicks heat away.' },
+      { name: 'Zoned Comfort Foam', source: 'USA', certification: 'CertiPUR-US', description: 'Multi-density foam for targeted pressure relief.' },
+      { name: 'Pocketed Coils', source: 'USA', certification: 'Made in USA', description: 'Individually wrapped coils for support and motion isolation.' },
+    ],
+  },
   // All foam and medium firm are confirmed, but the exact build isn't, so components
   // and materials stay empty. The site says "All foam" in place of a layer count, and
   // "Coming soon" for certifications. Fill them in (and the features list) if that changes.
@@ -915,7 +976,7 @@ export function getProductById(id: string): Product | undefined {
  * id so equally-priced SKUs — e.g. the Studio Hybrid pair — stay deterministic).
  * Excludes cribs so callers get the 4-up lineup the compare toggle and line
  * landing pages expect, preserving the grid-cols-4 layout. Studio also returns
- * Studio Go; the Studio grids pull it out and show it beneath the four builds.
+ * Studio Go; the Studio grids pull it out and show it beneath the five builds.
  */
 export function getProductsByLine(line: ProductLine): Product[] {
   return homeLineProducts
