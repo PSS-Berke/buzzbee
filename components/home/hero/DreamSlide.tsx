@@ -27,7 +27,7 @@ const callouts: Callout[] = [
   { name: 'Tri-Zone encased coils', detail: 'Support edge to edge', x: ['67%', '64%', '64%'], y: 67.5 },
 ];
 
-// The same room reveal as Studio Go, but at night, with the lamps coming on. It's sold on how
+// The hero's opening slide. The same room reveal as Studio Go, but at night, with the lamps coming on. It's sold on how
 // it feels, not as the top of the range: Studio 12 and the Hybrids cost more. Every claim
 // comes from Dream's product data, and unlike Studio Go it's on the showroom floor, so it
 // can point to a visit.
@@ -52,9 +52,8 @@ export default function DreamSlide({ active }: { active: boolean }) {
               alt={`${dream.name} mattress on a wood platform bed against a navy wall, lamps lit on either side`}
               fill
               sizes="(min-width: 1024px) 1530px, 100vw"
-              // Loaded ahead of time, so it's there for the lamps coming on.
-              loading="eager"
-              fetchPriority="low"
+              // The first slide, so it's the page's largest paint.
+              priority
               className="scene-photo object-cover"
             />
             <div className="absolute inset-x-0 bottom-0 h-1/4 bg-gradient-to-t from-navy-dark lg:h-1/5 lg:from-navy-dark/70" />
@@ -79,9 +78,9 @@ export default function DreamSlide({ active }: { active: boolean }) {
           <p className="scene-reveal text-sm font-semibold uppercase tracking-[0.2em] text-gold-light" style={order(0)}>
             The Artisan Line · {dream.name}
           </p>
-          <h2 className="scene-reveal mt-4 font-serif text-5xl leading-[1.05] xl:text-7xl" style={order(1)}>
+          <h1 className="scene-reveal mt-4 font-serif text-5xl leading-[1.05] xl:text-7xl" style={order(1)}>
             <span className="text-gold-light">Plush</span> from the surface down.
-          </h2>
+          </h1>
           <p className="scene-reveal mt-5 text-lg leading-relaxed text-white/85" style={order(2)}>
             Seven layers of cooling quilt, natural latex and encased coils, made in Wisconsin.
           </p>
