@@ -56,5 +56,5 @@ const content: WhyContent = {
 };
 
 export default function StudioGoWhySlide({ active }: { active: boolean }) {
-  return <WhySlide active={active} slideId="why" content={content} main />;
+  return <WhySlide active={active} slideId="why" content={content} />;
 }
