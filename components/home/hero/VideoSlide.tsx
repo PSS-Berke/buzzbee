@@ -46,14 +46,17 @@ const PLAYS_BEFORE_MOVING_ON = 2;
  * satisfies WCAG 2.2.2.
  *
  * `onPlayedThrough` fires once it has played through enough times to move on, and
- * `onControl` when the visitor uses its play or pause button.
+ * `onControl` when the visitor uses its play or pause button. `main` marks the slide the
+ * page opens on, which carries the h1 and loads its poster first.
  */
 export default function VideoSlide({
   active,
   onPlayedThrough,
   onControl,
+  main = false,
 }: {
   active: boolean;
+  main?: boolean;
   onPlayedThrough: () => void;
   onControl: () => void;
 }) {
@@ -62,6 +65,7 @@ export default function VideoSlide({
   const [playing, setPlaying] = useState(false);
   const [bedIndex, setBedIndex] = useState(0);
   const bed = beds[bedIndex];
+  const Heading = main ? 'h1' : 'h2';
   const queen = bed.product.sizes.find((s) => s.name === 'Queen')!;
   // null until first shown. Once the visitor pauses, coming back must not restart it.
   const userPausedRef = useRef<boolean | null>(null);
@@ -126,6 +130,7 @@ export default function VideoSlide({
           alt=""
           fill
           sizes="100vw"
+          priority={main}
           className="object-contain lg:object-top xl:object-cover xl:object-bottom"
         />
         {started && (
@@ -169,7 +174,7 @@ export default function VideoSlide({
             className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between lg:pointer-events-auto lg:ml-auto lg:w-fit lg:max-w-xs lg:flex-col lg:items-stretch lg:rounded-sm lg:bg-navy/90 lg:p-5"
           >
             <div>
-              <h2 className="font-sans text-xl font-semibold">{bed.product.name}</h2>
+              <Heading className="font-sans text-xl font-semibold">{bed.product.name}</Heading>
               <p className="text-sm text-gray-300">
                 {bed.line} {queen.name} for ${queen.price.toLocaleString('en-US')}
                 <WasPrice value={queen.compareAtPrice} className="ml-1.5" tone="dark" />.
