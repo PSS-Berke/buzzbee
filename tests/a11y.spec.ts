@@ -83,7 +83,7 @@ test('axe: appointment pop-up open', async ({ page }) => {
 });
 
 // Slides that aren't showing are inert, so the plain "/" scan only covers the first.
-for (const slide of ['Watch', 'Studio 12', 'Busby Dream']) {
+for (const slide of ['Studio 12', 'Busby Dream']) {
   test(`axe: home hero slide "${slide}"`, async ({ page }) => {
     await page.emulateMedia({ reducedMotion: 'reduce' });
     await page.goto('/');

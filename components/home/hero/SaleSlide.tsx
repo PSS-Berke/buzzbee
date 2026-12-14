@@ -12,7 +12,7 @@ const beds = ['nod', 'dream', 'studio-12', 'studio-hybrid'].map((slug) => {
   return { product, queen };
 });
 
-// The sale, loud: a bright slide right after Studio Go, with the struck prices up front.
+// The sale, loud: a bright slide right after the Studio Hybrid video, with the struck prices up front.
 // Studio Go isn't on it, so it never appears here. Prices come from the product data, so
 // they're the ones checkout charges.
 export default function SaleSlide() {
