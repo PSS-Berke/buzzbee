@@ -33,6 +33,10 @@ declare global {
  * `serverLead`: /api/reserve already sent `generate_lead` to GA4 from the server
  * (lib/ga-server.ts), so the browser skips its own copy to avoid counting the
  * booking twice. Everything else (Meta, the per-page events) still fires here.
+ *
+ * `eventId`: /api/reserve also sends Meta's Schedule from the server
+ * (lib/meta-server.ts) under this id. The pixel's Schedule carries the same id
+ * so Meta keeps one, and the booking still counts if the browser drops this one.
  */
 export default function BookingConfirmedTracker({
   date,
@@ -40,12 +44,14 @@ export default function BookingConfirmedTracker({
   mode,
   offer,
   serverLead = false,
+  eventId,
 }: {
   date?: string;
   slot?: string;
   mode: 'in-person' | 'virtual';
   offer?: BookingOffer;
   serverLead?: boolean;
+  eventId?: string;
 }) {
   useEffect(() => {
     const key = `busby_lead_${date ?? ''}_${slot ?? ''}_${mode}${offer ? `_${offer}` : ''}`;
@@ -62,15 +68,20 @@ export default function BookingConfirmedTracker({
         booking_type: mode,
       });
     }
-    window.fbq?.('track', 'Schedule', {
-      booking_type: mode,
-      ...(info ? { content_category: info.source } : {}),
-    });
+    window.fbq?.(
+      'track',
+      'Schedule',
+      {
+        booking_type: mode,
+        ...(info ? { content_category: info.source } : {}),
+      },
+      ...(eventId ? [{ eventID: eventId }] : [])
+    );
     if (info) {
       window.gtag?.('event', info.gaEvent, { booking_type: mode });
       window.fbq?.('trackCustom', info.metaEvent, { booking_type: mode });
       track(info.name);
     }
-  }, [date, slot, mode, offer, serverLead]);
+  }, [date, slot, mode, offer, serverLead, eventId]);
   return null;
 }

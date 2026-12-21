@@ -264,6 +264,7 @@ function Picker() {
         error?: string;
         code?: string;
         leadSent?: boolean;
+        eventId?: string;
       };
       if (!json.ok) {
         const taken = res.status === 409 || json.code === 'slot_taken';
@@ -283,6 +284,7 @@ function Picker() {
       // Full page load so the conversion page_view fires (see ReserveForm).
       const params = new URLSearchParams({ date, slot, mode: 'in-person' });
       if (json.leadSent) params.set('lead', 'server');
+      if (json.eventId) params.set('eid', json.eventId);
       window.location.assign(`/appointment/confirmed?${params}`);
     } catch {
       setStatus('error');
