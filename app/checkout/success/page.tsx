@@ -40,6 +40,7 @@ export default function CheckoutSuccessPage() {
           </p>
           <Suspense fallback={null}>
             <FulfillmentNote />
+            <OrderAlert />
           </Suspense>
           <Link
             href="/"
@@ -77,4 +78,22 @@ function FulfillmentNote() {
       </p>
     </div>
   );
+}
+
+// Tells the server the order is paid so the team gets the order email. The
+// server checks the session with Stripe and deduplicates, so a refresh is fine.
+function OrderAlert() {
+  const sessionId = useSearchParams().get('session_id');
+
+  useEffect(() => {
+    if (!sessionId) return;
+    fetch('/api/checkout/confirm', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionId }),
+      keepalive: true,
+    }).catch(() => {});
+  }, [sessionId]);
+
+  return null;
 }

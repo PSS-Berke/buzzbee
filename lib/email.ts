@@ -1675,3 +1675,220 @@ export async function sendAdminReservationEmail(payload: ReservationPayload): Pr
     })
   );
 }
+
+// ─── Internal: new web order ────────────────────────────────────────────────
+
+export interface OrderPayload {
+  sessionId: string;
+  paymentIntentId: string | null;
+  livemode: boolean;
+  createdAt: string;
+  name: string;
+  email: string | null;
+  phone: string | null;
+  /** pickup / delivery come from the Studio Go page; everything else ships. */
+  fulfillment: 'pickup' | 'delivery' | 'ship';
+  shippingName: string | null;
+  shippingAddress: string[] | null;
+  items: Array<{ name: string; quantity: number; unitAmount: number; lineTotal: number }>;
+  /** All amounts in cents. */
+  subtotal: number;
+  discount: number;
+  shipping: number;
+  tax: number;
+  total: number;
+  currency: string;
+}
+
+function money(cents: number, currency: string): string {
+  return new Intl.NumberFormat('en-US', { style: 'currency', currency: currency.toUpperCase() }).format(
+    cents / 100
+  );
+}
+
+const FULFILLMENT_LABEL: Record<OrderPayload['fulfillment'], string> = {
+  pickup: 'STORE PICKUP — ready in 72 hours, call to set a time',
+  delivery: 'LOCAL DELIVERY — within 96 hours, call to set a window',
+  ship: 'Ship to address',
+};
+
+export function renderAdminOrderEmail(order: OrderPayload): {
+  subject: string;
+  html: string;
+  text: string;
+} {
+  const m = (c: number) => money(c, order.currency);
+  const test = order.livemode ? '' : '[TEST] ';
+  const itemSummary = order.items.map((i) => (i.quantity > 1 ? `${i.quantity}× ${i.name}` : i.name)).join(', ');
+  const fulfillShort =
+    order.fulfillment === 'pickup' ? ' (PICKUP)' : order.fulfillment === 'delivery' ? ' (DELIVERY)' : '';
+  const subject = `${test}NEW ORDER ${m(order.total)} — ${order.name} — ${itemSummary}${fulfillShort}`;
+
+  const placed = new Date(order.createdAt).toLocaleString('en-US', {
+    timeZone: 'America/Chicago',
+    weekday: 'long',
+    month: 'long',
+    day: 'numeric',
+    hour: 'numeric',
+    minute: '2-digit',
+  });
+  const stripeUrl = order.paymentIntentId
+    ? `https://dashboard.stripe.com/${order.livemode ? '' : 'test/'}payments/${order.paymentIntentId}`
+    : null;
+
+  const rows: Array<[string, string]> = [
+    ['How', `<strong>${escapeHtml(FULFILLMENT_LABEL[order.fulfillment])}</strong>`],
+    ['Placed', escapeHtml(placed)],
+    ['Name', escapeHtml(order.name)],
+  ];
+  if (order.email) {
+    rows.push([
+      'Email',
+      `<a href="mailto:${escapeHtml(order.email)}" style="color:#203552;">${escapeHtml(order.email)}</a>`,
+    ]);
+  }
+  if (order.phone) {
+    rows.push([
+      'Phone',
+      `<a href="tel:${escapeHtml(order.phone)}" style="color:#203552;">${escapeHtml(formatPhone(order.phone))}</a>`,
+    ]);
+  }
+  if (order.shippingAddress?.length) {
+    rows.push([
+      order.fulfillment === 'delivery' ? 'Deliver to' : 'Ship to',
+      [order.shippingName, ...order.shippingAddress].filter(Boolean).map((l) => escapeHtml(l!)).join('<br />'),
+    ]);
+  }
+
+  const cell =
+    "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;color:#203552;";
+  const labelCell =
+    "padding:9px 18px 9px 0;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:13px;color:#8a8174;white-space:nowrap;vertical-align:top;";
+
+  const rowsHtml = rows
+    .map(
+      ([label, value]) => `
+            <tr>
+              <td style="${labelCell}">${label}</td>
+              <td style="padding:9px 0;${cell}">${value}</td>
+            </tr>`
+    )
+    .join('');
+
+  const itemsHtml = order.items
+    .map(
+      (i) => `
+            <tr>
+              <td style="padding:8px 0;${cell}border-bottom:1px solid #f0ebe3;"><strong>${escapeHtml(i.name)}</strong>${
+                i.quantity > 1 ? ` <span style="color:#8a8174;">× ${i.quantity} @ ${m(i.unitAmount)}</span>` : ''
+              }</td>
+              <td align="right" style="padding:8px 0;${cell}border-bottom:1px solid #f0ebe3;white-space:nowrap;">${m(i.lineTotal)}</td>
+            </tr>`
+    )
+    .join('');
+
+  const totals: Array<[string, string, boolean]> = [['Subtotal', m(order.subtotal), false]];
+  if (order.discount) totals.push(['Discount', `−${m(order.discount)}`, false]);
+  if (order.shipping) totals.push(['Shipping', m(order.shipping), false]);
+  totals.push(['Tax', m(order.tax), false]);
+  totals.push(['Total paid', m(order.total), true]);
+  const totalsHtml = totals
+    .map(
+      ([label, value, bold]) => `
+            <tr>
+              <td style="padding:4px 0;${cell}font-size:14px;color:${bold ? '#203552' : '#8a8174'};${bold ? 'font-weight:700;' : ''}">${label}</td>
+              <td align="right" style="padding:4px 0;${cell}font-size:${bold ? '17px' : '14px'};${bold ? 'font-weight:700;' : ''}">${value}</td>
+            </tr>`
+    )
+    .join('');
+
+  const html = `<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" /></head>
+<body style="margin:0;padding:0;background:#f4f4f5;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background:#f4f4f5;">
+    <tr>
+      <td align="center" style="padding:32px 16px;">
+        <table role="presentation" width="560" cellpadding="0" cellspacing="0" border="0" style="width:560px;max-width:560px;background:#ffffff;border:1px solid #e6dccd;border-radius:12px;">
+          <tr>
+            <td style="padding:24px 28px 0 28px;">
+              <div style="font-family:Georgia,'Times New Roman',serif;font-weight:700;letter-spacing:0.26em;font-size:12px;color:#8a8174;">BUSBY · INTERNAL${order.livemode ? '' : ' · TEST MODE'}</div>
+              <h1 style="margin:10px 0 0 0;font-family:Georgia,'Times New Roman',serif;font-weight:400;font-size:24px;color:#203552;">New web order · ${m(order.total)}</h1>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:18px 28px 0 28px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${itemsHtml}
+              </table>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top:8px;">${totalsHtml}
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:14px 28px 4px 28px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">${rowsHtml}
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:16px 28px 24px 28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:13px;line-height:1.6;color:#8a8174;border-top:1px solid #eee;">
+              ${stripeUrl ? `<a href="${escapeHtml(stripeUrl)}" style="color:#203552;">Open in Stripe</a> · ` : ''}Order ${escapeHtml(order.sessionId.slice(-10))}${order.email ? `<br />Reply to this email to reach ${escapeHtml(order.name)} directly.` : ''}
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+
+  const text = [
+    `${test}NEW WEB ORDER — ${m(order.total)}`,
+    '',
+    ...order.items.map(
+      (i) => `${i.quantity > 1 ? `${i.quantity} × ` : ''}${i.name} — ${m(i.lineTotal)}`
+    ),
+    '',
+    `Subtotal:   ${m(order.subtotal)}`,
+    order.discount ? `Discount:   -${m(order.discount)}` : '',
+    order.shipping ? `Shipping:   ${m(order.shipping)}` : '',
+    `Tax:        ${m(order.tax)}`,
+    `Total paid: ${m(order.total)}`,
+    '',
+    `How:        ${FULFILLMENT_LABEL[order.fulfillment]}`,
+    `Placed:     ${placed}`,
+    `Name:       ${order.name}`,
+    order.email ? `Email:      ${order.email}` : '',
+    order.phone ? `Phone:      ${formatPhone(order.phone)}` : '',
+    order.shippingAddress?.length
+      ? `${(order.fulfillment === 'delivery' ? 'Deliver to:' : 'Ship to:').padEnd(12)}${[order.shippingName, ...order.shippingAddress].filter(Boolean).join('\n            ')}`
+      : '',
+    '',
+    stripeUrl ? `Stripe:     ${stripeUrl}` : '',
+    `Order:      ${order.sessionId}`,
+  ]
+    .filter((l, idx, arr) => l !== '' || (arr[idx - 1] !== '' && idx > 0))
+    .join('\n');
+
+  return { subject, html, text };
+}
+
+/** Email the order to the booking-alert list. `idempotencyKey` stops duplicates for 24h. */
+export async function sendAdminOrderEmail(order: OrderPayload, idempotencyKey: string): Promise<void> {
+  const to = await reservationRecipients();
+  if (to.length === 0) return;
+  const { subject, html, text } = renderAdminOrderEmail(order);
+  assertSent(
+    await client().emails.send(
+      {
+        from: env.EMAIL_FROM,
+        to,
+        ...(order.email && isValidEmail(order.email) ? { replyTo: order.email } : {}),
+        subject,
+        html,
+        text,
+      },
+      { idempotencyKey }
+    )
+  );
+}
