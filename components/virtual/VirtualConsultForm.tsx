@@ -225,6 +225,7 @@ export default function VirtualConsultForm() {
         error?: string;
         code?: string;
         leadSent?: boolean;
+        eventId?: string;
       };
       if (!json.ok) {
         if (res.status === 409 || json.code === 'slot_taken') {
@@ -244,6 +245,7 @@ export default function VirtualConsultForm() {
       // URL-based Google Ads conversion on /appointment/confirmed actually fires.
       const params = new URLSearchParams({ date, slot, mode: 'virtual' });
       if (json.leadSent) params.set('lead', 'server');
+      if (json.eventId) params.set('eid', json.eventId);
       globalThis.location.assign(`/appointment/confirmed?${params}`);
     } catch {
       setStatus('error');

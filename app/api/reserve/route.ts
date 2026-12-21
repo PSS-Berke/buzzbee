@@ -9,6 +9,8 @@ import { getClientIp, rateLimit } from '@/lib/rate-limit';
 import { describeAttribution, sanitizeAttribution } from '@/lib/attribution';
 import { BOOKING_OFFERS, isVirtualSource, offerFromSource } from '@/lib/consult';
 import { sendServerLead } from '@/lib/ga-server';
+import { bookingEventId, sendServerSchedule } from '@/lib/meta-server';
+import { SITE_URL } from '@/lib/site';
 import { createVideoMeeting } from '@/lib/teams';
 
 export const runtime = 'nodejs';
@@ -36,6 +38,20 @@ interface ReservePayload {
   gclid?: string; // Google Ads click id, for per-lead attribution
   attribution?: unknown; // first and latest touch (lib/attribution.ts); cleaned below
   bb_check?: string; // honeypot
+}
+
+// The page the booking was made on, origin + path only (no query, which can
+// carry click ids), for Meta's event_source_url.
+function bookingPageUrl(referer: string | null): string {
+  try {
+    if (referer) {
+      const u = new URL(referer);
+      return `${u.origin}${u.pathname}`;
+    }
+  } catch {
+    // fall through
+  }
+  return `${SITE_URL.replace(/\/$/, '')}/appointment`;
 }
 
 function isFormPost(req: NextRequest): boolean {
@@ -247,10 +263,28 @@ export async function POST(req: NextRequest) {
     bookingType: isVirtualSource(record.source) ? 'virtual' : 'in-person',
   });
 
+  // Same for Meta's Schedule (lib/meta-server.ts). The browser pixel sends it too,
+  // with the same event id, and Meta keeps one.
+  const eventId = bookingEventId(reservationId);
+  const schedulePromise = sendServerSchedule({
+    eventId,
+    cookieHeader: req.headers.get('cookie'),
+    ip: getClientIp(req),
+    userAgent: req.headers.get('user-agent'),
+    sourceUrl: bookingPageUrl(req.headers.get('referer')),
+    email: record.email,
+    phone: record.phone,
+    firstName: record.name,
+    fbclid: cleanAttribution?.last?.fbclid || cleanAttribution?.first?.fbclid,
+    bookingType: isVirtualSource(record.source) ? 'virtual' : 'in-person',
+    contentCategory: offer ? BOOKING_OFFERS[offer].source : undefined,
+  });
+
   // Both sends are independent and non-fatal — run them concurrently so the
   // booking response waits on the slower one, not the sum.
   const [leadSent] = await Promise.all([
     leadPromise,
+    schedulePromise,
     sendAdminReservationEmail({
       ...emailPayload,
       notes: notesWithAttribution || null,
@@ -271,5 +305,6 @@ export async function POST(req: NextRequest) {
 
   // leadSent: the GA4 conversion is already recorded, so the confirmation page
   // must not send a second one.
-  return NextResponse.json({ ok: true, leadSent });
+  // eventId: the browser pixel sends its Schedule with this id so Meta keeps one.
+  return NextResponse.json({ ok: true, leadSent, eventId });
 }

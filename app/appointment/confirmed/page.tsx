@@ -60,9 +60,10 @@ export default async function AppointmentConfirmedPage({
     mode?: string;
     offer?: string;
     lead?: string;
+    eid?: string;
   }>;
 }) {
-  const { date, slot, mode, offer: offerParam, lead } = await searchParams;
+  const { date, slot, mode, offer: offerParam, lead, eid } = await searchParams;
 
   const prettyDate = date ? formatBookedDate(date) : null;
   const prettySlot = slot && isValidSlot(slot) ? formatSlot(slot) : null;
@@ -90,6 +91,7 @@ export default async function AppointmentConfirmedPage({
           mode={isVirtual ? 'virtual' : 'in-person'}
           offer={offer}
           serverLead={lead === 'server'}
+          eventId={eid && /^booking-\d+$/.test(eid) ? eid : undefined}
         />
         {/* ── Confirmation ── */}
         <div className="text-center mb-12">

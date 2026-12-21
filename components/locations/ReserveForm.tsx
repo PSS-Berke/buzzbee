@@ -234,6 +234,7 @@ export default function ReserveForm({
         error?: string;
         code?: string;
         leadSent?: boolean;
+        eventId?: string;
       };
       if (!json.ok) {
         if (res.status === 409 || json.code === 'slot_taken') {
@@ -272,6 +273,7 @@ export default function ReserveForm({
       if (offer) params.set('offer', offer);
       // The server already sent the GA4 conversion; the page must not repeat it.
       if (json.leadSent) params.set('lead', 'server');
+      if (json.eventId) params.set('eid', json.eventId);
       window.location.assign(`/appointment/confirmed?${params}`);
     } catch {
       setStatus('error');
