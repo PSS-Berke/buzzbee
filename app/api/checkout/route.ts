@@ -105,9 +105,11 @@ export async function POST(req: NextRequest) {
         enabled: true,
       },
       allow_promotion_codes: true,
+      // {CHECKOUT_SESSION_ID} is filled in by Stripe; the success page hands it
+      // to /api/checkout/confirm, which emails the order to the team.
       success_url: fulfillment
-        ? `${origin}/checkout/success?fulfillment=${fulfillment}`
-        : `${origin}/checkout/success`,
+        ? `${origin}/checkout/success?fulfillment=${fulfillment}&session_id={CHECKOUT_SESSION_ID}`
+        : `${origin}/checkout/success?session_id={CHECKOUT_SESSION_ID}`,
       // The Studio Go page is the only caller that sets fulfillment; send
       // shoppers who back out there instead of to the cart.
       cancel_url: fulfillment

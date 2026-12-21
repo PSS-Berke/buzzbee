@@ -1,5 +1,6 @@
 import 'server-only';
 import {
+  renderAdminOrderEmail,
   renderAdminReservationEmail,
   renderUserReminderEmail,
   renderUserReservationEmail,
@@ -7,6 +8,8 @@ import {
   renderUserStartingSoonEmail,
 } from '@/lib/email';
 import {
+  SAMPLE_ORDER,
+  SAMPLE_PICKUP_ORDER,
   SAMPLE_RESERVATION,
   SAMPLE_SALE_RESERVATION,
   SAMPLE_SENIOR_RESERVATION,
@@ -120,6 +123,21 @@ export const EMAIL_TEMPLATES: Record<string, EmailTemplateMeta> = {
     recipient: 'RESERVATIONS_INBOX_EMAIL (team)',
     trigger: 'POST /api/reserve (video booking)',
     render: () => renderAdminReservationEmail(SAMPLE_VIDEO_RESERVATION),
+  },
+  'admin-order': {
+    title: 'Internal — new web order',
+    description:
+      'Sent to the team when a Stripe checkout is paid: items, totals, customer, and where it goes. Reply-to is the customer.',
+    recipient: 'Booking alert list (team)',
+    trigger: 'Order-confirmed page, with the Stripe webhook as backup',
+    render: () => renderAdminOrderEmail(SAMPLE_ORDER),
+  },
+  'admin-order-pickup': {
+    title: 'Internal — new Studio Go pickup order',
+    description: 'The order email for a Studio Go store pickup; the subject says PICKUP.',
+    recipient: 'Booking alert list (team)',
+    trigger: 'Order-confirmed page, with the Stripe webhook as backup',
+    render: () => renderAdminOrderEmail(SAMPLE_PICKUP_ORDER),
   },
 };
 
