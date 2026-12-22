@@ -5,6 +5,7 @@ import { resolveLineItem } from '@/data/products';
 import { sanitizeAttribution } from '@/lib/attribution';
 import { checkoutTracking } from '@/lib/order-tracking';
 import { isEventId, sendShopEvent } from '@/lib/shop-events';
+import { saveShopStep } from '@/lib/shop-record';
 
 export const runtime = 'nodejs';
 
@@ -90,7 +91,8 @@ export async function POST(req: NextRequest) {
     }));
 
     // Which visitor and ad this checkout came from, kept on the order itself.
-    const tracking = checkoutTracking(req, sanitizeAttribution(attribution));
+    const cameFrom = sanitizeAttribution(attribution);
+    const tracking = checkoutTracking(req, cameFrom);
 
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
@@ -134,8 +136,17 @@ export async function POST(req: NextRequest) {
         : `${origin}/checkout/cancel`,
     });
 
+    // Both after the reply, so counting never slows the trip to payment.
+    after(() =>
+      saveShopStep({
+        eventId: `checkout-${tracking.orderNumber}`,
+        event: 'checkout',
+        items: resolved.map((item) => item!),
+        orderNumber: tracking.orderNumber,
+        attribution: cameFrom,
+      })
+    );
     if (isEventId(eventId)) {
-      // After the reply, so counting never slows the trip to payment.
       after(() =>
         sendShopEvent({
           name: 'InitiateCheckout',

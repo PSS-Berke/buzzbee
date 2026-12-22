@@ -2,7 +2,7 @@ import 'server-only';
 import { randomBytes } from 'node:crypto';
 import type { NextRequest } from 'next/server';
 import type Stripe from 'stripe';
-import { describeAttribution, type Attribution } from './attribution';
+import { channelLabel, creditedTouch, describeAttribution, type Attribution } from './attribution';
 import { gaIdsFromCookies, postGaEvents } from './ga-server';
 import { metaVisitor, postMetaEvent, type MetaVisitor } from './meta-server';
 import { gaPurchaseParams, gaRefundParams, metaItemsData, purchaseEventId, type TrackedOrder } from './event-shapes';
@@ -47,10 +47,16 @@ export function checkoutTracking(req: NextRequest, attribution: Attribution | un
     optedOut,
   });
   const orderNumber = newOrderNumber(new Date(), () => randomBytes(1)[0]);
+  const credited = creditedTouch(attribution);
 
   const candidates: Record<string, string | undefined> = {
     order_number: orderNumber,
     came_from: describeAttribution(attribution)?.oneLine.slice(0, METADATA_MAX),
+    channel: credited && channelLabel(credited),
+    utm_source: credited?.utm_source,
+    utm_medium: credited?.utm_medium,
+    utm_campaign: credited?.utm_campaign,
+    utm_content: credited?.utm_content,
     ga_client_id: clientId,
     ga_session_id: sessionId,
     meta_fbp: visitor.fbp,

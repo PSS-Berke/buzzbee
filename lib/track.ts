@@ -62,7 +62,7 @@ function googleCart(items: TrackItem[]): Params {
   return { currency: 'USD', value: itemsValue(items), items: gaItems(items) };
 }
 
-/** Meta's server copy of a step, for browsers that block or drop the pixel. */
+/** The server's copy of a step: for Meta, in case the pixel is blocked, and for our own tables. */
 function serverCopy(event: 'ViewContent' | 'AddToCart', item: TrackItem, eventId: string) {
   if (!isLiveSite()) return;
   fetch('/api/track', {

@@ -4,13 +4,15 @@ import { sanitizeAttribution } from '@/lib/attribution';
 import { metaVisitor } from '@/lib/meta-server';
 import { getClientIp, rateLimit } from '@/lib/rate-limit';
 import { isEventId, sendShopEvent } from '@/lib/shop-events';
+import { saveShopStep } from '@/lib/shop-record';
 
 export const runtime = 'nodejs';
 
 const BOT = /bot|crawl|spider|slurp|headless|lighthouse|preview/i;
 
 /**
- * Server copy of a product view or a cart add, for Meta (lib/shop-events.ts).
+ * Server copy of a product view or a cart add, for Meta (lib/shop-events.ts) and
+ * for our own record (lib/shop-record.ts).
  * Called by lib/track.ts next to the pixel event. The product, price and name
  * come from data/products.ts, never from the request. Always answers 204: the
  * page has nothing to do with the outcome.
@@ -20,7 +22,6 @@ export async function POST(req: NextRequest) {
   const userAgent = req.headers.get('user-agent') ?? '';
   // Only our own pages, and only people.
   if (req.headers.get('sec-fetch-site') !== 'same-origin' || !userAgent || BOT.test(userAgent)) return done;
-  if (!process.env.META_CAPI_TOKEN) return done;
 
   let body: { event?: unknown; eventId?: unknown; productId?: unknown; size?: unknown; attribution?: unknown };
   try {
@@ -48,7 +49,11 @@ export async function POST(req: NextRequest) {
 
   after(async () => {
     const { allowed } = await rateLimit('track', ip);
-    if (allowed) await sendShopEvent({ name: event, eventId, items: [item], visitor, sourceUrl });
+    if (!allowed) return;
+    await Promise.all([
+      sendShopEvent({ name: event, eventId, items: [item], visitor, sourceUrl }),
+      saveShopStep({ eventId, event: event === 'ViewContent' ? 'view' : 'add_to_cart', items: [item], attribution }),
+    ]);
   });
   return done;
 }
