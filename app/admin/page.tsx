@@ -1,5 +1,5 @@
 import Link from 'next/link';
-import { listReservations, listSubscribes } from '@/lib/db';
+import { listReservations, listSubscribes, listWebOrders, summarizeShopByChannel } from '@/lib/db';
 import { formatSlot } from '@/lib/slots';
 import { formatPhone } from '@/lib/submissions';
 
@@ -38,8 +38,35 @@ function fmtVisitDate(value: string | Date | null): string {
   });
 }
 
+function fmtChicago(value: Date): string {
+  return new Date(value).toLocaleString('en-US', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: 'America/Chicago',
+  });
+}
+
+function fmtMoney(cents: number): string {
+  return (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
+}
+
+const SUMMARY_DAYS = 30;
+
+/** Null when the read failed, so the rest of the page still shows. */
+function orNull<T>(read: Promise<T>): Promise<T | null> {
+  return read.catch((err) => {
+    console.error('[admin] could not load orders', err);
+    return null;
+  });
+}
+
 export default async function AdminPage() {
-  const [subs, reservs] = await Promise.all([listSubscribes(200), listReservations(200)]);
+  const [subs, reservs, orders, channels] = await Promise.all([
+    listSubscribes(200),
+    listReservations(200),
+    orNull(listWebOrders(200)),
+    orNull(summarizeShopByChannel(SUMMARY_DAYS)),
+  ]);
 
   return (
     <div className="min-h-screen bg-gray-50 p-6 md:p-10 font-sans">
@@ -51,7 +78,7 @@ export default async function AdminPage() {
               Latest 200 of each. Use CSV export for the full history.
             </p>
           </div>
-          <div className="flex gap-2">
+          <div className="flex flex-wrap gap-2">
             <Link
               href="/admin/emails"
               className="px-4 py-2 bg-white border border-gray-200 text-navy rounded-full text-sm font-medium hover:bg-gray-50"
@@ -64,6 +91,18 @@ export default async function AdminPage() {
             >
               Notification recipients
             </Link>
+            <a
+              href="/api/admin/export?type=orders"
+              className="px-4 py-2 bg-white border border-gray-200 text-navy rounded-full text-sm font-medium hover:bg-gray-50"
+            >
+              Export orders (CSV)
+            </a>
+            <a
+              href="/api/admin/export?type=shopping"
+              className="px-4 py-2 bg-white border border-gray-200 text-navy rounded-full text-sm font-medium hover:bg-gray-50"
+            >
+              Export shopping steps (CSV)
+            </a>
             <a
               href="/api/admin/export?type=subscribes"
               className="px-4 py-2 bg-navy text-white rounded-full text-sm font-medium hover:bg-navy/90"
@@ -78,6 +117,128 @@ export default async function AdminPage() {
             </a>
           </div>
         </header>
+
+        <section className="mb-12">
+          <h2 className="text-xl font-serif text-navy mb-3">
+            Online orders <span className="text-gray-600 text-base">({orders?.length ?? '—'})</span>
+          </h2>
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Online orders table"
+            className="bg-white rounded-xl border border-gray-200 overflow-x-auto"
+          >
+            <table className="w-full text-sm">
+              <thead className="bg-gray-50 border-b border-gray-200 text-left">
+                <tr>
+                  <th className="px-4 py-3 font-semibold text-navy">Paid</th>
+                  <th className="px-4 py-3 font-semibold text-navy">Customer</th>
+                  <th className="px-4 py-3 font-semibold text-navy">Items</th>
+                  <th className="px-4 py-3 font-semibold text-navy">Delivery</th>
+                  <th className="px-4 py-3 font-semibold text-navy">Came from</th>
+                  <th className="px-4 py-3 font-semibold text-navy text-right">Total</th>
+                </tr>
+              </thead>
+              <tbody>
+                {!orders?.length && (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-gray-600">
+                      {orders ? 'No online orders yet.' : 'Orders could not be loaded. Try again in a minute.'}
+                    </td>
+                  </tr>
+                )}
+                {orders?.map((o) => (
+                  <tr key={o.stripe_session_id} className="border-b border-gray-100 last:border-0 align-top">
+                    <td className="px-4 py-2.5 text-navy whitespace-nowrap">
+                      <div className="font-medium">{fmtChicago(o.paid_at)}</div>
+                      <div className="text-xs text-gray-600 mt-0.5">{o.order_number}</div>
+                    </td>
+                    <td className="px-4 py-2.5 text-gray-600">
+                      <div className="font-medium text-navy">{o.name || '—'}</div>
+                      <div>{o.email}</div>
+                      {o.phone && (
+                        <div className="text-xs">
+                          <a href={`tel:${o.phone}`} className="text-gray-600 hover:text-navy underline">
+                            {formatPhone(o.phone)}
+                          </a>
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-gray-600">
+                      {o.items.map((item, i) => (
+                        <div key={i}>{item}</div>
+                      ))}
+                    </td>
+                    <td className="px-4 py-2.5 text-gray-600">
+                      <div className="capitalize">{o.fulfillment}</div>
+                      {o.ship_line1 && (
+                        <div className="text-xs">
+                          {[o.ship_line1, o.ship_line2, o.ship_city, o.ship_state, o.ship_postal_code]
+                            .filter(Boolean)
+                            .join(', ')}
+                        </div>
+                      )}
+                    </td>
+                    <td className="px-4 py-2.5 text-gray-600 text-xs max-w-xs">{o.came_from || '—'}</td>
+                    <td className="px-4 py-2.5 text-navy font-medium text-right whitespace-nowrap">
+                      {fmtMoney(o.total_cents)}
+                      {o.refunded_cents > 0 && (
+                        <div className="text-xs font-normal text-gray-600">
+                          {fmtMoney(o.refunded_cents)} refunded
+                        </div>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <section className="mb-12">
+          <h2 className="text-xl font-serif text-navy mb-1">Shopping by source, last {SUMMARY_DAYS} days</h2>
+          <p className="text-sm text-gray-600 mb-3">
+            How many times each step happened, by where the visitor came from. Sales are after refunds, tax included.
+          </p>
+          <div
+            tabIndex={0}
+            role="region"
+            aria-label="Shopping by source table"
+            className="bg-white rounded-xl border border-gray-200 overflow-x-auto"
+          >
+            <table className="w-full text-sm">
+              <thead className="bg-gray-50 border-b border-gray-200 text-left">
+                <tr>
+                  <th className="px-4 py-3 font-semibold text-navy">Came from</th>
+                  <th className="px-4 py-3 font-semibold text-navy text-right">Product views</th>
+                  <th className="px-4 py-3 font-semibold text-navy text-right">Added to cart</th>
+                  <th className="px-4 py-3 font-semibold text-navy text-right">Checkouts started</th>
+                  <th className="px-4 py-3 font-semibold text-navy text-right">Orders</th>
+                  <th className="px-4 py-3 font-semibold text-navy text-right">Sales</th>
+                </tr>
+              </thead>
+              <tbody>
+                {!channels?.length && (
+                  <tr>
+                    <td colSpan={6} className="px-4 py-8 text-center text-gray-600">
+                      {channels ? 'Nothing recorded yet.' : 'This could not be loaded. Try again in a minute.'}
+                    </td>
+                  </tr>
+                )}
+                {channels?.map((c) => (
+                  <tr key={c.channel} className="border-b border-gray-100 last:border-0">
+                    <td className="px-4 py-2.5 font-medium text-navy">{c.channel}</td>
+                    <td className="px-4 py-2.5 text-gray-600 text-right">{c.views}</td>
+                    <td className="px-4 py-2.5 text-gray-600 text-right">{c.carts}</td>
+                    <td className="px-4 py-2.5 text-gray-600 text-right">{c.checkouts}</td>
+                    <td className="px-4 py-2.5 text-gray-600 text-right">{c.orders}</td>
+                    <td className="px-4 py-2.5 text-navy font-medium text-right">{fmtMoney(c.sales_cents)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </section>
 
         <section className="mb-12">
           <h2 className="text-xl font-serif text-navy mb-3">

@@ -4,6 +4,7 @@
 // Run with:  node --env-file=.env.local scripts/init-db.mjs
 
 import { neon } from '@neondatabase/serverless';
+import { SHOP_TABLES } from '../lib/shop-tables.mjs';
 
 if (!process.env.DATABASE_URL) {
   console.error('DATABASE_URL is not set. Did you pass --env-file=.env.local?');
@@ -67,6 +68,7 @@ const statements = [
     label      text,
     created_at timestamptz not null default now()
   )`,
+  ...SHOP_TABLES,
 ];
 
 for (const stmt of statements) {

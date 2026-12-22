@@ -1,6 +1,7 @@
 import 'server-only';
 import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
 import { env } from './env';
+import { SHOP_TABLES } from './shop-tables.mjs';
 
 let _sql: NeonQueryFunction<false, false> | null = null;
 
@@ -342,4 +343,261 @@ export async function listAllReservations(): Promise<ReservationRow[]> {
     from reservations
     order by created_at desc
   `) as ReservationRow[];
+}
+
+// --- Online orders and the shopping steps before them ------------------------
+// Tables in lib/shop-tables.mjs. Written through lib/shop-record.ts, never from
+// a route directly: that is what keeps a database problem away from customers.
+
+export interface WebOrderInput {
+  stripe_session_id: string;
+  order_number: string;
+  stripe_payment_intent_id: string | null;
+  /** ISO time. */
+  paid_at: string;
+  fulfillment: string;
+  name: string | null;
+  email: string | null;
+  phone: string | null;
+  ship_name: string | null;
+  ship_line1: string | null;
+  ship_line2: string | null;
+  ship_city: string | null;
+  ship_state: string | null;
+  ship_postal_code: string | null;
+  currency: string;
+  subtotal_cents: number;
+  discount_cents: number;
+  shipping_cents: number;
+  tax_cents: number;
+  total_cents: number;
+  channel: string | null;
+  utm_source: string | null;
+  utm_medium: string | null;
+  utm_campaign: string | null;
+  utm_content: string | null;
+  came_from: string | null;
+  items: Array<{
+    line_no: number;
+    product_id: string | null;
+    name: string;
+    size: string | null;
+    quantity: number;
+    subtotal_cents: number;
+    discount_cents: number;
+  }>;
+}
+
+export interface WebOrderRow extends Omit<WebOrderInput, 'paid_at' | 'items'> {
+  paid_at: Date;
+  /** e.g. ["Studio Go, Queen x 1"] */
+  items: string[];
+  /** Refunds that went through or are on their way. */
+  refunded_cents: number;
+}
+
+export interface RefundInput {
+  stripe_refund_id: string;
+  stripe_payment_intent_id: string;
+  amount_cents: number;
+  status: string;
+  reason: string | null;
+  /** ISO time. */
+  refunded_at: string;
+}
+
+export interface ShopEventInput {
+  event_id: string;
+  event: 'view' | 'add_to_cart' | 'checkout';
+  items: Array<{ product_id: string; name: string; size: string; quantity: number; price_cents: number }>;
+  value_cents: number;
+  order_number: string | null;
+  channel: string | null;
+  utm_source: string | null;
+  utm_medium: string | null;
+  utm_campaign: string | null;
+  utm_content: string | null;
+  utm_term: string | null;
+  referrer: string | null;
+  landing: string | null;
+}
+
+export interface ShopEventRow extends Omit<ShopEventInput, 'items'> {
+  created_at: Date;
+  items: string[];
+}
+
+export interface ChannelSummary {
+  channel: string;
+  views: number;
+  carts: number;
+  checkouts: number;
+  orders: number;
+  /** Paid, less refunds. */
+  sales_cents: number;
+}
+
+function isMissingTable(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && 'code' in err && err.code === '42P01');
+}
+
+/** Run a write, creating the shop tables first if this database has none yet. */
+async function withShopTables(write: () => Promise<unknown>): Promise<void> {
+  try {
+    await write();
+  } catch (err) {
+    if (!isMissingTable(err)) throw err;
+    // One transaction behind a lock: two visitors arriving together after the
+    // release must not both create the tables.
+    await sql().transaction([
+      sql().query(`select pg_advisory_xact_lock(hashtext('busby shop tables'))`),
+      ...SHOP_TABLES.map((statement) => sql().query(statement)),
+    ]);
+    await write();
+  }
+}
+
+/** Until the first write the tables do not exist, which reads the same as empty. */
+async function readShopTables<T>(read: () => Promise<unknown>): Promise<T[]> {
+  try {
+    return (await read()) as T[];
+  } catch (err) {
+    if (isMissingTable(err)) return [];
+    throw err;
+  }
+}
+
+/**
+ * Save a paid order and its items. The Checkout Session id is the key, so the
+ * order-confirmed page, the webhook and the nightly check can all report the
+ * same order and it is saved once. One statement, so never half an order.
+ */
+export async function insertWebOrder(o: WebOrderInput): Promise<void> {
+  await withShopTables(
+    () => sql()`
+      with saved as (
+        insert into web_orders
+          (stripe_session_id, order_number, stripe_payment_intent_id, paid_at, fulfillment,
+           name, email, phone,
+           ship_name, ship_line1, ship_line2, ship_city, ship_state, ship_postal_code,
+           currency, subtotal_cents, discount_cents, shipping_cents, tax_cents, total_cents,
+           channel, utm_source, utm_medium, utm_campaign, utm_content, came_from)
+        values
+          (${o.stripe_session_id}, ${o.order_number}, ${o.stripe_payment_intent_id}, ${o.paid_at}, ${o.fulfillment},
+           ${o.name}, ${o.email}, ${o.phone},
+           ${o.ship_name}, ${o.ship_line1}, ${o.ship_line2}, ${o.ship_city}, ${o.ship_state}, ${o.ship_postal_code},
+           ${o.currency}, ${o.subtotal_cents}, ${o.discount_cents}, ${o.shipping_cents}, ${o.tax_cents}, ${o.total_cents},
+           ${o.channel}, ${o.utm_source}, ${o.utm_medium}, ${o.utm_campaign}, ${o.utm_content}, ${o.came_from})
+        on conflict (stripe_session_id) do nothing
+        returning stripe_session_id
+      )
+      insert into web_order_items
+        (stripe_session_id, line_no, product_id, name, size, quantity, subtotal_cents, discount_cents)
+      select saved.stripe_session_id, i.line_no, i.product_id, i.name, i.size, i.quantity, i.subtotal_cents, i.discount_cents
+        from saved,
+             jsonb_to_recordset(${JSON.stringify(o.items)}::jsonb) as i
+               (line_no int, product_id text, name text, size text, quantity int, subtotal_cents int, discount_cents int)
+    `
+  );
+}
+
+/** Save a refund next to its order, or update its status. Does nothing for a payment that is not a saved order. */
+export async function insertRefund(r: RefundInput): Promise<void> {
+  await withShopTables(
+    () => sql()`
+      insert into web_order_refunds
+        (stripe_refund_id, stripe_session_id, amount_cents, status, reason, refunded_at)
+      select ${r.stripe_refund_id}, stripe_session_id, ${r.amount_cents}::int, ${r.status}, ${r.reason}, ${r.refunded_at}::timestamptz
+        from web_orders
+       where stripe_payment_intent_id = ${r.stripe_payment_intent_id}
+      on conflict (stripe_refund_id) do update set status = excluded.status
+    `
+  );
+}
+
+export async function insertShopEvent(e: ShopEventInput): Promise<void> {
+  await withShopTables(
+    () => sql()`
+      insert into shop_events
+        (event_id, event, items, value_cents, order_number,
+         channel, utm_source, utm_medium, utm_campaign, utm_content, utm_term, referrer, landing)
+      values
+        (${e.event_id}, ${e.event}, ${JSON.stringify(e.items)}::jsonb, ${e.value_cents}, ${e.order_number},
+         ${e.channel}, ${e.utm_source}, ${e.utm_medium}, ${e.utm_campaign}, ${e.utm_content}, ${e.utm_term},
+         ${e.referrer}, ${e.landing})
+      on conflict (event_id) do nothing
+    `
+  );
+}
+
+/** Newest first. `limit` null is everything, for the CSV export. */
+export async function listWebOrders(limit: number | null): Promise<WebOrderRow[]> {
+  return readShopTables<WebOrderRow>(
+    () => sql()`
+      select o.*,
+             coalesce((select array_agg(i.name || coalesce(', ' || i.size, '') || ' x ' || i.quantity order by i.line_no)
+                         from web_order_items i
+                        where i.stripe_session_id = o.stripe_session_id), '{}') as items,
+             coalesce((select sum(r.amount_cents)
+                         from web_order_refunds r
+                        where r.stripe_session_id = o.stripe_session_id
+                          and r.status not in ('failed', 'canceled')), 0)::int as refunded_cents
+        from web_orders o
+       order by o.paid_at desc
+       limit ${limit}::int
+    `
+  );
+}
+
+/** Newest first. `limit` null is everything, for the CSV export. */
+export async function listShopEvents(limit: number | null): Promise<ShopEventRow[]> {
+  return readShopTables<ShopEventRow>(
+    () => sql()`
+      select event_id, event, value_cents, order_number, channel, utm_source, utm_medium, utm_campaign,
+             utm_content, utm_term, referrer, landing, created_at,
+             array(select (i->>'name') || ', ' || (i->>'size') || ' x ' || (i->>'quantity')
+                     from jsonb_array_elements(items) i) as items
+        from shop_events
+       order by created_at desc
+       limit ${limit}::int
+    `
+  );
+}
+
+/** Shopping steps, orders and sales of the last `days` days, by where visitors came from. */
+export async function summarizeShopByChannel(days: number): Promise<ChannelSummary[]> {
+  return readShopTables<ChannelSummary>(
+    () => sql()`
+      with steps as (
+        select coalesce(channel, 'Unknown') as channel,
+               count(*) filter (where event = 'view')        as views,
+               count(*) filter (where event = 'add_to_cart') as carts,
+               count(*) filter (where event = 'checkout')    as checkouts
+          from shop_events
+         where created_at > now() - make_interval(days => ${days}::int)
+         group by 1
+      ), refunds as (
+        select stripe_session_id, sum(amount_cents) as cents
+          from web_order_refunds
+         where status not in ('failed', 'canceled')
+         group by 1
+      ), sales as (
+        select coalesce(o.channel, 'Unknown') as channel,
+               count(*) as orders,
+               sum(o.total_cents - coalesce(r.cents, 0)) as sales_cents
+          from web_orders o
+          left join refunds r using (stripe_session_id)
+         where o.paid_at > now() - make_interval(days => ${days}::int)
+         group by 1
+      )
+      select channel,
+             coalesce(views, 0)::int       as views,
+             coalesce(carts, 0)::int       as carts,
+             coalesce(checkouts, 0)::int   as checkouts,
+             coalesce(orders, 0)::int      as orders,
+             coalesce(sales_cents, 0)::int as sales_cents
+        from steps full join sales using (channel)
+       order by sales_cents desc, checkouts desc, views desc
+    `
+  );
 }

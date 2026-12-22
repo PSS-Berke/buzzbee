@@ -2,6 +2,7 @@ import 'server-only';
 import type Stripe from 'stripe';
 import { stripeClient } from './stripe';
 import { sendAdminOrderEmail, type OrderPayload } from './email';
+import { saveOrder, saveRefunds } from './shop-record';
 import {
   googleAdsPurchase,
   toTrackedOrder,
@@ -11,9 +12,9 @@ import {
 } from './order-tracking';
 import type { TrackedOrder } from './event-shapes';
 
-// Stripe Checkout is the only record of a web order: the site keeps no copy.
-// This turns a paid Checkout Session into the internal "New order" email and one
-// counted sale in Google Analytics and Meta (lib/order-tracking.ts).
+// This turns a paid Checkout Session into the internal "New order" email, one
+// counted sale in Google Analytics and Meta (lib/order-tracking.ts), and one row
+// in our own orders table (lib/shop-record.ts). Each works without the others.
 //
 // Three callers reach it for the same order:
 // - the order-confirmed page (works with no Stripe setup)
@@ -23,7 +24,8 @@ import type { TrackedOrder } from './event-shapes';
 //
 // What is done is noted on the Stripe payment, so a later caller skips it. Two
 // callers arriving together are still safe: the email has a Resend idempotency
-// key per session, and Google and Meta drop a repeat of the same order number.
+// key per session, Google and Meta drop a repeat of the same order number, and
+// the orders table takes a session once.
 
 function toOrderPayload(session: Stripe.Checkout.Session): OrderPayload {
   const customer = session.customer_details;
@@ -77,7 +79,7 @@ export type OrderResult =
   | { status: 'done'; livemode: boolean; order: TrackedOrder; ads?: GoogleAdsPurchase; emailed: boolean };
 
 /**
- * Email and count a Checkout Session if it is paid. Safe to call any number of
+ * Email, count and save a Checkout Session if it is paid. Safe to call any number of
  * times. `emailed` is false when the email failed, so the webhook can ask
  * Stripe to try again.
  */
@@ -91,7 +93,7 @@ export async function processOrder(sessionId: string): Promise<OrderResult> {
   const paidAt = new Date((payment?.created ?? session.created) * 1000);
   const done = payment?.metadata ?? {};
 
-  const [emailed, tracked] = await Promise.all([
+  const [emailed, tracked, saved] = await Promise.all([
     done.order_emailed
       ? true
       : sendAdminOrderEmail(toOrderPayload(session), `order-alert/${session.id}`).then(
@@ -102,11 +104,13 @@ export async function processOrder(sessionId: string): Promise<OrderResult> {
           }
         ),
     done.order_tracked ? true : trackPurchase(session, paidAt),
+    done.order_saved ? true : saveOrder(session, paidAt),
   ]);
 
   const note: Record<string, string> = {};
   if (emailed && !done.order_emailed) note.order_emailed = new Date().toISOString();
   if (tracked && !done.order_tracked) note.order_tracked = new Date().toISOString();
+  if (saved && !done.order_saved) note.order_saved = new Date().toISOString();
   if (payment && Object.keys(note).length) {
     await stripe.paymentIntents
       .update(payment.id, { metadata: note })
@@ -122,9 +126,10 @@ export async function processOrder(sessionId: string): Promise<OrderResult> {
   };
 }
 
-/** Take a refund (full or partial) made in Stripe off the reported revenue. */
+/** Take a refund (full or partial) made in Stripe off the reported revenue, and save it. */
 export async function processRefund(paymentIntentId: string, refundedCents: number): Promise<void> {
   const stripe = stripeClient();
+  await saveRefunds({ payment_intent: paymentIntentId });
   const { data } = await stripe.checkout.sessions.list({ payment_intent: paymentIntentId, limit: 1 });
   if (!data[0]) return;
   await trackRefund(
@@ -134,8 +139,8 @@ export async function processRefund(paymentIntentId: string, refundedCents: numb
 }
 
 /**
- * Finish any paid order from the last few days that nobody has emailed or
- * counted yet: the customer closed the tab and the webhook is off or failed.
+ * Finish any paid order from the last few days that nobody has emailed, counted
+ * or saved yet: the customer closed the tab and the webhook is off or failed.
  */
 export async function finishMissedOrders(days: number): Promise<{ checked: number; finished: number }> {
   const since = Math.floor(Date.now() / 1000) - days * 86_400;
@@ -151,7 +156,9 @@ export async function finishMissedOrders(days: number): Promise<{ checked: numbe
     if (!session.metadata?.order_number || session.payment_status === 'unpaid') continue;
     checked++;
     const payment = typeof session.payment_intent === 'object' ? session.payment_intent : null;
-    if (!payment || (payment.metadata.order_emailed && payment.metadata.order_tracked)) continue;
+    if (!payment) continue;
+    const { order_emailed, order_tracked, order_saved } = payment.metadata;
+    if (order_emailed && order_tracked && order_saved) continue;
     try {
       await processOrder(session.id);
       finished++;

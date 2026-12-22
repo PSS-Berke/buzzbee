@@ -161,6 +161,13 @@ export function readAttribution(): Attribution {
   return { ...(first ? { first } : {}), ...(last ? { last } : {}) };
 }
 
+// ── Server side: store it ───────────────────────────────────────────────────
+
+/** The arrival a step or an order is credited to: the latest one that came from somewhere. */
+export function creditedTouch(attr: Attribution | undefined): Touch | undefined {
+  return attr?.last ?? attr?.first;
+}
+
 // ── Server side: describe it for people ─────────────────────────────────────
 
 const META_SOURCES: Record<string, string> = {
