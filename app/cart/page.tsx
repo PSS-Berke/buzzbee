@@ -1,12 +1,22 @@
 'use client';
 
+import { useEffect, useRef } from 'react';
 import Link from 'next/link';
 import { ArrowLeft, ArrowRight, ShoppingBag } from 'lucide-react';
-import { useCart } from '@/contexts/CartContext';
+import { toTrackItem, useCart } from '@/contexts/CartContext';
 import CartItem from '@/components/cart/CartItem';
+import { trackViewCart } from '@/lib/track';
 
 export default function CartPage() {
   const { state, subtotal, clearCart } = useCart();
+
+  // The saved cart loads a moment after the page, so wait for it, then count once.
+  const viewedRef = useRef(false);
+  useEffect(() => {
+    if (viewedRef.current || state.items.length === 0) return;
+    viewedRef.current = true;
+    trackViewCart(state.items.map(toTrackItem));
+  }, [state.items]);
 
   if (state.items.length === 0) {
     return (

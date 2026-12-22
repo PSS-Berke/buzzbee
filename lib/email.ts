@@ -1698,6 +1698,10 @@ export interface OrderPayload {
   tax: number;
   total: number;
   currency: string;
+  /** The number Google Analytics, Google Ads and Meta know this order by. */
+  orderNumber?: string | null;
+  /** Which ad, search or link brought the customer (lib/attribution.ts). */
+  cameFrom?: string | null;
 }
 
 function money(cents: number, currency: string): string {
@@ -1759,6 +1763,8 @@ export function renderAdminOrderEmail(order: OrderPayload): {
       [order.shippingName, ...order.shippingAddress].filter(Boolean).map((l) => escapeHtml(l!)).join('<br />'),
     ]);
   }
+
+  rows.push(['Came from', escapeHtml(order.cameFrom ?? 'Not recorded')]);
 
   const cell =
     "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:15px;line-height:1.5;color:#203552;";
@@ -1832,7 +1838,7 @@ export function renderAdminOrderEmail(order: OrderPayload): {
           </tr>
           <tr>
             <td style="padding:16px 28px 24px 28px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;font-size:13px;line-height:1.6;color:#8a8174;border-top:1px solid #eee;">
-              ${stripeUrl ? `<a href="${escapeHtml(stripeUrl)}" style="color:#203552;">Open in Stripe</a> · ` : ''}Order ${escapeHtml(order.sessionId.slice(-10))}${order.email ? `<br />Reply to this email to reach ${escapeHtml(order.name)} directly.` : ''}
+              ${stripeUrl ? `<a href="${escapeHtml(stripeUrl)}" style="color:#203552;">Open in Stripe</a> · ` : ''}Order ${escapeHtml(order.orderNumber ?? order.sessionId.slice(-10))}${order.email ? `<br />Reply to this email to reach ${escapeHtml(order.name)} directly.` : ''}
             </td>
           </tr>
         </table>
@@ -1863,9 +1869,10 @@ export function renderAdminOrderEmail(order: OrderPayload): {
     order.shippingAddress?.length
       ? `${(order.fulfillment === 'delivery' ? 'Deliver to:' : 'Ship to:').padEnd(12)}${[order.shippingName, ...order.shippingAddress].filter(Boolean).join('\n            ')}`
       : '',
+    `Came from:  ${order.cameFrom ?? 'Not recorded'}`,
     '',
     stripeUrl ? `Stripe:     ${stripeUrl}` : '',
-    `Order:      ${order.sessionId}`,
+    `Order:      ${order.orderNumber ? `${order.orderNumber} (${order.sessionId})` : order.sessionId}`,
   ]
     .filter((l, idx, arr) => l !== '' || (arr[idx - 1] !== '' && idx > 0))
     .join('\n');

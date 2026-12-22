@@ -1,7 +1,10 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { after, NextRequest, NextResponse } from 'next/server';
 import Stripe from 'stripe';
 import https from 'https';
 import { resolveLineItem } from '@/data/products';
+import { sanitizeAttribution } from '@/lib/attribution';
+import { checkoutTracking } from '@/lib/order-tracking';
+import { isEventId, sendShopEvent } from '@/lib/shop-events';
 
 export const runtime = 'nodejs';
 
@@ -25,10 +28,18 @@ export async function POST(req: NextRequest) {
     httpAgent: stripeAgent,
   });
   try {
-    const { items, email, fulfillment: rawFulfillment } = (await req.json()) as {
+    const {
+      items,
+      email,
+      fulfillment: rawFulfillment,
+      attribution,
+      eventId,
+    } = (await req.json()) as {
       items?: CheckoutItemInput[];
       email?: string;
       fulfillment?: string;
+      attribution?: unknown;
+      eventId?: unknown;
     };
 
     if (rawFulfillment !== undefined && rawFulfillment !== 'pickup' && rawFulfillment !== 'delivery') {
@@ -68,6 +79,8 @@ export async function POST(req: NextRequest) {
         tax_behavior: 'exclusive' as const,
         product_data: {
           name: item!.name,
+          // Lets a paid order name the exact product to Google and Meta.
+          metadata: { product_id: item!.productId, product_name: item!.productName, size: item!.size },
           ...(item!.image && origin.startsWith('https')
             ? { images: [new URL(item!.image, origin).href] }
             : {}),
@@ -76,8 +89,13 @@ export async function POST(req: NextRequest) {
       quantity: item!.quantity,
     }));
 
+    // Which visitor and ad this checkout came from, kept on the order itself.
+    const tracking = checkoutTracking(req, sanitizeAttribution(attribution));
+
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
+      client_reference_id: tracking.orderNumber,
+      metadata: { ...tracking.metadata, ...(fulfillment ? { fulfillment } : {}) },
       // Requires Stripe Tax to be activated in the Dashboard (Settings → Tax),
       // with an origin address and state registrations — session creation
       // fails otherwise.
@@ -90,7 +108,6 @@ export async function POST(req: NextRequest) {
         : { shipping_address_collection: { allowed_countries: ['US' as const] } }),
       ...(fulfillment
         ? {
-            metadata: { fulfillment },
             custom_text: {
               submit: {
                 message:
@@ -116,6 +133,20 @@ export async function POST(req: NextRequest) {
         ? `${origin}/studio-go?checkout=cancelled`
         : `${origin}/checkout/cancel`,
     });
+
+    if (isEventId(eventId)) {
+      // After the reply, so counting never slows the trip to payment.
+      after(() =>
+        sendShopEvent({
+          name: 'InitiateCheckout',
+          eventId,
+          items: resolved.map((item) => item!),
+          visitor: tracking.visitor,
+          email,
+          sourceUrl: req.headers.get('referer') ?? origin,
+        })
+      );
+    }
 
     return NextResponse.json({ url: session.url });
   } catch (error) {

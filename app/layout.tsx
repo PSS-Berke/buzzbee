@@ -107,7 +107,8 @@ export default function RootLayout({
               window.dataLayer = window.dataLayer || [];
               function gtag(){dataLayer.push(arguments);}
               gtag('js', new Date());
-              gtag('config', 'G-QTPQJDTM2Z');
+              // Back from Stripe's payment page: keep the original source, not "stripe.com".
+              gtag('config', 'G-QTPQJDTM2Z', /^https:\\/\\/([a-z0-9-]+\\.)*stripe\\.com(\\/|$)/.test(document.referrer) ? { ignore_referrer: 'true' } : {});
               gtag('config', 'AW-18309122302');
             `,
           }}

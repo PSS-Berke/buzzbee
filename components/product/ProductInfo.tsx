@@ -1,11 +1,12 @@
 'use client';
 
-import { useRef, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { ArrowRight } from 'lucide-react';
 import { isAdjustableBase, isStudioGo, isTopper, usesAccessoryLayout, type Product, type Size } from '@/data/products';
 import { useCart } from '@/contexts/CartContext';
 import StudioGoBuy from '@/components/studio-go/StudioGoBuy';
+import { trackViewItem } from '@/lib/track';
 import WasPrice, { priceClass } from '@/components/product/WasPrice';
 
 interface ProductInfoProps {
@@ -28,6 +29,21 @@ export default function ProductInfo({ product }: ProductInfoProps) {
     product.sizes.find((s) => s.name === 'Queen') || product.sizes[0]
   );
   const sizeRefs = useRef<(HTMLButtonElement | null)[]>([]);
+
+  // One product view per visit to the page, at the size shown first. Changing
+  // the size is not another view.
+  const viewedRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (viewedRef.current === product.id) return;
+    viewedRef.current = product.id;
+    trackViewItem({
+      id: product.id,
+      name: product.name,
+      variant: selectedSize.name,
+      price: selectedSize.price,
+      quantity: 1,
+    });
+  }, [product, selectedSize]);
 
   // Arrow-key selection for the size radiogroup, skipping out-of-stock sizes
   const handleSizeKeyDown = (e: React.KeyboardEvent, index: number) => {

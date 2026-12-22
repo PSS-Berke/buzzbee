@@ -276,6 +276,7 @@ export async function POST(req: NextRequest) {
     phone: record.phone,
     firstName: record.name,
     fbclid: cleanAttribution?.last?.fbclid || cleanAttribution?.first?.fbclid,
+    optedOut: req.headers.get('sec-gpc') === '1',
     bookingType: isVirtualSource(record.source) ? 'virtual' : 'in-person',
     contentCategory: offer ? BOOKING_OFFERS[offer].source : undefined,
   });

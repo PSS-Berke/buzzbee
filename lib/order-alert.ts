@@ -2,14 +2,28 @@ import 'server-only';
 import type Stripe from 'stripe';
 import { stripeClient } from './stripe';
 import { sendAdminOrderEmail, type OrderPayload } from './email';
+import {
+  googleAdsPurchase,
+  toTrackedOrder,
+  trackPurchase,
+  trackRefund,
+  type GoogleAdsPurchase,
+} from './order-tracking';
+import type { TrackedOrder } from './event-shapes';
 
 // Stripe Checkout is the only record of a web order: the site keeps no copy.
-// This turns a paid Checkout Session into the internal "New order" email.
+// This turns a paid Checkout Session into the internal "New order" email and one
+// counted sale in Google Analytics and Meta (lib/order-tracking.ts).
 //
-// Two callers reach it for the same order: the order-confirmed page (works with
-// no Stripe setup) and the Stripe webhook (works even if the customer closes the
-// tab before the redirect). The email is sent with a Resend idempotency key per
-// session, so whichever arrives second is a no-op instead of a duplicate.
+// Three callers reach it for the same order:
+// - the order-confirmed page (works with no Stripe setup)
+// - the Stripe webhook (works even if the customer closes the tab before the
+//   redirect, once STRIPE_WEBHOOK_SECRET is set)
+// - the nightly order check (app/api/cron/orders), for anything both missed
+//
+// What is done is noted on the Stripe payment, so a later caller skips it. Two
+// callers arriving together are still safe: the email has a Resend idempotency
+// key per session, and Google and Meta drop a repeat of the same order number.
 
 function toOrderPayload(session: Stripe.Checkout.Session): OrderPayload {
   const customer = session.customer_details;
@@ -50,18 +64,100 @@ function toOrderPayload(session: Stripe.Checkout.Session): OrderPayload {
     tax: session.total_details?.amount_tax ?? 0,
     total: session.amount_total ?? 0,
     currency: session.currency ?? 'usd',
+    orderNumber: session.metadata?.order_number ?? null,
+    cameFrom: session.metadata?.came_from ?? null,
   };
 }
 
+// Products carry the ids Google and Meta know them by; the payment carries what is done.
+const ORDER_EXPAND = ['line_items.data.price.product', 'payment_intent'];
+
+export type OrderResult =
+  | { status: 'unpaid' }
+  | { status: 'done'; livemode: boolean; order: TrackedOrder; ads?: GoogleAdsPurchase; emailed: boolean };
+
 /**
- * Send the internal order email for a Checkout Session if it is paid.
- * Returns what happened, for the caller's logs and response.
+ * Email and count a Checkout Session if it is paid. Safe to call any number of
+ * times. `emailed` is false when the email failed, so the webhook can ask
+ * Stripe to try again.
  */
-export async function notifyOrder(sessionId: string): Promise<'sent' | 'unpaid'> {
-  const session = await stripeClient().checkout.sessions.retrieve(sessionId, {
-    expand: ['line_items'],
-  });
-  if (session.payment_status === 'unpaid') return 'unpaid';
-  await sendAdminOrderEmail(toOrderPayload(session), `order-alert/${session.id}`);
-  return 'sent';
+export async function processOrder(sessionId: string): Promise<OrderResult> {
+  const stripe = stripeClient();
+  const session = await stripe.checkout.sessions.retrieve(sessionId, { expand: ORDER_EXPAND });
+  if (session.payment_status === 'unpaid') return { status: 'unpaid' };
+
+  // Null only for an order a promo code made free.
+  const payment = typeof session.payment_intent === 'object' ? session.payment_intent : null;
+  const paidAt = new Date((payment?.created ?? session.created) * 1000);
+  const done = payment?.metadata ?? {};
+
+  const [emailed, tracked] = await Promise.all([
+    done.order_emailed
+      ? true
+      : sendAdminOrderEmail(toOrderPayload(session), `order-alert/${session.id}`).then(
+          () => true,
+          (err) => {
+            console.error('[order-alert] email failed', session.id, err);
+            return false;
+          }
+        ),
+    done.order_tracked ? true : trackPurchase(session, paidAt),
+  ]);
+
+  const note: Record<string, string> = {};
+  if (emailed && !done.order_emailed) note.order_emailed = new Date().toISOString();
+  if (tracked && !done.order_tracked) note.order_tracked = new Date().toISOString();
+  if (payment && Object.keys(note).length) {
+    await stripe.paymentIntents
+      .update(payment.id, { metadata: note })
+      .catch((err) => console.error('[order-alert] could not note progress', session.id, err));
+  }
+
+  return {
+    status: 'done',
+    livemode: session.livemode,
+    order: toTrackedOrder(session),
+    ads: googleAdsPurchase(session, paidAt),
+    emailed,
+  };
+}
+
+/** Take a refund (full or partial) made in Stripe off the reported revenue. */
+export async function processRefund(paymentIntentId: string, refundedCents: number): Promise<void> {
+  const stripe = stripeClient();
+  const { data } = await stripe.checkout.sessions.list({ payment_intent: paymentIntentId, limit: 1 });
+  if (!data[0]) return;
+  await trackRefund(
+    await stripe.checkout.sessions.retrieve(data[0].id, { expand: ORDER_EXPAND }),
+    refundedCents
+  );
+}
+
+/**
+ * Finish any paid order from the last few days that nobody has emailed or
+ * counted yet: the customer closed the tab and the webhook is off or failed.
+ */
+export async function finishMissedOrders(days: number): Promise<{ checked: number; finished: number }> {
+  const since = Math.floor(Date.now() / 1000) - days * 86_400;
+  let checked = 0;
+  let finished = 0;
+  for await (const session of stripeClient().checkout.sessions.list({
+    created: { gte: since },
+    status: 'complete',
+    limit: 100,
+    expand: ['data.payment_intent'],
+  })) {
+    // No order number: placed before this existed, and already emailed then.
+    if (!session.metadata?.order_number || session.payment_status === 'unpaid') continue;
+    checked++;
+    const payment = typeof session.payment_intent === 'object' ? session.payment_intent : null;
+    if (!payment || (payment.metadata.order_emailed && payment.metadata.order_tracked)) continue;
+    try {
+      await processOrder(session.id);
+      finished++;
+    } catch (err) {
+      console.error('[order-alert] could not finish order', session.id, err);
+    }
+  }
+  return { checked, finished };
 }
