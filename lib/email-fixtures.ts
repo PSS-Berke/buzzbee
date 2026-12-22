@@ -58,6 +58,8 @@ export const SAMPLE_ORDER: OrderPayload = {
   tax: 18810,
   total: 206910,
   currency: 'usd',
+  orderNumber: 'BB-261221-7KQ2MX',
+  cameFrom: 'Instagram ad (campaign "yearend-buy", ad "studio-go", landed on /studio-go, Dec 21)',
 };
 
 export const SAMPLE_PICKUP_ORDER: OrderPayload = {

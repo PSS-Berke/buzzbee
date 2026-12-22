@@ -4,9 +4,10 @@ import { useState } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
 import { ArrowLeft, ArrowRight, ShoppingBag, Lock } from 'lucide-react';
-import { useCart } from '@/contexts/CartContext';
+import { toTrackItem, useCart } from '@/contexts/CartContext';
 import WasPrice from '@/components/product/WasPrice';
 import { regularPriceFor } from '@/data/products';
+import { trackBeginCheckout } from '@/lib/track';
 
 export default function CheckoutPage() {
   const { state, subtotal } = useCart();
@@ -19,6 +20,7 @@ export default function CheckoutPage() {
     e.preventDefault();
     setLoading(true);
     setError('');
+    const tracking = trackBeginCheckout(state.items.map(toTrackItem));
 
     try {
       // Send only identifiers — the server resolves the canonical price, name,
@@ -32,7 +34,7 @@ export default function CheckoutPage() {
       const res = await fetch('/api/checkout', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ items, email }),
+        body: JSON.stringify({ items, email, ...tracking }),
       });
 
       const data = await res.json();

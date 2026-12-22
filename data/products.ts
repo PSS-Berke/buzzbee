@@ -985,6 +985,10 @@ export function getProductsByLine(line: ProductLine): Product[] {
 }
 
 export interface ResolvedLineItem {
+  productId: string;
+  productName: string;
+  size: string;
+  /** Product and size together, as the customer reads it on the receipt. */
   name: string;
   price: number;
   image: string;
@@ -1015,6 +1019,9 @@ export function resolveLineItem(input: {
   if (!Number.isFinite(quantity) || quantity < 1 || quantity > 20) return null;
 
   return {
+    productId: product.id,
+    productName: product.name,
+    size: size.name,
     name: `${product.name} - ${size.name}`,
     price: size.price,
     image: product.images[0] ?? '',

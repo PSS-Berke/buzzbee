@@ -1,7 +1,8 @@
 import 'server-only';
 
-// Server-side copy of the GA4 `generate_lead` booking event, sent with the
-// GA4 Measurement Protocol the moment a booking is saved.
+// Events sent to GA4 from the server with the Measurement Protocol: the
+// `generate_lead` booking event, the moment a booking is saved, and online
+// orders and refunds (lib/order-tracking.ts).
 //
 // Why: the browser event on /appointment/confirmed only reaches Google if the
 // visitor's browser lets gtag.js load and stays on the page long enough to send
@@ -77,6 +78,55 @@ function randomClientId(): string {
 }
 
 /**
+ * Sends events to GA4 for one visitor. False when nothing was sent (no secret,
+ * or Google unreachable). Never throws. A `true` only means Google received it:
+ * GA answers 204 to anything well-formed.
+ */
+export async function postGaEvents(opts: {
+  clientId?: string;
+  sessionId?: string;
+  /** When it happened, if not now. GA accepts up to 72 hours back. */
+  at?: Date;
+  /** Visitor's browser asked not to have data shared for ads. */
+  adsOptOut?: boolean;
+  events: Array<{ name: string; params: Record<string, unknown> }>;
+}): Promise<boolean> {
+  const secret = process.env.GA_MP_API_SECRET?.trim();
+  if (!secret) return false;
+  const names = opts.events.map((e) => e.name).join(', ');
+  const url = `${MP_URL}?${new URLSearchParams({ measurement_id: GA_MEASUREMENT_ID, api_secret: secret })}`;
+  try {
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        client_id: opts.clientId ?? randomClientId(),
+        ...(opts.at ? { timestamp_micros: opts.at.getTime() * 1000 } : {}),
+        ...(opts.adsOptOut ? { consent: { ad_user_data: 'DENIED', ad_personalization: 'DENIED' } } : {}),
+        events: opts.events.map((e) => ({
+          name: e.name,
+          params: {
+            ...e.params,
+            sent_from: 'server',
+            engagement_time_msec: 1,
+            ...(opts.sessionId ? { session_id: opts.sessionId } : {}),
+          },
+        })),
+      }),
+      signal: AbortSignal.timeout(3000),
+    });
+    if (!res.ok) {
+      console.error(`[ga-server] ${names} not accepted`, res.status);
+      return false;
+    }
+    return true;
+  } catch (err) {
+    console.error(`[ga-server] ${names} failed`, err);
+    return false;
+  }
+}
+
+/**
  * Sends one `generate_lead` to GA4 for a saved booking. Returns true when the
  * event went out (so the browser should not send its own copy), false when it
  * wasn't sent for any reason (the browser then sends it, as before). Never throws.
@@ -86,36 +136,10 @@ export async function sendServerLead(opts: {
   leadSource: string;
   bookingType: 'in-person' | 'virtual';
 }): Promise<boolean> {
-  const secret = process.env.GA_MP_API_SECRET?.trim();
-  if (!secret) return false;
-
-  const { clientId, sessionId } = gaIdsFromCookies(opts.cookieHeader);
-  const params: Record<string, string | number> = {
-    lead_source: opts.leadSource,
-    booking_type: opts.bookingType,
-    sent_from: 'server',
-    engagement_time_msec: 1,
-  };
-  if (sessionId) params.session_id = sessionId;
-
-  const url = `${MP_URL}?${new URLSearchParams({ measurement_id: GA_MEASUREMENT_ID, api_secret: secret })}`;
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_id: clientId ?? randomClientId(),
-        events: [{ name: 'generate_lead', params }],
-      }),
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!res.ok) {
-      console.error('[ga-server] generate_lead not accepted', res.status);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error('[ga-server] generate_lead failed; browser will send it', err);
-    return false;
-  }
+  return postGaEvents({
+    ...gaIdsFromCookies(opts.cookieHeader),
+    events: [
+      { name: 'generate_lead', params: { lead_source: opts.leadSource, booking_type: opts.bookingType } },
+    ],
+  });
 }

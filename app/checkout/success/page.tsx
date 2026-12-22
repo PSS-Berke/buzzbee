@@ -11,6 +11,7 @@ declare global {
 }
 import { CheckCircle, ArrowRight } from 'lucide-react';
 import { useCart } from '@/contexts/CartContext';
+import { trackPurchase, type ConfirmedOrder } from '@/lib/track';
 
 export default function CheckoutSuccessPage() {
   const { clearCart } = useCart();
@@ -80,8 +81,10 @@ function FulfillmentNote() {
   );
 }
 
-// Tells the server the order is paid so the team gets the order email. The
-// server checks the session with Stripe and deduplicates, so a refresh is fine.
+// Tells the server the order is paid so the team gets the order email and the
+// sale is counted. The server checks the session with Stripe and answers with
+// the order, which is then counted from the browser too, under the same order
+// number. Both sides deduplicate, so a refresh is fine.
 function OrderAlert() {
   const sessionId = useSearchParams().get('session_id');
 
@@ -92,7 +95,12 @@ function OrderAlert() {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ sessionId }),
       keepalive: true,
-    }).catch(() => {});
+    })
+      .then((res) => res.json())
+      .then((data: Partial<ConfirmedOrder>) => {
+        if (data.order) trackPurchase({ livemode: data.livemode === true, order: data.order, ads: data.ads });
+      })
+      .catch(() => {});
   }, [sessionId]);
 
   return null;

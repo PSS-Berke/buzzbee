@@ -5,12 +5,15 @@ import Image from 'next/image';
 import { useSearchParams } from 'next/navigation';
 import { Store, Truck, Loader2, Lock } from 'lucide-react';
 import { studioGoProduct } from '@/data/products';
+import { trackBeginCheckout, trackViewItem, type TrackItem } from '@/lib/track';
 
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
+const studioGoItem: TrackItem = {
+  id: studioGoProduct.id,
+  name: studioGoProduct.name,
+  variant: studioGoProduct.sizes[0].name,
+  price: studioGoProduct.sizes[0].price,
+  quantity: 1,
+};
 
 type Fulfillment = 'pickup' | 'delivery';
 
@@ -49,6 +52,11 @@ export default function StudioGoBuy({ inline = false }: { inline?: boolean }) {
   const [fulfillment, setFulfillment] = useState<Fulfillment>('pickup');
   const [status, setStatus] = useState<'idle' | 'loading' | 'error'>('idle');
 
+  // The product page around the inline box already counts its own view.
+  useEffect(() => {
+    if (!inline) trackViewItem(studioGoItem);
+  }, [inline]);
+
   function choose(value: Fulfillment) {
     setFulfillment(value);
     window.gtag?.('event', 'grab_and_go_fulfillment_select', { fulfillment: value });
@@ -56,12 +64,7 @@ export default function StudioGoBuy({ inline = false }: { inline?: boolean }) {
 
   async function handleBuy() {
     setStatus('loading');
-    window.gtag?.('event', 'begin_checkout', {
-      currency: 'USD',
-      value: size.price,
-      fulfillment,
-      items: [{ item_id: product.id, item_name: product.name, item_variant: size.name, price: size.price, quantity: 1 }],
-    });
+    const tracking = trackBeginCheckout([studioGoItem], { fulfillment });
     try {
       const res = await fetch('/api/checkout', {
         method: 'POST',
@@ -69,6 +72,7 @@ export default function StudioGoBuy({ inline = false }: { inline?: boolean }) {
         body: JSON.stringify({
           items: [{ productId: product.id, size: size.name, quantity: 1 }],
           fulfillment,
+          ...tracking,
         }),
       });
       const data = (await res.json()) as { url?: string };

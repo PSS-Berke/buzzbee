@@ -2,6 +2,7 @@
 
 import { createContext, useContext, useReducer, useEffect, useRef, useState, ReactNode } from 'react';
 import { resolveLineItem } from '@/data/products';
+import { trackAddToCart, trackRemoveFromCart, type TrackItem } from '@/lib/track';
 
 // Types
 export interface CartItem {
@@ -47,6 +48,17 @@ interface CartContextValue {
 const generateCartItemId = (productId: string, size: string): string => {
   return `${productId}-${size.toLowerCase().replace(/\s/g, '-')}`;
 };
+
+/** A cart line as Google and Meta know it. */
+export function toTrackItem(item: Omit<CartItem, 'id'>): TrackItem {
+  return {
+    id: item.productId,
+    name: item.productName,
+    variant: item.size,
+    price: item.price,
+    quantity: item.quantity,
+  };
+}
 
 // Reducer
 function cartReducer(state: CartState, action: CartAction): CartState {
@@ -170,6 +182,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
     const id = generateCartItemId(item.productId, item.size);
     const exists = state.items.some((i) => i.id === id);
     dispatch({ type: 'ADD_ITEM', payload: item });
+    if (!exists) trackAddToCart(toTrackItem(item));
     announce(
       exists
         ? `${item.productName}, ${item.size}, is already in your cart`
@@ -180,6 +193,7 @@ export function CartProvider({ children }: { children: ReactNode }) {
   const removeItem = (itemId: string) => {
     const item = state.items.find((i) => i.id === itemId);
     dispatch({ type: 'REMOVE_ITEM', payload: itemId });
+    if (item) trackRemoveFromCart([toTrackItem(item)]);
     announce(
       item
         ? `Removed ${item.productName}, ${item.size}, from cart`

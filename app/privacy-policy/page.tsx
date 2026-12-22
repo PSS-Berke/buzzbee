@@ -67,6 +67,56 @@ const sections = [
     ),
   },
   {
+    id: "advertising-partners",
+    label: "Advertising",
+    title: "Advertising and Analytics Partners",
+    content: (
+      <>
+        <p className="text-gray-600 mb-4">
+          We use tools from Google and Meta (Facebook and Instagram) to measure
+          visits, bookings and orders, and to show our ads to people who may be
+          interested in our products. These companies may use cookies, web
+          beacons and similar technologies to collect or receive information
+          from our website and elsewhere on the internet, and use it to provide
+          measurement services and to target ads.
+        </p>
+        <p className="text-gray-600 mb-4">
+          When you book a visit or place an order, we also send them a record of
+          it, such as the products, the order amount, and your browser and IP
+          address. That record may include your contact details in hashed form,
+          which means they are scrambled before they leave our website. Google
+          and Meta use them to match your booking or order to an ad. We never
+          send them your payment card details.
+        </p>
+        <p className="text-gray-600">
+          You can choose how your information is used for ads in your{" "}
+          <a
+            href="https://adssettings.google.com"
+            className="text-navy underline hover:text-gold-dark"
+          >
+            Google ad settings
+          </a>
+          , in your{" "}
+          <a
+            href="https://www.facebook.com/adpreferences"
+            className="text-navy underline hover:text-gold-dark"
+          >
+            Meta ad preferences
+          </a>{" "}
+          and at{" "}
+          <a
+            href="https://www.aboutads.info/choices"
+            className="text-navy underline hover:text-gold-dark"
+          >
+            aboutads.info/choices
+          </a>
+          . If your browser sends a Global Privacy Control signal, we leave your
+          contact details out of the booking and order records we send them.
+        </p>
+      </>
+    ),
+  },
+  {
     id: "information-we-collect",
     label: "Collection",
     title: "Information We Collect",

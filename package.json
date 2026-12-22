@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "test:a11y": "playwright test tests/a11y.spec.ts"
+    "test:a11y": "playwright test tests/a11y.spec.ts",
+    "test:tracking": "playwright test tests/tracking.spec.ts"
   },
   "dependencies": {
     "@neondatabase/serverless": "^1.1.0",

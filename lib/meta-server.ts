@@ -1,8 +1,9 @@
 import 'server-only';
-import { createHash } from 'node:crypto';
+import { sha256 } from './order-events';
 
-// Server-side copy of the Meta `Schedule` booking event, sent with the Meta
-// Conversions API the moment a booking is saved.
+// Server-side copies of the Meta events that matter, sent with the Meta
+// Conversions API: `Schedule` the moment a booking is saved, the shopping steps
+// (app/api/track, app/api/checkout) and `Purchase` (lib/order-tracking.ts).
 //
 // Why: the browser pixel's Schedule on /appointment/confirmed only reaches Meta
 // if the visitor's browser lets fbevents.js load and stays long enough to send
@@ -23,11 +24,7 @@ import { createHash } from 'node:crypto';
 export const META_PIXEL_ID = '1824635118812873';
 const GRAPH_VERSION = process.env.META_GRAPH_VERSION?.trim() || 'v24.0';
 
-function sha256(value: string): string {
-  return createHash('sha256').update(value).digest('hex');
-}
-
-function readCookie(header: string | null | undefined, name: string): string | undefined {
+export function readCookie(header: string | null | undefined, name: string): string | undefined {
   if (!header) return undefined;
   for (const part of header.split(';')) {
     const eq = part.indexOf('=');
@@ -57,51 +54,76 @@ function normalizePhoneForMeta(phone: string): string | undefined {
   return digits || undefined;
 }
 
-export async function sendServerSchedule(opts: {
-  eventId: string;
+/** The browser details Meta uses to tie an event to an ad click. */
+export interface MetaVisitor {
+  fbp?: string;
+  fbc?: string;
+  ip?: string;
+  userAgent?: string;
+  /** Browser sent Global Privacy Control: no contact details, limited data use. */
+  optedOut?: boolean;
+}
+
+/** Reads the visitor from the pixel's cookies. A click id the pixel never saved
+ *  (blocked, or a faster click) is rebuilt from the one the site captured. */
+export function metaVisitor(opts: {
   cookieHeader: string | null | undefined;
   ip: string | undefined;
   userAgent: string | null | undefined;
-  sourceUrl: string;
-  email: string;
-  phone: string;
-  firstName?: string;
   fbclid?: string;
-  bookingType: 'in-person' | 'virtual';
-  contentCategory?: string;
+  fbclidAt?: string;
+  optedOut?: boolean;
+}): MetaVisitor {
+  const seen = opts.fbclidAt ? Date.parse(opts.fbclidAt) : NaN;
+  return {
+    fbp: readCookie(opts.cookieHeader, '_fbp'),
+    fbc:
+      readCookie(opts.cookieHeader, '_fbc') ??
+      (opts.fbclid ? `fb.1.${Number.isNaN(seen) ? Date.now() : seen}.${opts.fbclid}` : undefined),
+    ip: opts.ip && opts.ip !== 'unknown' ? opts.ip : undefined,
+    userAgent: opts.userAgent ?? undefined,
+    optedOut: opts.optedOut,
+  };
+}
+
+/** Sends one event to Meta. False when not sent, for any reason. Never throws. */
+export async function postMetaEvent(opts: {
+  name: string;
+  eventId: string;
+  at?: Date;
+  sourceUrl: string;
+  visitor: MetaVisitor;
+  /** Already hashed contact details (em, ph, fn...). */
+  contact?: Record<string, string[]>;
+  customData: Record<string, unknown>;
 }): Promise<boolean> {
   const token = process.env.META_CAPI_TOKEN?.trim();
   if (!token) return false;
 
-  const fbp = readCookie(opts.cookieHeader, '_fbp');
-  let fbc = readCookie(opts.cookieHeader, '_fbc');
-  if (!fbc && opts.fbclid) fbc = `fb.1.${Date.now()}.${opts.fbclid}`;
-
-  const userData: Record<string, unknown> = {
-    em: [sha256(opts.email.trim().toLowerCase())],
-  };
-  const ph = normalizePhoneForMeta(opts.phone);
-  if (ph) userData.ph = [sha256(ph)];
-  const fn = opts.firstName?.trim().split(/\s+/)[0]?.toLowerCase();
-  if (fn) userData.fn = [sha256(fn)];
-  if (fbp) userData.fbp = fbp;
-  if (fbc) userData.fbc = fbc;
-  if (opts.ip && opts.ip !== 'unknown') userData.client_ip_address = opts.ip;
-  if (opts.userAgent) userData.client_user_agent = opts.userAgent;
-
+  const { fbp, fbc, ip, userAgent, optedOut } = opts.visitor;
   const body = {
     data: [
       {
-        event_name: 'Schedule',
-        event_time: Math.floor(Date.now() / 1000),
+        event_name: opts.name,
+        event_time: Math.floor((opts.at ?? new Date()).getTime() / 1000),
         event_id: opts.eventId,
         action_source: 'website',
         event_source_url: opts.sourceUrl,
-        user_data: userData,
-        custom_data: {
-          booking_type: opts.bookingType,
-          ...(opts.contentCategory ? { content_category: opts.contentCategory } : {}),
+        user_data: {
+          ...(optedOut ? {} : opts.contact),
+          ...(fbp ? { fbp } : {}),
+          ...(fbc ? { fbc } : {}),
+          ...(ip ? { client_ip_address: ip } : {}),
+          ...(userAgent ? { client_user_agent: userAgent } : {}),
         },
+        custom_data: opts.customData,
+        ...(optedOut
+          ? {
+              data_processing_options: ['LDU'],
+              data_processing_options_country: 0,
+              data_processing_options_state: 0,
+            }
+          : {}),
       },
     ],
   };
@@ -117,12 +139,45 @@ export async function sendServerSchedule(opts: {
     if (!res.ok) {
       // Meta explains a refusal (bad token, bad field) in the body; never log the token.
       const detail = await res.text().catch(() => '');
-      console.error('[meta-server] Schedule not accepted', res.status, detail.slice(0, 500));
+      console.error(`[meta-server] ${opts.name} not accepted`, res.status, detail.slice(0, 500));
       return false;
     }
     return true;
   } catch (err) {
-    console.error('[meta-server] Schedule failed; browser pixel still sends it', err);
+    console.error(`[meta-server] ${opts.name} failed; the browser pixel still sends its copy`, err);
     return false;
   }
+}
+
+export async function sendServerSchedule(opts: {
+  eventId: string;
+  cookieHeader: string | null | undefined;
+  ip: string | undefined;
+  userAgent: string | null | undefined;
+  sourceUrl: string;
+  email: string;
+  phone: string;
+  firstName?: string;
+  fbclid?: string;
+  optedOut?: boolean;
+  bookingType: 'in-person' | 'virtual';
+  contentCategory?: string;
+}): Promise<boolean> {
+  const contact: Record<string, string[]> = { em: [sha256(opts.email.trim().toLowerCase())] };
+  const ph = normalizePhoneForMeta(opts.phone);
+  if (ph) contact.ph = [sha256(ph)];
+  const fn = opts.firstName?.trim().split(/\s+/)[0]?.toLowerCase();
+  if (fn) contact.fn = [sha256(fn)];
+
+  return postMetaEvent({
+    name: 'Schedule',
+    eventId: opts.eventId,
+    sourceUrl: opts.sourceUrl,
+    visitor: metaVisitor(opts),
+    contact,
+    customData: {
+      booking_type: opts.bookingType,
+      ...(opts.contentCategory ? { content_category: opts.contentCategory } : {}),
+    },
+  });
 }

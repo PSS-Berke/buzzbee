@@ -18,6 +18,7 @@ export const LIMITS = {
   reserve: { limit: 6, windowSec: 600 }, // 6 / 10 min per IP
   reserveEmail: { limit: 5, windowSec: 86_400 }, // 5 / day per recipient address
   availability: { limit: 60, windowSec: 60 }, // 60 / min per IP (fires on each date change)
+  track: { limit: 60, windowSec: 600 }, // 60 / 10 min per IP (product views and cart adds)
 } as const;
 
 /**

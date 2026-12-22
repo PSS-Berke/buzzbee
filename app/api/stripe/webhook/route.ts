@@ -1,14 +1,15 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { stripeClient } from '@/lib/stripe';
-import { notifyOrder } from '@/lib/order-alert';
+import { processOrder, processRefund } from '@/lib/order-alert';
 
 export const runtime = 'nodejs';
 
-// Backup path for the order email: Stripe calls this even when the customer
-// closes the tab before reaching /checkout/success. Inactive until
-// STRIPE_WEBHOOK_SECRET is set (Stripe Dashboard → Developers → Webhooks →
-// add endpoint https://mybusby.com/api/stripe/webhook with events
-// checkout.session.completed and checkout.session.async_payment_succeeded).
+// The dependable path for the order email and the counted sale: Stripe calls this
+// even when the customer closes the tab before reaching /checkout/success.
+// Inactive until STRIPE_WEBHOOK_SECRET is set (Stripe Dashboard → Developers →
+// Webhooks → add endpoint https://www.mybusby.com/api/stripe/webhook with events
+// checkout.session.completed, checkout.session.async_payment_succeeded and
+// charge.refunded). Use the www address: Stripe does not follow redirects.
 export async function POST(req: NextRequest) {
   const secret = process.env.STRIPE_WEBHOOK_SECRET;
   if (!secret) {
@@ -30,11 +31,26 @@ export async function POST(req: NextRequest) {
     event.type === 'checkout.session.async_payment_succeeded'
   ) {
     try {
-      await notifyOrder(event.data.object.id);
+      const result = await processOrder(event.data.object.id);
+      if (result.status === 'done' && !result.emailed) throw new Error('email not sent');
     } catch (err) {
       // 500 makes Stripe retry later, which is what we want if Resend hiccups.
-      console.error('[stripe-webhook] order alert failed', event.data.object.id, err);
-      return NextResponse.json({ error: 'Order alert failed' }, { status: 500 });
+      console.error('[stripe-webhook] order failed', event.data.object.id, err);
+      return NextResponse.json({ error: 'Order not processed' }, { status: 500 });
+    }
+  } else if (event.type === 'charge.refunded') {
+    const charge = event.data.object;
+    // A second partial refund arrives with the running total; count only the new part.
+    const before = event.data.previous_attributes?.amount_refunded ?? 0;
+    const paymentIntentId =
+      typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id;
+    if (paymentIntentId) {
+      try {
+        await processRefund(paymentIntentId, charge.amount_refunded - before);
+      } catch (err) {
+        console.error('[stripe-webhook] refund not counted', paymentIntentId, err);
+        return NextResponse.json({ error: 'Refund not processed' }, { status: 500 });
+      }
     }
   }
   return NextResponse.json({ received: true });

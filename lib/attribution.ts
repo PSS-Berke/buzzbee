@@ -45,6 +45,9 @@ const FIRST_KEY = 'bb_first_touch';
 const LAST_KEY = 'bb_last_touch';
 const FIRST_TOUCH_DAYS = 90;
 const MAX_LEN = 200;
+// Click ids run long, and a cut-off one matches no click.
+const MAX_CLICK_ID_LEN = 500;
+const CLICK_ID_KEYS = new Set<string>(['gclid', 'gbraid', 'wbraid', 'fbclid']);
 
 const PARAM_KEYS = [
   'utm_source',
@@ -61,11 +64,11 @@ const PARAM_KEYS = [
 
 const TOUCH_KEYS: readonly (keyof Touch)[] = [...PARAM_KEYS, 'referrer', 'landing', 'at'];
 
-function clean(value: unknown): string | undefined {
+function clean(value: unknown, max = MAX_LEN): string | undefined {
   if (typeof value !== 'string') return undefined;
   // Strip control characters; keep it short.
   // eslint-disable-next-line no-control-regex
-  const v = value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_LEN);
+  const v = value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
   return v || undefined;
 }
 
@@ -75,7 +78,7 @@ export function sanitizeTouch(raw: unknown): Touch | undefined {
   const src = raw as Record<string, unknown>;
   const out: Touch = {};
   for (const k of TOUCH_KEYS) {
-    const v = clean(src[k]);
+    const v = clean(src[k], CLICK_ID_KEYS.has(k) ? MAX_CLICK_ID_LEN : MAX_LEN);
     if (v) out[k] = v;
   }
   return Object.keys(out).length ? out : undefined;
@@ -116,6 +119,9 @@ function externalReferrer(): string | undefined {
     const host = ref.hostname.replace(/^www\./, '');
     const self = window.location.hostname.replace(/^www\./, '');
     if (host === self) return undefined;
+    // Coming back from Stripe's payment page is not a new arrival. Counting it as
+    // one would replace the ad that brought this buyer.
+    if (host === 'stripe.com' || host.endsWith('.stripe.com')) return undefined;
     return `${ref.origin}${ref.pathname}`;
   } catch {
     return undefined;
@@ -131,7 +137,7 @@ export function captureTouch(): void {
   const params = new URLSearchParams(window.location.search);
   const touch: Touch = {};
   for (const k of PARAM_KEYS) {
-    const v = clean(params.get(k));
+    const v = clean(params.get(k), CLICK_ID_KEYS.has(k) ? MAX_CLICK_ID_LEN : MAX_LEN);
     if (v) touch[k] = v;
   }
   const referrer = externalReferrer();
