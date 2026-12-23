@@ -1,6 +1,7 @@
 import type { LucideIcon } from 'lucide-react';
 import { Moon, Activity, Bed, RefreshCw, Thermometer, User, Users, Home, Gem, LayoutGrid, Scale } from 'lucide-react';
 import { getProductBySlug } from '@/data/products';
+import { QUIZ_HEADLINES } from './quiz-headlines';
 
 export type ArtisanProduct = 'nod' | 'slumber' | 'dream';
 export type RecommendedProduct =
@@ -363,22 +364,10 @@ function getFirmnessReason(firmness: 'Soft' | 'Medium' | 'Firm'): string {
   return reasons[firmness];
 }
 
-/**
- * The line each result screen shows above the bed's name. The one copy: the
- * "your match" email reads it from here too (lib/lead-shapes.ts `quizMatch`),
- * so what arrives in the inbox says what the screen said. It is a record of
- * every bed the quiz can recommend, so a bed added without its line stops the
- * build.
- */
-export const QUIZ_HEADLINES: Readonly<Record<RecommendedProduct, string>> = {
-  nod: 'Simple Comfort, Exceptional Value',
-  slumber: 'Relief and Recovery While You Sleep',
-  dream: 'Cool, Comfortable Sleep Awaits',
-  'studio-10': 'Clean Design, Smart Value',
-  'studio-12': 'Undisturbed Sleep by Design',
-  'studio-hybrid': 'Balanced Hybrid Comfort',
-  'studio-hybrid-firm': 'Firm Support, Hybrid Performance',
-};
+// The line each result screen shows above the bed's name. The one copy is in
+// lib/quiz-headlines.ts, which says why it has a file to itself. It is passed
+// on here so that everything about the quiz can still be had from this file.
+export { QUIZ_HEADLINES };
 
 function getResultMessaging(
   product: RecommendedProduct,

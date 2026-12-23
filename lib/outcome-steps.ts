@@ -27,9 +27,11 @@ import {
   SWEEP_MAX_BOOKINGS,
   planReport,
   sweepList,
+  sweepTurn,
   type PlannedSend,
   type ReportContext,
   type StopReason,
+  type SweepTurn,
 } from './outcome-shapes';
 // Types only, so nothing from the server-only modules is loaded here.
 import type { BookingOutcomeRow } from './marketing-db';
@@ -237,10 +239,11 @@ export async function reportSteps(tools: ReportTools, reservationId: number): Pr
 
 /**
  * How many refused reports are read at most. A booking has up to three, and
- * some have nothing left to send (lib/outcome-shapes.ts `sweepList` drops
- * them), so this is well above the number of bookings tried in a night.
+ * some have nothing left to send (lib/outcome-shapes.ts `sweepList` drops the
+ * ones it can tell, `sweepTurn` passes over the rest), so this is well above
+ * the number of bookings put to a platform in a night.
  */
-const SWEEP_READ_LIMIT = SWEEP_MAX_BOOKINGS * 10;
+export const SWEEP_READ_LIMIT = SWEEP_MAX_BOOKINGS * 10;
 
 /** Everything the nightly retry reaches outside itself for. */
 export interface SweepTools {
@@ -267,13 +270,15 @@ export interface SweepResult {
   stopped?: 'switch_off' | 'not_live' | 'error';
   /** Bookings with a refused report worth another try. */
   found: number;
-  /** Bookings reported again in this run. */
+  /** Bookings put to a platform again in this run, or whose run broke off. Twenty at most. */
   tried: number;
   /** Of those, the ones where a platform took a report this time. */
   delivered: number;
   /** Of those, the ones whose run broke off. */
   errors: number;
-  /** Bookings not started because the time ran out. The next night finds them again. */
+  /** Bookings looked at that had nothing left to send. They do not count towards the twenty. */
+  nothingToSend: number;
+  /** Bookings not started: the night's twenty were used up, or the time ran out. The next night finds them again. */
   leftForLater: number;
 }
 
@@ -291,9 +296,14 @@ export interface SweepResult {
  * One booking at a time, so a platform that is having a bad night is not
  * handed twenty requests at once. Never throws, and one booking that fails
  * does not stop the ones after it.
+ *
+ * Twenty bookings a night are put to a platform at most. A booking whose run
+ * finds nothing left to send is passed over without using one of the twenty
+ * (lib/outcome-shapes.ts `sweepTurn` says why), so the bookings behind it are
+ * still reached that night. The time cap holds for all of them alike.
  */
 export async function sweepSteps(tools: SweepTools): Promise<SweepResult> {
-  const result: SweepResult = { found: 0, tried: 0, delivered: 0, errors: 0, leftForLater: 0 };
+  const result: SweepResult = { found: 0, tried: 0, delivered: 0, errors: 0, nothingToSend: 0, leftForLater: 0 };
   // Checked before anything is read: with the switch off this does no work at all.
   if (!tools.switchOn) return { ...result, stopped: 'switch_off' };
   if (!tools.production) return { ...result, stopped: 'not_live' };
@@ -321,21 +331,27 @@ export async function sweepSteps(tools: SweepTools): Promise<SweepResult> {
   result.found = ids.length;
 
   for (const id of ids) {
+    if (result.tried >= SWEEP_MAX_BOOKINGS) break;
     if (clock() - started >= tools.budgetMs) break;
-    result.tried += 1;
+    let turn: SweepTurn;
     try {
-      const report = await tools.report(id);
-      if (report.stopped === 'error') result.errors += 1;
-      // Everything a platform already had comes back as "duplicate", so an
-      // "ok" here is a report that was refused before and has now arrived.
-      else if (Object.values(report.sends).includes('ok')) result.delivered += 1;
+      turn = sweepTurn(await tools.report(id));
     } catch (err) {
       // `reportSteps` does not throw. Should a run ever do so, the bookings after it are still tried.
-      result.errors += 1;
+      turn = 'broke_off';
       console.error(`${TAG} booking ${id}: nightly retry broke off`, why(err));
     }
+    if (turn === 'nothing_to_send') {
+      result.nothingToSend += 1;
+      continue;
+    }
+    result.tried += 1;
+    // Everything a platform already had comes back as "duplicate", so a
+    // delivery here is a report that was refused before and has now arrived.
+    if (turn === 'delivered') result.delivered += 1;
+    if (turn === 'broke_off') result.errors += 1;
   }
-  result.leftForLater = result.found - result.tried;
+  result.leftForLater = result.found - result.tried - result.nothingToSend;
   if (result.found) console.log(`${TAG} nightly retry`, JSON.stringify(result));
   return result;
 }

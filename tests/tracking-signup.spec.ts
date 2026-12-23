@@ -16,7 +16,8 @@ import {
 } from '../lib/lead-shapes';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import { sha256 } from '../lib/order-events';
-import { QUIZ_HEADLINES, calculateResult, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
+import { QUIZ_HEADLINES } from '../lib/quiz-headlines';
+import { QUIZ_HEADLINES as QUIZ_HEADLINES_OF_THE_QUIZ, calculateResult, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
 import { contextFrom, contextRowFrom, type RequestFacts } from '../lib/request-shapes';
 import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
 import { metaEventBody, type MetaEventInput } from '../lib/server-event-shapes';
@@ -700,19 +701,37 @@ test.describe('the quiz result a signup names', () => {
     expect([...bedsSeen].sort()).toEqual([...QUIZ_BEDS].sort());
   });
 
-  test('there is one copy of those lines: the quiz holds them, and the email reads them from there', () => {
+  test('there is one copy of those lines, in a file that loads nothing: the quiz and the email both read it', () => {
     // A line for each bed the quiz can recommend, no more and no fewer.
     expect(Object.keys(QUIZ_HEADLINES).sort()).toEqual([...QUIZ_BEDS].sort());
     for (const [productSlug, line] of Object.entries(QUIZ_HEADLINES)) {
       expect(quizMatch({ productSlug, firmness: 'Medium' })!.headline, productSlug).toBe(line);
     }
-    // The file that reads a signup holds none of the lines itself, and the quiz's file holds each once.
-    const reader = readFileSync(path.join(__dirname, '..', 'lib/lead-shapes.ts'), 'utf8');
-    const quiz = readFileSync(path.join(__dirname, '..', 'lib/quiz-logic.ts'), 'utf8');
+    // The quiz passes on that very list, not one of its own.
+    expect(QUIZ_HEADLINES_OF_THE_QUIZ).toBe(QUIZ_HEADLINES);
+
+    // Each line is written down once, in the list's own file. The quiz's file
+    // and the file that reads a signup hold none of them.
+    const source = (file: string) => readFileSync(path.join(__dirname, '..', file), 'utf8');
+    const list = source('lib/quiz-headlines.ts');
+    const quiz = source('lib/quiz-logic.ts');
+    const reader = source('lib/lead-shapes.ts');
     for (const line of Object.values(QUIZ_HEADLINES)) {
+      expect(list.split(line), line).toHaveLength(2);
+      expect(quiz, line).not.toContain(line);
       expect(reader, line).not.toContain(line);
-      expect(quiz.split(line), line).toHaveLength(2);
     }
+
+    // The route that takes a signup loads the lines and nothing of the quiz
+    // (its questions, its scoring, the drawings on its answers): the list's
+    // file brings in no other file when it runs, and the reader takes the list
+    // from there and only a type from the quiz.
+    const loaded = (text: string) => [...text.matchAll(/^import (?!type )[^;]*? from '([^']+)';/gm)].map((found) => found[1]);
+    expect(loaded("import { a, type B } from './x';\nimport type { C } from './y';\nimport {\n  d,\n} from './z';")).toEqual(['./x', './z']);
+    expect(loaded(list)).toEqual([]);
+    expect(loaded(reader)).toContain('./quiz-headlines');
+    expect(loaded(reader)).not.toContain('./quiz-logic');
+    expect(loaded(quiz)).toContain('./quiz-headlines');
   });
 
   test('wording sent with the request is never used', () => {

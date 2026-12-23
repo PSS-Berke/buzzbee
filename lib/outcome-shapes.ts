@@ -15,7 +15,7 @@
 // report, and lib/outcomes.ts hands both the live database and the real senders.
 
 import { sanitizeTouch, type Touch } from './attribution';
-import { CHANNEL_GROUPS } from './channels';
+import { CHANNEL_GROUPS, channelGroup, channelLabel } from './channels';
 import type { TrackingContextRow } from './marketing-db';
 import { STAFF, UNKNOWN, groupLabel } from './marketing-report-math';
 import type { MetaVisitor } from './meta-server';
@@ -463,7 +463,11 @@ export function planReport(f: ReportFacts): ReportPlan {
 // presses a finished booking twice, so the nightly job (lib/marketing-jobs.ts)
 // does it for them. This part decides which bookings it tries.
 
-/** At most this many bookings are tried again in one night. The rest wait for the next. */
+/**
+ * At most this many bookings are put to Google or Meta again in one night. The
+ * rest wait for the next. A booking that turns out to have nothing left to
+ * send does not use up one of these (`sweepTurn` below).
+ */
 export const SWEEP_MAX_BOOKINGS = 20;
 
 /** One report a platform refused, with what its booking says now (lib/outcome-queries.ts `failedReports`). */
@@ -504,8 +508,12 @@ export interface SweepFacts extends Pick<ReportFacts, 'switchOn' | 'production' 
  *
  * Each booking is listed once, however many of its reports were refused. The
  * one tried least comes first, then the one that has waited longest, so a
- * report that is refused night after night cannot keep the others out. At most
- * SWEEP_MAX_BOOKINGS in all.
+ * report that is refused night after night does not stand in front of one
+ * that has had no second try yet.
+ *
+ * The list is not cut to the night's twenty here. Some of these bookings will
+ * turn out to have nothing left to send once their run looks closer (see
+ * `sweepTurn`), and the night's twenty must not be spent on them.
  *
  * This only picks who is tried. What is sent, and whether the visitor may be
  * reported at all, is decided afresh by `planReport` when each booking is run.
@@ -527,12 +535,43 @@ export function sweepList(f: SweepFacts): number[] {
   const inOrder = [...worth].sort(
     (a, b) => a.attempts - b.attempts || a.failed_at.getTime() - b.failed_at.getTime() || a.reservation_id - b.reservation_id
   );
-  const ids: number[] = [];
-  for (const r of inOrder) {
-    if (ids.length >= SWEEP_MAX_BOOKINGS) break;
-    if (!ids.includes(r.reservation_id)) ids.push(r.reservation_id);
-  }
-  return ids;
+  return [...new Set(inOrder.map((r) => r.reservation_id))];
+}
+
+/**
+ * How the run of one booking ended, as the nightly job counts it:
+ * - delivered: a platform took a report this time.
+ * - asked: a report was started and not taken. The platform refused it again
+ *   or gave no answer in time, the sender wrote it off as too old, or the log
+ *   of sends could not be reached to let it through.
+ * - broke_off: the run stopped on a fault (the database did not answer).
+ * - nothing_to_send: the run ended in good order without putting anything to
+ *   a platform.
+ */
+export type SweepTurn = 'delivered' | 'asked' | 'broke_off' | 'nothing_to_send';
+
+/**
+ * Read the answer of one booking's run for the nightly job.
+ *
+ * The first three kinds use up one of the night's twenty: each cost a platform
+ * a request, or met a fault that the next booking would meet too. The last
+ * does not. Its refused line is still in the log of sends, but a new run has
+ * nothing to send for it: the visitor's record no longer holds the id Google
+ * knew them by, or the booking is gone. Such a line is never tried, so it
+ * never moves down the list. If it counted, twenty of them would stand in
+ * front of every real refused sale, night after night, until the reporting
+ * window closed.
+ *
+ * `sends` says how each report ended (lib/send-once.ts). "duplicate" means the
+ * platform already has it or another run is sending it right now, and "off"
+ * means this is not the live site: nothing went out for either.
+ */
+export function sweepTurn(run: { stopped?: string; sends: Readonly<Record<string, string>> }): SweepTurn {
+  if (run.stopped === 'error' || run.stopped === 'context_unreadable') return 'broke_off';
+  const ended = Object.values(run.sends);
+  if (ended.includes('ok')) return 'delivered';
+  if (ended.some((state) => state !== 'duplicate' && state !== 'off')) return 'asked';
+  return 'nothing_to_send';
 }
 
 // ── What the screen says ────────────────────────────────────────────────────
@@ -565,12 +604,20 @@ export const REPORTING_LABELS: Readonly<Record<ReportingState, string>> = {
 /**
  * The two lines under "Came from" on the bookings screen: the channel, under
  * the plain name the overview gives it (lib/marketing-report-math.ts
- * `groupLabel`), and below it the name of the visit itself where that adds
- * something ("Google ad" under "Paid Search").
+ * `groupLabel`), and below it the name of the visit itself ("Google ad" under
+ * "Paid Search", "ChatGPT (AI assistant)" under "AI Assistant").
  *
  * The channel is whatever was saved with the booking. A bucket we know is
  * spelled out the way the overview spells it. Anything else is shown as it
  * stands and never looked up, so an odd value cannot put odd words on screen.
+ *
+ * The second line is left out in two cases only, both checked letter for
+ * letter: it is the very word of the first line ("Email" under "Email"), or
+ * the booking is a direct visit and the line is the name every direct visit
+ * carries, which the first line has just said in other words. Looking for one
+ * name inside the other is not safe: it would also drop "ChatGPT (AI
+ * assistant)" under "AI Assistant", and then nobody could see on this line
+ * which assistant sent the booking.
  */
 export function cameFrom(row: { internal: boolean | null; channel_group: string | null; channel: string | null }): {
   group: string;
@@ -580,9 +627,8 @@ export function cameFrom(row: { internal: boolean | null; channel_group: string 
   const bucket = CHANNEL_GROUPS.find((g) => g === row.channel_group);
   const group = bucket ? groupLabel(bucket) : row.channel_group || UNKNOWN;
   const detail = row.channel?.trim() || null;
-  // "Email" under "Email" says nothing twice over, and so does "Direct visit,
-  // typed the address or a bookmark" under "Typed the address or a bookmark".
-  const repeats = detail !== null && (detail === row.channel_group || detail.toLowerCase().includes(group.toLowerCase()));
+  const direct = bucket === channelGroup({}) && detail === channelLabel({});
+  const repeats = detail === row.channel_group || detail === group || direct;
   return { group, detail: repeats ? null : detail };
 }
 

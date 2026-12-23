@@ -1,6 +1,9 @@
 import type { APIRequestContext, Page } from '@playwright/test';
-import { CHANNEL_GROUPS, channelLabel } from '../lib/channels';
+import type { Touch } from '../lib/attribution';
+import { CHANNEL_GROUPS, channelGroup, channelLabel } from '../lib/channels';
 import type { TrackingContextInput } from '../lib/marketing-db';
+import { sendStats } from '../lib/health-queries';
+import { JOB_TIMING, dailyJobSteps, type JobTools } from '../lib/marketing-job-steps';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import { groupLabel } from '../lib/marketing-report-math';
 import {
@@ -44,13 +47,14 @@ import {
   soldOnAllowed,
   storedPath,
   sweepList,
+  sweepTurn,
   type FailedReport,
   type ReportBooking,
   type ReportContext,
   type ReportFacts,
   type ReportOutcome,
 } from '../lib/outcome-shapes';
-import { reportSteps, saveSteps, sweepSteps, type ReportResult, type ReportTools, type SweepTools } from '../lib/outcome-steps';
+import { SWEEP_READ_LIMIT, reportSteps, saveSteps, sweepSteps, type ReportResult, type ReportTools, type SweepTools } from '../lib/outcome-steps';
 import type { SendResult } from '../lib/send-once';
 import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
 import { gaEventBody, metaEventBody } from '../lib/server-event-shapes';
@@ -692,7 +696,7 @@ test.describe('what is reported to Google and Meta for one booking', () => {
     }
   });
 
-  test('at most twenty bookings a night: the least tried first, then the one that has waited longest', () => {
+  test('the nightly job takes the least tried first, then the one that has waited longest, each booking once', () => {
     expect(SWEEP_MAX_BOOKINGS).toBe(20);
     const hoursAgo = (h: number) => new Date(now.getTime() - h * 60 * 60 * 1000);
     const failed = [
@@ -707,12 +711,42 @@ test.describe('what is reported to Google and Meta for one booking', () => {
     // The answer does not hang on the order the rows came in.
     expect(swept([...failed].reverse())).toEqual([3, 2, 4, 1]);
 
-    // Thirty waiting: twenty are run. A report refused night after night is the
-    // one left out, not the ones that have had no second try yet.
+    // Thirty waiting: all thirty are listed, for the night's twenty to be drawn
+    // from the front (lib/outcome-steps.ts `sweepSteps`). The reports refused
+    // night after night stand last, behind the ones with no second try yet.
     const many = Array.from({ length: 30 }, (_, i) => refused({ reservation_id: 100 + i, attempts: i < 5 ? 40 : 1, failed_at: hoursAgo(100 - i) }));
     const picked = swept(many);
-    expect(picked).toHaveLength(20);
-    expect(picked).toEqual(Array.from({ length: 20 }, (_, i) => 105 + i));
+    expect(picked).toEqual([...Array.from({ length: 25 }, (_, i) => 105 + i), 100, 101, 102, 103, 104]);
+    expect(picked.slice(0, SWEEP_MAX_BOOKINGS)).toEqual(Array.from({ length: 20 }, (_, i) => 105 + i));
+  });
+
+  test('a booking uses one of the night\'s twenty only when a platform was asked or its run broke off', () => {
+    const turn = (sends: Record<string, string>, stopped?: string) => sweepTurn({ sends, ...(stopped ? { stopped } : {}) });
+
+    // A platform took a report this time.
+    expect(turn({ 'meta store_purchase': 'ok' })).toBe('delivered');
+    expect(turn({ 'ga4 qualify_lead': 'duplicate', 'ga4 close_convert_lead': 'duplicate', 'meta store_purchase': 'ok' })).toBe('delivered');
+    expect(turn({ 'ga4 qualify_lead': 'failed', 'meta store_purchase': 'ok' })).toBe('delivered');
+    // A platform was asked and did not take it: refused again, no answer in time, or written off by the sender.
+    expect(turn({ 'meta store_purchase': 'failed' })).toBe('asked');
+    expect(turn({ 'meta store_purchase': 'unknown' })).toBe('asked');
+    expect(turn({ 'meta store_purchase': 'skipped' })).toBe('asked');
+    expect(turn({ 'ga4 qualify_lead': 'duplicate', 'meta store_purchase': 'failed' })).toBe('asked');
+    // The run stopped on a fault. The next booking would meet the same one, so it counts.
+    expect(turn({}, 'error')).toBe('broke_off');
+    expect(turn({}, 'context_unreadable')).toBe('broke_off');
+    expect(turn({ 'meta store_purchase': 'ok' }, 'error')).toBe('broke_off');
+
+    // Nothing went to a platform, in good order: the refused line is still on
+    // file, but a new run has nothing to send for it.
+    expect(turn({})).toBe('nothing_to_send');
+    for (const stopped of ['no_booking', 'no_context', 'opted_out', 'internal', 'nothing_to_report', 'already_reported', 'too_late', 'not_set_up', 'no_outcome']) {
+      expect(turn({}, stopped), stopped).toBe('nothing_to_send');
+    }
+    // What the platform already has is not asked again either.
+    expect(turn({ 'meta store_purchase': 'duplicate' })).toBe('nothing_to_send');
+    expect(turn({ 'ga4 qualify_lead': 'duplicate', 'ga4 close_convert_lead': 'duplicate', 'meta store_purchase': 'duplicate' })).toBe('nothing_to_send');
+    expect(turn({ 'meta store_purchase': 'off' })).toBe('nothing_to_send');
   });
 });
 
@@ -785,6 +819,52 @@ test.describe('what the screen says, from plain values', () => {
     expect(from('Direct', 'Direct visit, typed the address or a bookmark')).toEqual({ group: 'Typed the address or a bookmark', detail: null });
     expect(from('Direct', channelLabel({}))).toEqual({ group: 'Typed the address or a bookmark', detail: null });
     expect(from('Paid Search', '  ')).toEqual({ group: 'Paid Search', detail: null });
+    // "The same thing" is the same words, not words that share a few: which
+    // assistant sent the booking is news, and so is which email.
+    expect(from('AI Assistant', 'ChatGPT (AI assistant)')).toEqual({ group: 'AI Assistant', detail: 'ChatGPT (AI assistant)' });
+    expect(from('Email', 'Email newsletter')).toEqual({ group: 'Email', detail: 'Email newsletter' });
+    expect(from('Referral', 'link on another site, via a partner')).toMatchObject({ detail: 'link on another site, via a partner' });
+    // The direct visit's name is dropped under a direct visit only.
+    expect(from('Paid Search', channelLabel({})).detail).toBe(channelLabel({}));
+
+    // Every kind of visit the site can tell apart, as it is saved with a
+    // booking (lib/channels.ts): the second line is there unless it is the
+    // first line's own word or the visit was direct.
+    const visits: Touch[] = [
+      { referrer: 'https://chatgpt.com/' },
+      { referrer: 'https://gemini.google.com/' },
+      { referrer: 'https://www.perplexity.ai/' },
+      { referrer: 'https://claude.ai/' },
+      { utm_source: 'klaviyo', utm_medium: 'email' },
+      { utm_source: 'attentive', utm_medium: 'sms' },
+      { referrer: 'https://www.google.com/' },
+      { referrer: 'https://www.yelp.com/biz/busby' },
+      { referrer: 'https://www.elmhurstchamber.org/members' },
+      { referrer: 'https://www.facebook.com/' },
+      { utm_source: 'tiktok', utm_medium: 'social' },
+      { utm_source: 'yelp', utm_medium: 'display' },
+      { dclid: 'abc' },
+      { ttclid: 'x' },
+      { gclid: 'x' },
+      { utm_source: 'showroom', utm_medium: 'qr' },
+      { utm_source: 'wgn', utm_medium: 'tv' },
+      { utm_source: 'partner', utm_medium: 'cpc' },
+      { srsltid: 'x' },
+      {},
+    ];
+    let shown = 0;
+    for (const visit of visits) {
+      const stored = { group: channelGroup(visit), label: channelLabel(visit) };
+      const direct = stored.group === 'Direct' && stored.label === channelLabel({});
+      const expected = stored.label === stored.group || direct ? null : stored.label;
+      expect(from(stored.group, stored.label).detail, JSON.stringify(stored)).toBe(expected);
+      if (expected) shown += 1;
+    }
+    // The list above is not all direct visits and same-word names by accident.
+    expect(shown).toBeGreaterThanOrEqual(15);
+    for (const assistant of visits.slice(0, 4)) {
+      expect(from(channelGroup(assistant), channelLabel(assistant)).detail).toMatch(/\(AI assistant\)$/);
+    }
 
     // A staff booking is a staff booking, wherever the browser came from.
     expect(from('Paid Search', 'Google ad', true)).toEqual({ group: 'Entered by staff', detail: null });
@@ -2018,7 +2098,10 @@ test.describe('one report to Google and Meta, start to finish', () => {
         ...other,
       })
     );
-  const NOTHING_FOUND = { found: 0, tried: 0, delivered: 0, errors: 0, leftForLater: 0 };
+  const NOTHING_FOUND = { found: 0, tried: 0, delivered: 0, errors: 0, nothingToSend: 0, leftForLater: 0 };
+  /** What a made-up run answers: Meta was asked and said no again, or there was nothing to ask it. */
+  const REFUSED_AGAIN: ReportResult = { sends: { 'meta store_purchase': 'failed' }, reported: false };
+  const NOTHING_TO_SEND: ReportResult = { sends: {}, reported: false };
   const firstOutcomeDaysAgo = (id: number, days: number) =>
     db.q`update booking_outcomes set outcome_at = now() - make_interval(days => ${days}::int) where reservation_id = ${id}`;
 
@@ -2104,7 +2187,7 @@ test.describe('one report to Google and Meta, start to finish', () => {
     const p = platforms();
     const first = await sweep(p);
     // Three bookings are worth a try. The no-show has nothing left to send, and the closed window stays closed.
-    expect(first.result).toEqual({ found: 3, tried: 3, delivered: 3, errors: 0, leftForLater: 0 });
+    expect(first.result).toEqual({ found: 3, tried: 3, delivered: 3, errors: 0, nothingToSend: 0, leftForLater: 0 });
     expect(first.errors).toEqual([]);
     expect([...p.sent].sort()).toEqual(['google qualify_lead', 'meta Purchase 2149', 'meta Purchase 2149']);
     expect(await ledger(refusedSale)).toEqual(['ga4 close_convert_lead ok x1', 'ga4 qualify_lead ok x1', 'meta store_purchase ok x2']);
@@ -2129,10 +2212,20 @@ test.describe('one report to Google and Meta, start to finish', () => {
     await p.run(id);
     p.sent.length = 0;
 
+    // Say Meta first refused it three days ago. The alert email goes by the
+    // last 24 hours of the log (lib/health-alert.ts), and so far this is not in them.
+    await db.q`update tracking_sends set first_at = now() - interval '3 days', last_at = now() - interval '3 days' where ref = ${String(id)}`;
+    const refusedToday = async () =>
+      (await sendStats(db.q, 1)).find((r) => r.platform === 'meta' && r.event === 'store_purchase' && r.state === 'failed')?.n ?? 0;
+    const before = await refusedToday();
+
     // Still refused: tried, not delivered, and still in the log as refused.
-    expect((await sweep(p)).result).toEqual({ found: 1, tried: 1, delivered: 0, errors: 0, leftForLater: 0 });
+    expect((await sweep(p)).result).toEqual({ found: 1, tried: 1, delivered: 0, errors: 0, nothingToSend: 0, leftForLater: 0 });
     expect(p.sent).toEqual(['meta Purchase 2149']);
     expect(await ledger(id)).toContain('meta store_purchase failed OAuthException_190 x2');
+    // Tonight's refusal is tonight's failure: it counts for the alert again,
+    // so the team is reminded for as long as the sale stays refused.
+    expect(await refusedToday()).toBe(before + 1);
 
     // Meta's password was taken out altogether: nobody to send to, so nobody is tried.
     p.sent.length = 0;
@@ -2142,7 +2235,7 @@ test.describe('one report to Google and Meta, start to finish', () => {
     // Renewed: the third night delivers it, for the amount Google was told.
     await sale(id, 189900);
     p.answers.meta = () => ACCEPTED;
-    expect((await sweep(p)).result).toEqual({ found: 1, tried: 1, delivered: 1, errors: 0, leftForLater: 0 });
+    expect((await sweep(p)).result).toEqual({ found: 1, tried: 1, delivered: 1, errors: 0, nothingToSend: 0, leftForLater: 0 });
     expect(p.sent).toEqual(['meta Purchase 2149']);
     expect(await ledger(id)).toContain('meta store_purchase ok x3');
   });
@@ -2201,7 +2294,7 @@ test.describe('one report to Google and Meta, start to finish', () => {
         return { sends: { 'ga4 qualify_lead': 'duplicate', 'meta store_purchase': 'ok' }, reported: true };
       },
     });
-    expect(broken.result).toEqual({ found: 3, tried: 3, delivered: 1, errors: 2, leftForLater: 0 });
+    expect(broken.result).toEqual({ found: 3, tried: 3, delivered: 1, errors: 2, nothingToSend: 0, leftForLater: 0 });
     expect(new Set(tried).size).toBe(3);
     expect(broken.errors).toHaveLength(1);
     expect(broken.errors[0]).toContain(`booking ${tried[0]}: nightly retry broke off fetch failed`);
@@ -2215,23 +2308,29 @@ test.describe('one report to Google and Meta, start to finish', () => {
       clock: () => (clock += 4000),
       report: async (id) => {
         started.push(id);
-        return { sends: {}, reported: false };
+        return REFUSED_AGAIN;
       },
     });
-    expect(capped.result).toEqual({ found: 3, tried: 2, delivered: 0, errors: 0, leftForLater: 1 });
+    expect(capped.result).toEqual({ found: 3, tried: 2, delivered: 0, errors: 0, nothingToSend: 0, leftForLater: 1 });
     expect(started).toEqual(tried.slice(0, 2));
+    // The cap is on the clock, not on the count: bookings with nothing left to send are held to it too.
+    clock = 0;
+    const idle = await sweep(p, { budgetMs: 10_000, clock: () => (clock += 4000), report: async () => NOTHING_TO_SEND });
+    expect(idle.result).toEqual({ found: 3, tried: 0, delivered: 0, errors: 0, nothingToSend: 2, leftForLater: 1 });
     // No time at all: nothing is started.
-    expect((await sweep(p, { budgetMs: 0, report: async () => ({ sends: {}, reported: false }) })).result).toEqual({
+    expect((await sweep(p, { budgetMs: 0, report: async () => REFUSED_AGAIN })).result).toEqual({
       found: 3,
       tried: 0,
       delivered: 0,
       errors: 0,
+      nothingToSend: 0,
       leftForLater: 3,
     });
   });
 
-  test('however many are waiting, one night runs twenty', async () => {
-    // Twenty-five more refused sales, written straight into the tables.
+  test('however many are waiting, one night puts twenty to the platforms', async () => {
+    // Twenty-five more refused sales, written straight into the tables. With
+    // the three of the test above, twenty-eight are waiting.
     await db.q`
       insert into booking_outcomes (reservation_id, outcome, sale_cents, sold_on, paid_via)
       select g, 'sold', 100000, current_date, 'showroom' from generate_series(900001, 900025) g
@@ -2245,12 +2344,286 @@ test.describe('one report to Google and Meta, start to finish', () => {
     const night = await sweep(p, {
       report: async (id) => {
         ran.push(id);
-        return { sends: {}, reported: false };
+        return REFUSED_AGAIN;
       },
     });
-    expect(night.result).toEqual({ found: SWEEP_MAX_BOOKINGS, tried: SWEEP_MAX_BOOKINGS, delivered: 0, errors: 0, leftForLater: 0 });
+    expect(night.result).toEqual({ found: 28, tried: SWEEP_MAX_BOOKINGS, delivered: 0, errors: 0, nothingToSend: 0, leftForLater: 8 });
     expect(ran).toHaveLength(20);
     expect(new Set(ran).size).toBe(20);
+
+    // A run that broke off counts towards the twenty as well: a database that
+    // is down is not asked about every booking on the list.
+    ran.length = 0;
+    const sick = await sweep(p, {
+      report: async (id): Promise<ReportResult> => {
+        ran.push(id);
+        return { stopped: 'error', sends: {}, reported: false };
+      },
+    });
+    expect(sick.result).toEqual({ found: 28, tried: SWEEP_MAX_BOOKINGS, delivered: 0, errors: SWEEP_MAX_BOOKINGS, nothingToSend: 0, leftForLater: 8 });
+    expect(ran).toHaveLength(20);
+  });
+
+  test('refused reports that can no longer be sent do not use up the night, however many stand in front', async () => {
+    await db.q`delete from tracking_sends`;
+    await db.q`delete from booking_outcomes`;
+    const p = platforms();
+
+    // Twenty-two guests whose "showed" Google refused, three days ago. Since
+    // then each visitor's record has lost the id Google knew them by, so a new
+    // run has nothing to send for them, and their lines are never tried again.
+    const stuck: number[] = [];
+    for (let i = 0; i < 22; i++) {
+      const id = await booked({ ga_client_id: null });
+      await visit(id, 'showed');
+      stuck.push(id);
+    }
+    // And one whose booking has since been deleted.
+    const gone = 910_001;
+    await db.q`insert into booking_outcomes (reservation_id, outcome) values (${gone}, 'showed')`;
+    for (const id of [...stuck, gone]) {
+      await db.q`insert into tracking_sends (platform, event, ref, state) values ('ga4', 'qualify_lead', ${String(id)}, 'failed')`;
+    }
+    await db.q`update tracking_sends set first_at = now() - interval '3 days', last_at = now() - interval '3 days'`;
+
+    // Behind all of them: a real showroom sale Meta refused today.
+    p.answers.meta = () => REFUSED;
+    const real = await booked();
+    await sale(real);
+    await p.run(real);
+    p.answers.meta = () => ACCEPTED;
+    p.sent.length = 0;
+    // The twenty-three come first in the list: tried as often, and waiting longer.
+    const listed = sweepList({
+      switchOn: true,
+      production: true,
+      gaReady: true,
+      metaReady: true,
+      failed: await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, limit: SWEEP_READ_LIMIT }),
+      now: new Date(),
+    });
+    expect(listed).toHaveLength(24);
+    expect(listed[23]).toBe(real);
+
+    // The first night reaches the real sale all the same, and delivers it.
+    const night = await sweep(p);
+    expect(night.result).toEqual({ found: 24, tried: 1, delivered: 1, errors: 0, nothingToSend: 23, leftForLater: 0 });
+    expect(night.errors).toEqual([]);
+    expect(p.sent).toEqual(['meta Purchase 2149']);
+    expect(await ledger(real)).toContain('meta store_purchase ok x2');
+    expect(await saved(real)).toMatchObject({ reported_cents: 214900 });
+    // The others were looked at and left exactly as they were.
+    expect(await ledger(stuck[0])).toEqual(['ga4 qualify_lead failed x1']);
+    expect(await ledger(gone)).toEqual(['ga4 qualify_lead failed x1']);
+
+    // The next night passes over them again, and sends nothing.
+    p.sent.length = 0;
+    expect((await sweep(p)).result).toEqual({ found: 23, tried: 0, delivered: 0, errors: 0, nothingToSend: 23, leftForLater: 0 });
+    expect(p.sent).toEqual([]);
+  });
+
+  // ── The whole night ───────────────────────────────────────────────────────
+  // lib/marketing-job-steps.ts `dailyJobSteps`: the clean-up, the retry and the
+  // alert as the nightly run strings them together. lib/marketing-jobs.ts
+  // hands it the live database, `reportOutcome` and the real alert; here it
+  // gets this test's database, the same run with made-up platforms, and an
+  // alert that only notes it was asked.
+
+  /** What happened in one night, in order: every question put to the database, every booking run, the alert. */
+  function night(p: Platforms, other: Partial<JobTools> = {}) {
+    const log: string[] = [];
+    const asked: Q = <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+      log.push(`sql ${strings.join(' ').replace(/\s+/g, ' ').trim()}`);
+      return db.q<T>(strings, ...values);
+    };
+    const tools: JobTools = {
+      production: true,
+      q: asked,
+      reporting: () => ({ switchOn: true, production: true, gaReady: true, metaReady: true }),
+      report: (id) => {
+        log.push(`report ${id}`);
+        return reportSteps(p.tools, id);
+      },
+      alert: async () => {
+        log.push('alert');
+      },
+      ...other,
+    };
+    return { log, run: () => quietly(() => dailyJobSteps(tools)) };
+  }
+  const CLEAN_UP = /^sql (with done as \( update tracking_context|with gone as \( delete from tracking_sends|with gone as \(delete from rate_limits|with done as \( update reservations)/;
+  const RETRY_READ = 'join booking_outcomes o on o.reservation_id::text = s.ref';
+  const CLEAN = { contextIdsCleared: 0, sendsDeleted: 0, rateLimitsDeleted: 0, notesCleaned: 0 };
+
+  let stillRefused = 0;
+
+  test('the nightly run cleans up, then sends the refused sale again, then checks whether the team needs an email', async () => {
+    await db.q`delete from tracking_sends`;
+    await db.q`delete from booking_outcomes`;
+    const p = platforms();
+    p.answers.meta = () => REFUSED;
+    stillRefused = await booked();
+    await sale(stillRefused);
+    await p.run(stillRefused);
+    p.answers.meta = () => ACCEPTED;
+    p.sent.length = 0;
+    // A line of the log that is past its ninety days, for the clean-up to take.
+    await db.q`insert into tracking_sends (platform, event, ref, state, last_at) values ('meta', 'Schedule', 'old-1', 'ok', now() - interval '91 days')`;
+
+    const first = night(p);
+    const { result, errors } = await first.run();
+    expect(errors).toEqual([]);
+    expect(result).toEqual({
+      ran: true,
+      ...CLEAN,
+      sendsDeleted: 1,
+      refusedReports: { found: 1, tried: 1, delivered: 1, errors: 0, nothingToSend: 0, leftForLater: 0 },
+      alert: 'checked',
+    });
+    expect(p.sent).toEqual(['meta Purchase 2149']);
+    expect(await ledger(stillRefused)).toContain('meta store_purchase ok x2');
+
+    // The order of the night: all four clean-up statements, the question
+    // "what was refused?", the booking, and the alert last of all, so its
+    // email counts what is still refused after the retry.
+    const cleanUps = first.log.flatMap((line, i) => (CLEAN_UP.test(line) ? [i] : []));
+    const read = first.log.findIndex((line) => line.includes(RETRY_READ));
+    const ran = first.log.indexOf(`report ${stillRefused}`);
+    expect(cleanUps).toEqual([0, 1, 2, 3]);
+    expect(read).toBe(4);
+    expect(ran).toBe(5);
+    expect(first.log.indexOf('alert')).toBe(first.log.length - 1);
+    expect(first.log.filter((line) => line === 'alert')).toHaveLength(1);
+
+    // The next night has nothing to send, and still cleans up and checks.
+    p.sent.length = 0;
+    const second = night(p);
+    expect((await second.run()).result).toEqual({ ran: true, ...CLEAN, refusedReports: NOTHING_FOUND, alert: 'checked' });
+    expect(second.log.filter((line) => line.startsWith('report'))).toEqual([]);
+    expect(p.sent).toEqual([]);
+  });
+
+  test('with the owner\'s switch off the nightly run asks the database nothing about refused reports, and off the live site it does nothing at all', async () => {
+    const p = platforms();
+    p.answers.meta = () => REFUSED;
+    stillRefused = await booked();
+    await sale(stillRefused);
+    await p.run(stillRefused);
+    p.answers.meta = () => ACCEPTED;
+    p.sent.length = 0;
+
+    // Switched off: the clean-up and the alert are not the switch's business and still run.
+    for (const facts of [
+      { switchOn: false, production: true, gaReady: true, metaReady: true },
+      { switchOn: true, production: false, gaReady: true, metaReady: true },
+    ]) {
+      const off = night(p, { reporting: () => facts });
+      const { result, errors } = await off.run();
+      expect(result).toEqual({ ran: true, ...CLEAN, refusedReports: 'off', alert: 'checked' });
+      expect(errors).toEqual([]);
+      expect(off.log.filter((line) => CLEAN_UP.test(line))).toHaveLength(4);
+      expect(off.log.filter((line) => line.includes('booking_outcomes'))).toEqual([]);
+      expect(off.log.filter((line) => line.startsWith('report'))).toEqual([]);
+      expect(off.log.at(-1)).toBe('alert');
+    }
+
+    // A preview may share the live database: no question, no booking, no alert, whatever the switch says.
+    const preview = night(p, { production: false });
+    expect((await preview.run()).result).toEqual({ ran: false });
+    expect(preview.log).toEqual([]);
+
+    expect(p.sent).toEqual([]);
+    expect(await ledger(stillRefused)).toContain('meta store_purchase failed OAuthException_190 x1');
+  });
+
+  test('a slow night: the retry waits for tomorrow, a retry that hangs is left behind, and the alert is checked every time', async () => {
+    // `stillRefused` of the test above is waiting, and Meta would take it.
+    const p = platforms();
+
+    // The database stops answering at the first clean-up statement: the other
+    // three are not tried, and neither is the retry.
+    const silent: Q = () => new Promise(() => {});
+    const stuck = night(p, { q: silent, timing: { stepMs: 40 } });
+    const stuckNight = await stuck.run();
+    expect(stuckNight.result).toEqual({
+      ran: true,
+      contextIdsCleared: 'timed_out',
+      sendsDeleted: 'not_run',
+      rateLimitsDeleted: 'not_run',
+      notesCleaned: 'not_run',
+      refusedReports: 'not_run',
+      alert: 'checked',
+    });
+    expect(stuckNight.errors).toHaveLength(1);
+    expect(stuck.log).toEqual(['alert']);
+
+    // It answers, but the clean-up took six seconds where it usually takes
+    // well under one: the retry is left for a better night.
+    let clock = 0;
+    const slow = night(p, { clock: () => (clock += 6000) });
+    expect((await slow.run()).result).toEqual({ ran: true, ...CLEAN, refusedReports: 'not_run', alert: 'checked' });
+    expect(slow.log.filter((line) => line.includes(RETRY_READ) || line.startsWith('report'))).toEqual([]);
+    expect(slow.log.at(-1)).toBe('alert');
+    expect(p.sent).toEqual([]);
+
+    // A database that fails outright fails fast: every step says so, nothing is thrown, the alert is still checked.
+    const broken = night(p, { q: down });
+    const brokenNight = await broken.run();
+    expect(brokenNight.result).toEqual({
+      ran: true,
+      contextIdsCleared: 'failed',
+      sendsDeleted: 'failed',
+      rateLimitsDeleted: 'failed',
+      notesCleaned: 'failed',
+      refusedReports: { ...NOTHING_FOUND, stopped: 'error' },
+      alert: 'checked',
+    });
+    expect(brokenNight.errors).toHaveLength(5);
+    // Before the first booking after the release there are no tables: nothing to do, nothing to complain about.
+    const noTables: Q = async () => {
+      throw Object.assign(new Error('relation "tracking_sends" does not exist'), { code: '42P01' });
+    };
+    const fresh = await night(p, { q: noTables }).run();
+    expect(fresh.result).toEqual({
+      ran: true,
+      contextIdsCleared: 'no_table',
+      sendsDeleted: 'no_table',
+      rateLimitsDeleted: 'no_table',
+      notesCleaned: 'no_table',
+      refusedReports: NOTHING_FOUND,
+      alert: 'checked',
+    });
+    expect(fresh.errors).toEqual([]);
+
+    // A booking whose report never comes back: the night stops waiting, says so, and goes on to the alert.
+    const hanging = night(p, { report: () => new Promise(() => {}), timing: { retryWaitMs: 150 } });
+    const hangingNight = await hanging.run();
+    expect(hangingNight.result).toEqual({ ran: true, ...CLEAN, refusedReports: 'timed_out', alert: 'checked' });
+    expect(hangingNight.errors).toHaveLength(1);
+    expect(hangingNight.errors[0]).toContain('retry of refused reports failed');
+    expect(hanging.log.filter((line) => line === 'alert')).toHaveLength(1);
+
+    // The alert itself failing or hanging cannot fail the night either.
+    const noMail = await night(p, { reporting: () => ({ switchOn: false, production: true, gaReady: true, metaReady: true }), alert: () => Promise.reject(new Error('mail service down')) }).run();
+    expect(noMail.result).toEqual({ ran: true, ...CLEAN, refusedReports: 'off', alert: 'failed' });
+    const mailHangs = await night(p, { reporting: () => ({ switchOn: false, production: true, gaReady: true, metaReady: true }), alert: () => new Promise(() => {}), timing: { alertMs: 40 } }).run();
+    expect(mailHangs.result).toEqual({ ran: true, ...CLEAN, refusedReports: 'off', alert: 'failed' });
+
+    // Through all of that nothing was sent, and the refused sale is still waiting for an ordinary night.
+    expect(p.sent).toEqual([]);
+    expect(await ledger(stillRefused)).toContain('meta store_purchase failed OAuthException_190 x1');
+    expect((await night(p).run()).result).toMatchObject({ refusedReports: { found: 1, tried: 1, delivered: 1 } });
+  });
+
+  test('the nightly run leaves the order check its minute: at the very worst its own parts take 33 seconds', () => {
+    const { stepMs, quickMs, retryMs, retryWaitMs, alertMs } = JOB_TIMING;
+    // A slow database: four clean-up statements, no retry, the alert.
+    expect(4 * stepMs + alertMs).toBe(30_000);
+    // A quick one: the clean-up inside its quick limit, the retry, the alert.
+    expect(quickMs + retryWaitMs + alertMs).toBe(33_000);
+    // A report that is on its way gets the ten seconds a platform is given to answer.
+    expect(retryWaitMs - retryMs).toBeGreaterThanOrEqual(10_000);
+    expect(quickMs).toBeLessThanOrEqual(stepMs);
   });
 });
 

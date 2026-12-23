@@ -13,13 +13,11 @@
 import { getProductBySlug } from '../data/products';
 import type { Touch } from './attribution';
 import { metaContact } from './order-events';
-// The quiz's own lines, and nothing else of the quiz. The build leaves its
-// questions and its scoring out of the server's copy. What does come along is
-// the code for the small drawings the quiz puts on its answers: a few
-// kilobytes that run on a server as well as in a browser (the admin pages draw
-// the same kind there), and nothing here calls them.
-import { QUIZ_HEADLINES, type RecommendedProduct } from './quiz-logic';
-// Types only, so nothing from the server-only modules is loaded here.
+// The quiz's own lines, from the small file that holds them and loads nothing
+// else: none of the quiz's questions, scoring or drawings comes along.
+import { QUIZ_HEADLINES } from './quiz-headlines';
+// Types only, so nothing from the quiz or the server-only modules is loaded here.
+import type { RecommendedProduct } from './quiz-logic';
 import type { RequestContext } from './request-context';
 import type { MetaEventInput } from './server-event-shapes';
 import { isValidEmail } from './submissions';
@@ -152,7 +150,7 @@ export const QUIZ_FIRMNESS = ['Soft', 'Medium', 'Firm'] as const;
 export type QuizFirmness = (typeof QUIZ_FIRMNESS)[number];
 
 // The beds the quiz can recommend are the ones it has a line for: the line its
-// result screen shows above the bed's name (lib/quiz-logic.ts QUIZ_HEADLINES).
+// result screen shows above the bed's name (lib/quiz-headlines.ts).
 // The email carries that same line, read from the quiz's own list, so what
 // arrives in the inbox says what the screen the visitor just saw said.
 // tests/tracking-signup.spec.ts takes the quiz through every set of answers and

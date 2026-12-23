@@ -352,7 +352,15 @@ export async function markReportedFromLog(q: Q, reservationId: number): Promise<
  *
  * The log names a booking by its id, as text. A line that has been tried least
  * comes first, then the one that has waited longest, so when there are more
- * than `limit` a report that keeps being refused cannot hold up the others.
+ * than `limit` a report that is refused night after night does not stand in
+ * front of one that has had no second try yet.
+ *
+ * That order only moves a line that is tried. A line no new run can send any
+ * more (its booking is gone, or the visitor's record has lost the id) is never
+ * tried, so it keeps its place at the front. The nightly job passes over such
+ * lines without counting them against its twenty a night
+ * (lib/outcome-shapes.ts `sweepTurn`), which is why it reads more lines here
+ * than it will ever send.
  */
 export async function failedReports(q: Q, opts: { windowDays: number; limit: number }): Promise<FailedReport[]> {
   return q<FailedReport>`
