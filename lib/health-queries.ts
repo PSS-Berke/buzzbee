@@ -1,7 +1,8 @@
 // The SQL behind the tracking health page (/admin/marketing/health) and the
-// daily "tracking needs a look" email: how the sends to Google and Meta went,
-// when each last worked, how many bookings carry something a platform can match,
-// and which recent bookings never reached a platform at all.
+// daily "tracking needs a look" email: how the sends to Google and Meta went
+// and why the ones that went wrong did, when each platform last took a send,
+// how many bookings carry something a platform can match, and which recent
+// bookings never reached a platform at all.
 //
 // Every function takes the database as its first argument (`q`, see
 // lib/sql-types.ts). On the site that is the live connection, handed over by
@@ -10,6 +11,7 @@
 //
 // Nothing here changes a row.
 
+import { NO_ANSWER } from './marketing-queries';
 import type { Q } from './sql-types';
 import { RETENTION } from './tracking-config';
 
@@ -65,7 +67,14 @@ export async function sendStats(q: Q, days: number): Promise<SendStat[]> {
   `;
 }
 
-/** When each platform last took a send. A platform with no delivered send left in the log is absent. */
+/**
+ * When each platform last took a send. A platform with no accepted send left in
+ * the log is absent.
+ *
+ * "Took" is all the log can say. Google Analytics answers "fine" to anything it
+ * is sent, a wrong password included, so for Google this is the last time it
+ * answered, not proof that the booking shows up in its reports.
+ */
 export async function lastOkByPlatform(q: Q): Promise<Array<{ platform: string; at: Date }>> {
   return q<{ platform: string; at: Date }>`
     select platform, max(last_at) as at
@@ -74,6 +83,109 @@ export async function lastOkByPlatform(q: Q): Promise<Array<{ platform: string; 
      group by platform
      order by platform
   `;
+}
+
+/**
+ * One send that went wrong, as the health page lists it. There is no `ref`
+ * here on purpose: that column names a booking or an order, and the page has no
+ * use for it.
+ */
+export interface SendProblem {
+  at: Date;
+  platform: string;
+  event: string;
+  /** Refused or unreachable, or no answer at all. */
+  state: 'failed' | 'unknown';
+  /** The platform's HTTP status, when it answered. */
+  status: number | null;
+  /** The one word the log kept for why ("OAuthException_190", "timeout"), when it kept one. */
+  reason: string | null;
+}
+
+/**
+ * The latest `limit` sends of the last `days` days that failed or got no
+ * answer, newest first: what the red counts in the table are made of.
+ *
+ * A line left "pending" for over ten minutes is one of them, for the reason
+ * `sendStats` gives, and it is listed under the same word the log itself writes
+ * when it gives up on such a line (`NO_ANSWER`).
+ */
+export async function recentProblems(q: Q, days: number, limit: number = 10): Promise<SendProblem[]> {
+  const span = whole(days, 1, RETENTION.sendsDays);
+  const most = whole(limit, 1, 100);
+  const rows = await q<{ at: Date; platform: string; event: string; state: string; status: number | null; reason: string | null }>`
+    select last_at as at, platform, event,
+           case when state = 'pending' then 'unknown' else state end as state,
+           status::int as status,
+           case when state = 'pending' then ${NO_ANSWER}::text else detail end as reason
+      from tracking_sends
+     where last_at > now() - (${span}::int * interval '1 day')
+       and (state in ('failed', 'unknown')
+            or (state = 'pending' and last_at < now() - (${SEND_GRACE_MINUTES}::int * interval '1 minute')))
+     order by last_at desc, platform, event
+     limit ${most}::int
+  `;
+  return rows.map((r) => ({
+    at: r.at,
+    platform: r.platform,
+    event: r.event,
+    state: r.state === 'failed' ? 'failed' : 'unknown',
+    status: r.status === null || r.status === undefined ? null : Number(r.status),
+    reason: r.reason || null,
+  }));
+}
+
+/** How many sends were deliberately not made for one reason. `reason` is null where the log kept none. */
+export interface SkipReason {
+  reason: string | null;
+  n: number;
+}
+
+/**
+ * The skipped sends of the last `days` days, counted by the reason the log
+ * kept, most common first. They add up to the "Skipped" column of the table,
+ * and say what it is made of: visitors who opted out, staff, robots.
+ */
+export async function skipReasons(q: Q, days: number): Promise<SkipReason[]> {
+  const span = whole(days, 1, RETENTION.sendsDays);
+  const rows = await q<{ reason: string | null; n: number }>`
+    select nullif(detail, '') as reason, count(*)::int as n
+      from tracking_sends
+     where state = 'skipped'
+       and last_at > now() - (${span}::int * interval '1 day')
+     group by 1
+     order by 2 desc, 1 nulls last
+  `;
+  return rows.map((r) => ({ reason: r.reason ?? null, n: Number(r.n) }));
+}
+
+/** How many sends to one platform went wrong for one reason. */
+export interface FailureReason {
+  platform: string;
+  reason: string | null;
+  n: number;
+}
+
+/**
+ * Why the sends of the last `hours` hours went wrong: the ones that failed or
+ * got no answer, counted by platform and reason, each platform's most common
+ * reason first. The alert email names that one, so the person reading it knows
+ * a password that stopped working from a platform that was down.
+ */
+export async function failureReasons(q: Q, hours: number): Promise<FailureReason[]> {
+  const span = whole(hours, 1, RETENTION.sendsDays * 24);
+  const rows = await q<{ platform: string; reason: string | null; n: number }>`
+    select platform,
+           nullif(case when state = 'pending' then ${NO_ANSWER}::text else detail end, '') as reason,
+           count(*)::int as n
+      from tracking_sends
+     where last_at > now() - (${span}::int * interval '1 hour')
+       and (state in ('failed', 'unknown')
+            or (state = 'pending' and last_at < now() - (${SEND_GRACE_MINUTES}::int * interval '1 minute')))
+     group by 1, 2
+     order by 1, 3 desc, 2 nulls last
+  `;
+  return rows.map((r) => ({ platform: r.platform, reason: r.reason ?? null, n: Number(r.n) }));
 }
 
 /**
@@ -95,11 +207,26 @@ export interface IdentifierCoverage {
   gaClientId: number;
   /** ...with Meta's id for the browser. */
   fbp: number;
-  /** ...with Meta's record of an ad click. */
+  /** ...with Meta's record of a click in Facebook or Instagram, on an ad or on an ordinary post. */
   fbc: number;
-  /** ...with an ad click id from any platform. */
+  /** ...with a click id from any platform. */
   clickId: number;
+  /**
+   * Saved bookings that came by a Facebook or Instagram link with no tags,
+   * whoever made them. Out of all the bookings, not of the matchable ones:
+   * the question is how often an ad could not be told from a post.
+   */
+  untagged: number;
 }
+
+/**
+ * How the saved name of a channel ends when the visitor came by a Facebook or
+ * Instagram link that carried Meta's click id and no tags: "Instagram
+ * (untagged link)". Meta adds that id to every link, ads and ordinary posts
+ * alike, so such a booking cannot be told apart. lib/channels.ts writes the
+ * names; these are the exact words they end with.
+ */
+export const UNTAGGED_LINK_ENDING = '(untagged link)';
 
 const NO_COVERAGE: IdentifierCoverage = {
   bookings: 0,
@@ -111,6 +238,7 @@ const NO_COVERAGE: IdentifierCoverage = {
   fbp: 0,
   fbc: 0,
   clickId: 0,
+  untagged: 0,
 };
 
 /**
@@ -130,6 +258,7 @@ export async function identifierCoverage(q: Q, days: number): Promise<Identifier
     fbp: number;
     fbc: number;
     click_id: number;
+    untagged: number;
   }>`
     with booked as (
       select c.ref is not null as saved,
@@ -137,7 +266,8 @@ export async function identifierCoverage(q: Q, days: number): Promise<Identifier
              coalesce(c.internal, false) as internal,
              (c.ref is not null and not c.opted_out and not c.internal) as matchable,
              c.ga_client_id, c.fbp, c.fbc,
-             (jsonb_typeof(c.click_ids) = 'object' and c.click_ids <> '{}'::jsonb) as has_click_id
+             (jsonb_typeof(c.click_ids) = 'object' and c.click_ids <> '{}'::jsonb) as has_click_id,
+             coalesce(right(c.channel, char_length(${UNTAGGED_LINK_ENDING}::text)) = ${UNTAGGED_LINK_ENDING}::text, false) as untagged
         from reservations r
         left join tracking_context c on c.kind = 'booking' and c.ref = r.id::text
        where r.created_at > now() - (${span}::int * interval '1 day')
@@ -150,7 +280,8 @@ export async function identifierCoverage(q: Q, days: number): Promise<Identifier
            count(*) filter (where matchable and ga_client_id is not null)::int  as ga_client_id,
            count(*) filter (where matchable and fbp is not null)::int           as fbp,
            count(*) filter (where matchable and fbc is not null)::int           as fbc,
-           count(*) filter (where matchable and has_click_id)::int              as click_id
+           count(*) filter (where matchable and has_click_id)::int              as click_id,
+           count(*) filter (where untagged)::int                                as untagged
       from booked
   `;
   const r = rows[0];
@@ -165,6 +296,7 @@ export async function identifierCoverage(q: Q, days: number): Promise<Identifier
     fbp: Number(r.fbp),
     fbc: Number(r.fbc),
     clickId: Number(r.click_id),
+    untagged: Number(r.untagged),
   };
 }
 

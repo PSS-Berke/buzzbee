@@ -1,6 +1,7 @@
 import 'server-only';
 import { randomBytes } from 'node:crypto';
 import type Stripe from 'stripe';
+import { adsSendTo } from './booking-shapes';
 import { sendGa } from './ga-server';
 import { mq } from './marketing-db';
 import { sendMeta } from './meta-server';
@@ -177,7 +178,11 @@ export interface GoogleAdsPurchase {
 /**
  * What the order-confirmed page needs to report the sale to Google Ads itself,
  * with hashed contact details so Google can match a buyer whose click id was
- * lost. Undefined until GOOGLE_ADS_PURCHASE_SEND_TO is set.
+ * lost. Undefined until GOOGLE_ADS_PURCHASE_SEND_TO is set, and when what it
+ * holds is not a conversion in our own Google Ads account (the same check the
+ * booking setting gets, lib/booking-shapes.ts `adsSendTo`): the tag on the page
+ * only knows our account, so anything else would be sent nowhere while the
+ * setting looked switched on.
  *
  * The page asks for this with the session id from its URL. URLs end up in
  * browser history and analytics, so the contact details (hashed or not) are only
@@ -185,7 +190,7 @@ export interface GoogleAdsPurchase {
  * from a staff browser.
  */
 export function googleAdsPurchase(session: Stripe.Checkout.Session, paidAt: Date): GoogleAdsPurchase | undefined {
-  const sendTo = process.env.GOOGLE_ADS_PURCHASE_SEND_TO?.trim();
+  const sendTo = adsSendTo(process.env.GOOGLE_ADS_PURCHASE_SEND_TO);
   if (!sendTo) return undefined;
   const userData = adsContactAllowed(session, paidAt) ? googleContact(contactOf(session)) : undefined;
   return { sendTo, ...(userData ? { userData } : {}) };
