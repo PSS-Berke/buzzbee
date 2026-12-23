@@ -103,7 +103,7 @@ export interface MetaEventInput {
   actionSource?: MetaActionSource;
   /** The page it happened on, origin and path only. Website events need it. */
   sourceUrl?: string;
-  /** What the visitor's browser told us (lib/meta-server.ts `metaVisitor`). */
+  /** What the visitor's browser told us (lib/request-context.ts `requestContext`). */
   visitor?: MetaVisitor;
   /** Already hashed contact details (em, ph, fn...). */
   contact?: Record<string, string[]>;

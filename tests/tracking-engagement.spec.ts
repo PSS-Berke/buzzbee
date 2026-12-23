@@ -964,22 +964,6 @@ const DIRECT_CALLS: Array<{ what: string; pattern: RegExp; caught: string[]; let
 // and writes the snippet that loads the tags.
 const ALLOWED = ['app/layout.tsx'];
 
-// Files other parts of this upgrade are rewriting at the same time: the booking
-// forms and trackers, the email forms, the order confirmation, the Studio Go buy
-// box. Each loses its direct calls there. Empty this list once they are merged.
-const BEING_REWRITTEN = [
-  'app/checkout/success/page.tsx',
-  'components/booking/BookingConfirmedTracker.tsx',
-  'components/booking/BookingPageView.tsx',
-  'components/fitting/FittingForm.tsx',
-  'components/forms/EmailCaptureForm.tsx',
-  'components/home/QuickBook.tsx',
-  'components/locations/ReserveForm.tsx',
-  'components/quiz/QuizEmailCapture.tsx',
-  'components/studio-go/StudioGoBuy.tsx',
-  'components/virtual/VirtualConsultForm.tsx',
-];
-
 test('the check for direct calls catches each way of writing one', () => {
   for (const { what, pattern, caught, letThrough } of DIRECT_CALLS) {
     for (const line of caught) expect(pattern.test(line), `${what}: ${line}`).toBe(true);
@@ -993,7 +977,7 @@ test('the check for direct calls catches each way of writing one', () => {
 test('no page, component, context or hook calls the Google tag, the Meta pixel or Vercel events directly', () => {
   const files = ['app', 'components', 'contexts', 'hooks'].flatMap(codeFiles);
   expect(files.length).toBeGreaterThan(100);
-  const skip = new Set([...ALLOWED, ...BEING_REWRITTEN]);
+  const skip = new Set(ALLOWED);
   const offenders = files.flatMap((file) => {
     if (skip.has(file)) return [];
     const text = readFileSync(path.join(ROOT, file), 'utf8');

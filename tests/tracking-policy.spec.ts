@@ -203,13 +203,9 @@ test.describe('the privacy policy', () => {
   // are promises about every opted-out page load, whichever of the three ways
   // the browser opted out. This is their check.
   //
-  // WAITING, on purpose: the clean-up is being added to the shared tracking code
-  // (lib/head-snippet.ts, lib/attribution.ts) on another branch, and is not in
-  // this one. When the branches are merged, change `test.fixme` to `test`. If the
-  // clean-up never ships, change those two lines of app/privacy-policy/page.tsx
-  // to what the site does instead, and delete this.
+  // The clean-up itself is lib/privacy.ts `forgetAdIdentifiers`.
   for (const way of ['the switch', 'Global Privacy Control', 'a European time zone'] as const) {
-    test.fixme(`an opted-out page load cleans up after earlier visits: ${way}`, async ({ browser }) => {
+    test(`an opted-out page load cleans up after earlier visits: ${way}`, async ({ browser }) => {
       const context = await browser.newContext({ timezoneId: way === 'a European time zone' ? 'Europe/Paris' : 'America/Chicago' });
       try {
         if (way === 'Global Privacy Control') await withGpc(context);

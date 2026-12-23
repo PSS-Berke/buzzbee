@@ -262,8 +262,9 @@ const sections = [
           <Item>
             Being in Europe. We do not ask visitors in Europe for permission
             first, so we treat them as having said no. Your browser goes by the
-            time zone your device is set to, and our server goes by the country
-            you connect from.
+            time zone your device is set to. Our server goes by the country you
+            connect from, and by what your browser decided whenever a booking,
+            checkout or signup is sent from it.
           </Item>
         </ul>
         <p className="text-gray-600 mb-3">

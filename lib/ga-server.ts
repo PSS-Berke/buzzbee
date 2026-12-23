@@ -23,10 +23,9 @@ import { GA_MEASUREMENT_ID } from './tracking-config';
 // Protocol API secrets). Without it nothing is sent and the browser event
 // stays in charge, exactly as before.
 //
-// Two senders live here for now. `postGaEvents` is the one today's bookings and
-// orders use. `sendGa` is the newer one that the tracking upgrade moves them to:
-// it only ever runs on the live site, waits longer, and says why a send did not
-// happen instead of a bare false.
+// `sendGa` only ever runs on the live site, and says why a send did not
+// happen instead of a bare false. Each caller goes through lib/send-once.ts,
+// so one conversion is sent once.
 
 export { GA_MEASUREMENT_ID };
 // Made in lib/server-event-shapes.ts, where tests can reach it. This is where callers find it.
@@ -81,80 +80,6 @@ export function gaIdsFromCookies(cookieHeader: string | null | undefined): {
     sessionId: sessionIdFromStreamCookie(readCookie(cookieHeader, streamCookie)),
   };
 }
-
-function randomClientId(): string {
-  const rand = Math.floor(Math.random() * 2_147_483_647);
-  return `${rand}.${Math.floor(Date.now() / 1000)}`;
-}
-
-/**
- * Sends events to GA4 for one visitor. False when nothing was sent (no secret,
- * or Google unreachable). Never throws. A `true` only means Google received it:
- * GA answers 204 to anything well-formed.
- */
-export async function postGaEvents(opts: {
-  clientId?: string;
-  sessionId?: string;
-  /** When it happened, if not now. GA accepts up to 72 hours back. */
-  at?: Date;
-  /** Visitor's browser asked not to have data shared for ads. */
-  adsOptOut?: boolean;
-  events: Array<{ name: string; params: Record<string, unknown> }>;
-}): Promise<boolean> {
-  const secret = process.env.GA_MP_API_SECRET?.trim();
-  if (!secret) return false;
-  const names = opts.events.map((e) => e.name).join(', ');
-  const url = `${MP_URL}?${new URLSearchParams({ measurement_id: GA_MEASUREMENT_ID, api_secret: secret })}`;
-  try {
-    const res = await fetch(url, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        client_id: opts.clientId ?? randomClientId(),
-        ...(opts.at ? { timestamp_micros: opts.at.getTime() * 1000 } : {}),
-        ...(opts.adsOptOut ? { consent: { ad_user_data: 'DENIED', ad_personalization: 'DENIED' } } : {}),
-        events: opts.events.map((e) => ({
-          name: e.name,
-          params: {
-            ...e.params,
-            sent_from: 'server',
-            engagement_time_msec: 1,
-            ...(opts.sessionId ? { session_id: opts.sessionId } : {}),
-          },
-        })),
-      }),
-      signal: AbortSignal.timeout(3000),
-    });
-    if (!res.ok) {
-      console.error(`[ga-server] ${names} not accepted`, res.status);
-      return false;
-    }
-    return true;
-  } catch (err) {
-    console.error(`[ga-server] ${names} failed`, err);
-    return false;
-  }
-}
-
-/**
- * Sends one `generate_lead` to GA4 for a saved booking. Returns true when the
- * event went out (so the browser should not send its own copy), false when it
- * wasn't sent for any reason (the browser then sends it, as before). Never throws.
- */
-export async function sendServerLead(opts: {
-  cookieHeader: string | null | undefined;
-  leadSource: string;
-  bookingType: 'in-person' | 'virtual';
-}): Promise<boolean> {
-  return postGaEvents({
-    ...gaIdsFromCookies(opts.cookieHeader),
-    events: [
-      { name: 'generate_lead', params: { lead_source: opts.leadSource, booking_type: opts.bookingType } },
-    ],
-  });
-}
-
-// ── The newer sender ────────────────────────────────────────────────────────
 
 /** Google is slow now and then. Sends run after the customer has their answer, so waiting costs them nothing. */
 const SEND_TIMEOUT_MS = 10_000;
