@@ -1233,6 +1233,12 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['Meta click id, paid medium, no source', { fbclid: 'x', utm_medium: 'cpc' }, 'Paid Social'],
   ['Meta click id on a Meta banner', { fbclid: 'x', utm_source: 'facebook', utm_medium: 'display' }, 'Paid Social'],
   ['Meta click id, source written as an address', { fbclid: 'x', utm_source: 'l.instagram.com', utm_medium: 'paid_social' }, 'Paid Social'],
+  // The source may name Meta's site in somebody's own words. Each of these was in "Paid Other", so a Meta ad
+  // tagged by hand left Paid Social although it said more about itself than the same link without its medium.
+  ['Meta click id, "facebook_ads" as the source, with ad ids', { fbclid: 'x', utm_source: 'facebook_ads', utm_medium: 'cpc', campaign_id: '120212345', ad_id: '120255555' }, 'Paid Social'],
+  ['Meta click id, "meta_ads" as the source', { fbclid: 'x', utm_source: 'meta_ads', utm_medium: 'paid' }, 'Paid Social'],
+  ['Meta click id, "FacebookAds" as the source', { fbclid: 'x', utm_source: 'FacebookAds', utm_medium: 'cpc' }, 'Paid Social'],
+  ['Meta click id, a source only its author knows, with ad ids', { fbclid: 'x', utm_source: 'spring-push', utm_medium: 'cpc', ad_id: '120255555' }, 'Paid Social'],
   // ...or no medium and the ids a tagged Meta ad adds.
   ['Meta click id with the ad\'s own ids', { fbclid: 'x', campaign_id: '120212345', adset_id: '120298765', ad_id: '120255555', referrer: 'https://l.instagram.com/' }, 'Paid Social'],
   ['Meta click id with utm_id alone', { fbclid: 'x', utm_id: '120212345' }, 'Paid Social'],
@@ -1247,6 +1253,13 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['Meta click id, no tags, from Facebook', { fbclid: 'x', referrer: 'https://l.facebook.com/l.php' }, 'Organic Social'],
   ['only the kind of a Meta click id', { click_kinds: 'fbclid', landing: '/' }, 'Organic Social'],
   ['Meta click id and only a campaign name', { fbclid: 'x', utm_campaign: 'spring' }, 'Organic Social'],
+  // A product's address copied from a free listing on Google still carries the listing's id. Shared on Facebook it is
+  // a link clicked there like any other. These were in "Organic Shopping", named for Facebook or for Google.
+  ['a product address copied from Google and shared on Facebook', { fbclid: 'x', srsltid: 'y' }, 'Organic Social'],
+  ['the same, from Facebook', { fbclid: 'x', srsltid: 'y', referrer: 'https://l.facebook.com/l.php' }, 'Organic Social'],
+  ['the same, with only the kinds of the ids left', { click_kinds: 'fbclid srsltid', referrer: 'https://l.instagram.com/' }, 'Organic Social'],
+  ['the same, tagged as a post', { fbclid: 'x', srsltid: 'y', utm_source: 'facebook', utm_medium: 'social' }, 'Organic Social'],
+  ['the same, tagged as a partner\'s link', { fbclid: 'x', srsltid: 'y', utm_source: 'partner', utm_medium: 'referral' }, 'Referral'],
   ['Meta click id on a visit that came through a payment page', { fbclid: 'x', referrer: 'https://www.paypal.com/checkoutnow' }, 'Organic Social'],
   // With tags that name another platform, the tags decide. The id only says the link was passed on there.
   ['a Google ad passed on in Facebook', { fbclid: 'x', utm_source: 'google', utm_medium: 'cpc' }, 'Paid Search'],
@@ -1258,7 +1271,8 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['ad ids on a link that names another platform', { fbclid: 'x', utm_source: 'tiktok', campaign_id: '7' }, 'Organic Social'],
   ['ad ids on a link that names a search engine', { fbclid: 'x', utm_source: 'google', utm_id: '7' }, 'Organic Search'],
   ['ad ids on a link that names a partner', { fbclid: 'x', utm_source: 'partner', utm_id: '7' }, 'Referral'],
-  ['a paid medium, a source in somebody\'s own words', { fbclid: 'x', utm_source: 'FacebookAds', utm_medium: 'cpc' }, 'Paid Other'],
+  ['a source only its author knows, and no ad ids', { fbclid: 'x', utm_source: 'spring-push', utm_medium: 'cpc' }, 'Paid Other'],
+  ['a Google ad in somebody\'s own words, passed on in Facebook', { fbclid: 'x', utm_source: 'google_ads', utm_medium: 'cpc', utm_id: '7' }, 'Paid Other'],
   ['Meta click id, source google, no medium', { fbclid: 'x', utm_source: 'google' }, 'Organic Search'],
   // With a medium that is not an ad's, the tags decide as well.
   ['Meta click id on an ordinary post', { fbclid: 'x', utm_source: 'facebook', utm_medium: 'social' }, 'Organic Social'],
@@ -1899,6 +1913,14 @@ const AGREED_LABELS: Array<[Touch, string, ChannelGroup]> = [
   [{ utm_medium: 'social', fbclid: 'x' }, 'Link on Facebook or Instagram', 'Organic Social'],
   [{ utm_medium: 'referral', fbclid: 'x' }, 'Link on Facebook or Instagram', 'Referral'],
   [{ utm_medium: 'organic', click_kinds: 'fbclid' }, 'Link on Facebook or Instagram', 'Organic Search'],
+  // A product's address copied from a free listing on Google and shared on Facebook or Instagram: the listing's id
+  // is still in it. Named, and counted, as the same link without it.
+  [{ fbclid: 'x', srsltid: 'y' }, 'Facebook or Instagram (untagged link)', 'Organic Social'],
+  [{ fbclid: 'x', srsltid: 'y', referrer: 'https://l.facebook.com/l.php' }, 'Facebook (untagged link)', 'Organic Social'],
+  [{ fbclid: 'x', srsltid: 'y', referrer: 'https://l.instagram.com/' }, 'Instagram (untagged link)', 'Organic Social'],
+  [{ click_kinds: 'fbclid srsltid', referrer: 'https://l.facebook.com/l.php' }, 'Facebook (untagged link)', 'Organic Social'],
+  [{ fbclid: 'x', srsltid: 'y', utm_source: 'instagram', utm_medium: 'social' }, 'Instagram (not an ad)', 'Organic Social'],
+  [{ fbclid: 'x', srsltid: 'y', utm_medium: 'email' }, 'Email', 'Email'],
   // An untagged visit from a search engine's mail, documents or help pages, and with a medium beside it.
   // These read "Google search (not an ad)" and "Web search (not an ad)" in Referral and Email.
   [{ referrer: 'https://mail.google.com/mail/u/0/' }, 'Link on mail.google.com', 'Referral'],
@@ -1915,8 +1937,15 @@ const STILL_NAMED_BY_THE_AD: Array<[Touch, string, ChannelGroup]> = [
   [{ fbclid: 'x', ad_id: '120255555', referrer: 'https://l.instagram.com/' }, 'Instagram ad', 'Paid Social'],
   [{ fbclid: 'x', utm_medium: 'paid_social', referrer: 'https://l.instagram.com/' }, 'Instagram ad', 'Paid Social'],
   [{ click_kinds: 'fbclid', utm_id: '120212345' }, 'Facebook or Instagram ad', 'Paid Social'],
-  // A source that names no place we know does not take that away.
+  // A source in somebody's own words does not take that away, with a paid medium or without one. These keep the
+  // names they had before the upgrade.
   [{ fbclid: 'x', utm_source: 'FacebookAds', ad_id: '120255555', referrer: 'https://m.facebook.com/' }, 'Facebook ad', 'Paid Social'],
+  [{ fbclid: 'x', utm_source: 'facebook_ads', utm_medium: 'cpc', campaign_id: '120212345', ad_id: '120255555' }, 'Facebook or Instagram ad', 'Paid Social'],
+  [{ fbclid: 'x', utm_source: 'meta_ads', utm_medium: 'paid' }, 'Facebook or Instagram ad', 'Paid Social'],
+  [{ fbclid: 'x', utm_source: 'facebook-ads', utm_medium: 'paid_social', referrer: 'https://l.instagram.com/' }, 'Instagram ad', 'Paid Social'],
+  [{ click_kinds: 'fbclid', utm_source: 'spring-push', utm_medium: 'cpc', campaign_id: '120212345' }, 'Facebook or Instagram ad', 'Paid Social'],
+  // The free listing's id in the same address changes nothing about an ad.
+  [{ fbclid: 'x', srsltid: 'y', campaign_id: '120212345' }, 'Facebook or Instagram ad', 'Paid Social'],
   [{ utm_source: 'google', utm_medium: 'cpc' }, 'Google ad', 'Paid Search'],
   [{ utm_source: 'google', utm_medium: 'display' }, 'Google ad', 'Display'],
   [{ utm_source: 'bing', utm_medium: 'cpc' }, 'Microsoft (Bing) ad', 'Paid Search'],
@@ -2073,7 +2102,7 @@ test.describe('the plain name of a visit', () => {
   });
 
   test('run beside the old rules over thousands of visits, every name that differs is a change that was meant', () => {
-    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), 'ig', 'fb', 'meta', 'an', 'msg', 'messenger', 'microsoft', 'newsletter', 'klaviyo', 'chatgpt.com', 'Google', 'Facebook'];
+    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), 'ig', 'fb', 'meta', 'an', 'msg', 'messenger', 'microsoft', 'newsletter', 'klaviyo', 'chatgpt.com', 'Google', 'Facebook', 'facebook_ads', 'google_ads'];
     const offered: readonly string[] = UTM_VOCAB.mediums.map((m) => m.value);
     const mediums = [undefined, ...new Set([...offered, ...UTM_VOCAB.offlineMediums]), 'text', 'e-mail', 'ai-assistant', 'paid-social', 'paid social', 'paidsocial', 'ppc', 'paid', 'ads', 'ad', 'organic', 'banner', 'cpm', 'video', 'affiliate', 'Email', 'CPC'];
     const referrers = [
@@ -2169,23 +2198,33 @@ test.describe('the plain name of a visit', () => {
     // The rule, written out again here so the code is held to it and not to itself.
     const metaSites = new Set(['facebook', 'instagram', 'ig', 'fb', 'meta', 'an', 'msg', 'messenger', 'th', 'threads', 'facebook.com', 'l.instagram.com']);
     const adMediums = new Set(['cpc', 'ppc', 'paid', 'paid_social', 'paid-social', 'paid social', 'paidsocial', 'ads', 'ad', 'display', 'banner', 'cpm', 'retargeting']);
+    // The same sites as people write them by hand.
+    const metaByHand = ['facebook_ads', 'FacebookAds', 'facebookad', 'meta ads', 'meta-elmhurst', 'fb_ads', 'ig-ads', 'instagram+ads', 'threads_ads', 'messenger ads'];
+    for (const name of metaByHand) metaSites.add(name.toLowerCase());
     // Sources that name a place that is not Meta's. A word nobody knows is not one of them.
-    const otherPlaces = new Set(['google', 'bing', 'microsoft', 'tiktok', 'youtube', 'pinterest', 'nextdoor', 'yelp', 'partner', 'showroom', 'busby', 'chatgpt.com', 'email', 'sms', 'reddit.com']);
+    const otherByHand = ['google_ads', 'GoogleAds', 'gads', 'adwords', 'bing ads', 'microsoft-ads', 'tiktokads', 'youtube_ads', 'linkedin_ads', 'reddit-ads', 'snap_ads'];
+    // Words that only look like one of Meta's: somebody else's site, or a word that begins with the same letters.
+    const nobodyKnows = ['newsletter', 'spring-push', 'metabolic-health', 'ignite', 'ads', 'threadsy'];
+    const otherPlaces = new Set([...otherByHand.map((name) => name.toLowerCase()), 'meta.ai', 'google', 'bing', 'microsoft', 'tiktok', 'youtube', 'pinterest', 'nextdoor', 'yelp', 'partner', 'showroom', 'busby', 'chatgpt.com', 'email', 'sms', 'reddit.com']);
     for (const { value } of UTM_VOCAB.sources) expect(metaSites.has(value) || otherPlaces.has(value), `source "${value}" is on neither list in this test`).toBe(true);
     const saysMetaAd = (t: Touch): boolean => {
       const source = t.utm_source?.toLowerCase();
       const medium = t.utm_medium?.toLowerCase();
-      if (medium) return adMediums.has(medium) && (!source || metaSites.has(source));
-      return Boolean(t.campaign_id || t.adset_id || t.ad_id || t.utm_id) && !(source && otherPlaces.has(source));
+      const ids = Boolean(t.campaign_id || t.adset_id || t.ad_id || t.utm_id);
+      if (medium ? !adMediums.has(medium) : !ids) return false;
+      if (!source || metaSites.has(source)) return true;
+      return ids && !otherPlaces.has(source);
     };
     const placeOf = (referrer: string | undefined) => (referrer?.includes('instagram') ? 'Instagram' : referrer?.includes('facebook') || referrer?.includes('fb.me') ? 'Facebook' : 'Facebook or Instagram');
 
-    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), ...metaSites, ...otherPlaces, 'Facebook', 'newsletter', 'FacebookAds'];
+    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), ...metaSites, ...otherPlaces, 'Facebook', ...metaByHand, ...otherByHand, ...nobodyKnows];
     const mediums = [undefined, ...UTM_VOCAB.mediums.map((m) => m.value), ...adMediums, 'CPC', 'organic', 'video', 'affiliate', 'text', 'ai-assistant'];
     const referrers = [undefined, 'https://l.instagram.com/', 'https://l.facebook.com/l.php', 'https://m.facebook.com/', 'https://fb.me/', 'https://www.google.com/', 'https://example.org/blog', 'https://www.paypal.com/checkoutnow'];
     const adIds: Array<Partial<Touch>> = [{}, { campaign_id: '120212345' }, { adset_id: '120298765' }, { ad_id: '120255555' }, { utm_id: '120212345' }, { utm_campaign: 'spring', utm_content: 'reel-2' }];
     // The id itself, and what is left of it for an opted-out visitor or after 100 days.
     const metaIds: Array<Partial<Touch>> = [{ fbclid: 'IwAR-x' }, { click_kinds: 'fbclid' }];
+    // The same two on an address copied from a free listing on Google, which leaves the listing's id in it.
+    const copied: Array<Partial<Touch>> = [{ fbclid: 'IwAR-x', srsltid: 'AfmB-y' }, { click_kinds: 'fbclid srsltid' }];
 
     const wrong: string[] = [];
     const seen = { ads: 0, untagged: 0, byTheTags: 0 };
@@ -2193,7 +2232,7 @@ test.describe('the plain name of a visit', () => {
       for (const utm_medium of new Set(mediums)) {
         for (const referrer of referrers) {
           for (const ids of adIds) {
-            for (const metaId of metaIds) {
+            for (const [n, metaId] of metaIds.entries()) {
               const visit: Touch = { ...ids, ...metaId, ...(utm_source ? { utm_source } : {}), ...(utm_medium ? { utm_medium } : {}), ...(referrer ? { referrer } : {}), landing: '/' };
               const without = withoutMetaId(visit);
               const got = `"${channelLabel(visit)}" in ${channelGroup(visit)}`;
@@ -2230,6 +2269,12 @@ test.describe('the plain name of a visit', () => {
               if (isUntaggedMetaLink(visit) !== untagged) wrong.push(`${JSON.stringify(visit)}: isUntaggedMetaLink is ${!untagged}`);
               // The three names the health screen counts are given to exactly those links, and to no link with a tag.
               if (UNTAGGED_NAMES.includes(channelLabel(visit)) !== untagged) wrong.push(`${JSON.stringify(visit)}: ${got}`);
+              // The free listing's id beside Meta's changes nothing: the link was clicked in Facebook or Instagram, not on Google.
+              const listed: Touch = { ...visit, ...copied[n] };
+              const same = channelLabel(listed) === channelLabel(visit) && channelGroup(listed) === channelGroup(visit);
+              if (!same || isUntaggedMetaLink(listed) !== untagged) wrong.push(`${JSON.stringify(listed)}: "${channelLabel(listed)}" in ${channelGroup(listed)}, not ${got}`);
+              // A paid medium says more about a link, never less: what is a Meta ad without one is a Meta ad with it.
+              if (!utm_medium && saysMetaAd(visit) && channelGroup({ ...visit, utm_medium: 'cpc' }) !== channelGroup(visit)) wrong.push(`${JSON.stringify(visit)}: no longer a Meta ad with a paid medium`);
             }
           }
         }
@@ -2253,6 +2298,9 @@ test.describe('the plain name of a visit', () => {
     for (const name of UNTAGGED_NAMES) expect(name.endsWith('(untagged link)'), name).toBe(true);
     expect(isUntaggedMetaLink(undefined)).toBe(false);
     expect(isUntaggedMetaLink({ landing: '/' })).toBe(false);
+    // The listing's id without Meta's: a visit from the listing itself, as before.
+    expect(isUntaggedMetaLink({ srsltid: 'AfmB-y' })).toBe(false);
+    expect([channelLabel({ srsltid: 'AfmB-y' }), channelGroup({ srsltid: 'AfmB-y' })]).toEqual(['Google free listing', 'Organic Shopping']);
   });
 
   test('a medium that names its channel names the visit whatever its source, and only another platform\'s click id is believed before it', () => {
@@ -2496,6 +2544,26 @@ test.describe('the plain name of a visit', () => {
     });
     // One arrival is one line, and the click id is never in it.
     expect(describeAttribution({ first: bio, last: bio })).toEqual({ lines: ['Instagram (untagged link) (landed on /linkinbio, Dec 10)'], oneLine: 'Instagram (untagged link) (landed on /linkinbio, Dec 10)' });
+
+    // They pressed a button on the bio page. The browser adds the button's tags to the latest arrival and to the path,
+    // never to the first (tests/tracking-attribution.spec.ts), and the email and the note say what the saved record
+    // says. They said "Instagram (untagged link)" beside a record that said "Instagram (not an ad)".
+    const named: Touch = { ...bio, utm_source: 'instagram', utm_medium: 'social', utm_campaign: 'bio' };
+    const line = 'Instagram (not an ad) (campaign "bio", landed on /linkinbio, Dec 10)';
+    const pressed: Attribution = { first: bio, last: named, path: [named] };
+    expect(describeAttribution(pressed)).toEqual({ lines: [line], oneLine: line });
+    expect(line.startsWith(`${contextFrom(facts({ attribution: pressed })).channel} (`)).toBe(true);
+    // An opted-out visitor's arrivals hold only the kind of the click id. The words are the same.
+    const quiet: Attribution = { first: withoutClickIds(bio), last: withoutClickIds(named), path: [withoutClickIds(named)] };
+    expect(describeAttribution(quiet)?.oneLine).toBe(line);
+    // With no list of arrivals beside them as well (a page opened before the list was kept).
+    expect(describeAttribution({ first: bio, last: named })?.oneLine).toBe(line);
+    // Days later an ad brings them back. The first visit is still named as the record names it.
+    const later: Touch = { gclid: 'Cj0-Later', utm_campaign: 'sale', landing: '/', at: '2026-12-18T16:00:00.000Z' };
+    expect(describeAttribution({ first: bio, last: later, path: [named, later] })?.lines).toEqual(['Latest visit: Google ad (campaign "sale", landed on /, Dec 18)', `First visit: ${line}`]);
+    // A first visit that is not in the list is described from its own copy.
+    const typed: Touch = { landing: '/', at: '2026-12-02T16:00:00.000Z' };
+    expect(describeAttribution({ first: typed, last: named, path: [named] })?.lines).toEqual([`Latest visit: ${line}`, 'First visit: Direct visit, typed the address or a bookmark (landed on /, Dec 2)']);
     expect(describeAttribution({ last: { utm_medium: 'email', referrer: 'https://mail.google.com/mail/u/0/' } })?.oneLine).toBe('Latest visit: Email');
     expect(describeAttribution(undefined)).toBeUndefined();
     expect(describeAttribution({ path: [ad] })).toBeUndefined();
@@ -2566,6 +2634,7 @@ test.describe('an arrival whose click ids were taken out', () => {
       ...CLICK_ID_KEYS.map((key) => ({ [key]: `id-${key}` })),
       { gclid: 'g', fbclid: 'f' },
       { fbclid: 'f', ttclid: 't' },
+      { fbclid: 'f', srsltid: 's' },
       { srsltid: 's', gclid: 'g' },
       { msclkid: 'm', dclid: 'd', srsltid: 's' },
     ];

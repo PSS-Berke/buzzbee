@@ -278,16 +278,50 @@ const META_SOURCES = new Map<string, string>([
 /** One of Meta's sites written out as an address, as some links have it in utm_source. */
 const META_ADDRESS_RE = /(^|\.)(facebook\.com|instagram\.com|messenger\.com|threads\.net|threads\.com|fb\.com|fb\.me)$/;
 
+/**
+ * Meta's sites, and the other places people buy ads, as the first word of a
+ * source somebody wrote by hand: "facebook_ads", "FacebookAds", "meta ads",
+ * "google_ads". Only words that can hardly mean anything else.
+ */
+const META_WORDS = new Set(['facebook', 'fb', 'instagram', 'ig', 'meta', 'messenger', 'threads']);
+const OTHER_AD_WORDS = new Set([
+  'google',
+  'gads',
+  'adwords',
+  'bing',
+  'microsoft',
+  'tiktok',
+  'youtube',
+  'pinterest',
+  'nextdoor',
+  'yelp',
+  'linkedin',
+  'snapchat',
+  'snap',
+  'reddit',
+  'twitter',
+]);
+
+/**
+ * Is the first word of this source (lower case) one of these? As it stands, or
+ * without an "ad" or "ads" written onto its end. ("threads" is asked as it
+ * stands first: it ends in "ads" by itself.)
+ */
+function beginsWithOneOf(words: ReadonlySet<string>, source: string): boolean {
+  const first = source.split(/[\s_+|/-]/, 1)[0];
+  return words.has(first) || words.has(first.replace(/ads?$/, ''));
+}
+
 /** Does this utm_source (lower case) name one of Meta's sites? "th" is what Meta's own ad links write for Threads. */
 function namesMetaSite(source: string): boolean {
-  return META_SOURCES.has(source) || source === 'th' || source === 'threads' || META_ADDRESS_RE.test(source);
+  return META_SOURCES.has(source) || source === 'th' || META_ADDRESS_RE.test(source) || beginsWithOneOf(META_WORDS, source);
 }
 
 /**
  * Does this utm_source (lower case) name a place we know that is not Meta's:
  * another ad platform, a search engine, an AI assistant, an email, or one of
- * the link builder's own sources? A word nobody knows ("facebookads",
- * "spring-push") names no such place.
+ * the link builder's own sources? "google_ads" does, by its first word. A word
+ * nobody knows ("spring-push") names no such place.
  */
 function namesAnotherPlace(source: string): boolean {
   if (!source || namesMetaSite(source)) return false;
@@ -297,6 +331,7 @@ function namesAnotherPlace(source: string): boolean {
     source === 'sms' ||
     EMAIL_VALUES.has(source) ||
     AI_ASSISTANTS.has(source.replace(/^www\./, '')) ||
+    beginsWithOneOf(OTHER_AD_WORDS, source) ||
     sourceKind(source) !== undefined
   );
 }
@@ -306,13 +341,15 @@ function namesAnotherPlace(source: string): boolean {
  * `withItsClickIds`.
  *
  * Meta adds its click id to every link clicked in Facebook or Instagram, so
- * the id alone proves nothing. It proves an ad only when the link itself says
- * so:
- * - its medium is a paid one or a banner, and its source is empty or names one
- *   of Meta's sites, or
- * - it has no medium and carries a Meta ad's own ids (campaign, ad set, ad, or
- *   utm_id), unless its source names another place. The ids are proof enough
- *   beside a source written in somebody's own words ("facebookads").
+ * the id alone proves nothing. It proves an ad only when two things hold for
+ * the link itself:
+ * - it says "ad": its medium is a paid one or a banner, or it has no medium and
+ *   carries a Meta ad's own ids (campaign, ad set, ad, or utm_id)
+ * - its source does not say it was somebody else's ad: the source is empty,
+ *   names one of Meta's sites ("facebook", or "facebook_ads" in somebody's own
+ *   words), or is a word nobody knows ("spring-push") on a link that carries a
+ *   Meta ad's own ids. The source is judged the same with a medium and
+ *   without, so a link that says more about itself is never taken for less.
  * On any other link the id only says somebody clicked it there: a link tagged
  * as a Google or TikTok ad that was passed on in Facebook is still that ad, a
  * tagged post is a post, and a link with no tags at all cannot be told from a
@@ -323,8 +360,9 @@ function isMetaAdClick(t: Touch): boolean {
   if (!t.fbclid) return false;
   const source = t.utm_source?.trim().toLowerCase() ?? '';
   const medium = t.utm_medium?.trim().toLowerCase() ?? '';
-  if (medium) return (isPaidMedium(medium) || DISPLAY_MEDIUMS.has(medium)) && (!source || namesMetaSite(source));
-  return hasAdIds(t) && !namesAnotherPlace(source);
+  const ids = hasAdIds(t);
+  const saysAd = medium ? isPaidMedium(medium) || DISPLAY_MEDIUMS.has(medium) : ids;
+  return saysAd && (!source || namesMetaSite(source) || (ids && !namesAnotherPlace(source)));
 }
 
 /**
@@ -336,12 +374,19 @@ function isMetaAdClick(t: Touch): boolean {
  *
  * `passedOn` says such an id was there and was left out: the link was clicked
  * in Facebook or Instagram, and nothing more is known from the id.
+ *
+ * With it goes the id Google puts on its free product listings (srsltid). It is
+ * no ad's mark, and it stays in an address that is copied from a listing and
+ * shared. Beside Meta's click id it says where the address was copied, not
+ * where the visitor clicked, so such a link is read as the same link without
+ * it. (`isUntaggedMetaLink` in lib/touch-checks.ts looks past it too.)
  */
 function asRead(touch: Touch): { t: Touch; passedOn: boolean } {
   const t = withItsClickIds(touch);
   if (!t.fbclid || isMetaAdClick(t)) return { t, passedOn: false };
   const rest = { ...t };
   delete rest.fbclid;
+  delete rest.srsltid;
   return { t: rest, passedOn: true };
 }
 
@@ -386,7 +431,8 @@ export function channelGroup(touch?: Touch): ChannelGroup {
   // A Meta click id is still here only where the link itself says it is a Meta
   // ad (`asRead`). On every other link it was left out, and the tags decide.
   if (t.fbclid) return 'Paid Social';
-  // Google's free product listings add this one. Not an ad.
+  // Google's free product listings add this one. Not an ad. (Beside a Meta
+  // click id that proves no ad it was left out with that one, see `asRead`.)
   if (t.srsltid && !paid && !display) return 'Organic Shopping';
 
   // 2. A medium that names its channel outright.
@@ -591,7 +637,8 @@ function builderName(source: string | undefined, medium: string | undefined, ad:
  *   - with tags that do not make it a Meta ad it is named as the same link is
  *     without the id: "Google ad" for a Google ad passed on in Facebook,
  *     "Facebook (not an ad)" for a tagged post, the site it came from for a
- *     medium with no source. When no site is known either, it reads "Link on
+ *     medium with no source, its own tags for a source only its author knows
+ *     ("spring-push / cpc"). When no site is known either, it reads "Link on
  *     Facebook or Instagram", because it was no typed address. It carries a
  *     tag, so it is not one of the untagged links above.
  * - A visit from a search engine's other services (Gmail, Google Docs, Yahoo

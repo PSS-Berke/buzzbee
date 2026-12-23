@@ -1,5 +1,7 @@
 import type { Page } from '@playwright/test';
 import { clickIds, CLICK_ID_KEYS, sanitizeAttribution, type Attribution, type Touch } from '../lib/attribution';
+import { describeAttribution } from '../lib/attribution-describe';
+import { channelGroup, channelLabel } from '../lib/channels';
 import { test, expect, LIVE, LOCAL, withGpc } from './helpers';
 
 /**
@@ -250,6 +252,12 @@ for (const [who, optedOut] of [['a visitor', false], ['an opted-out visitor', tr
     expect(after.path).toEqual([named]);
     expect(after.first).toEqual(before.first);
     if (optedOut) expect(JSON.stringify(after)).not.toContain('BioLinkClick1');
+
+    // What a booking form then sends: the team email and the saved note name the visit as the saved record does,
+    // although the first arrival still says nothing of the button.
+    const sent = sanitizeAttribution(after)!;
+    expect([channelLabel(sent.last!), channelGroup(sent.last!)]).toEqual(['Instagram (not an ad)', 'Organic Social']);
+    expect(describeAttribution(sent)!.oneLine).toMatch(/^Instagram \(not an ad\) \(campaign "bio", landed on \/linkinbio, [A-Z][a-z]{2} \d+\)$/);
   });
 }
 

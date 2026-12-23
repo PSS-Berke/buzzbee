@@ -34,12 +34,22 @@ function touchDetail(t: Touch): string {
  * Human summary of a booking's attribution: `lines` for the team email,
  * `oneLine` for the reservation notes. Undefined when nothing was sent (an
  * old cached page, or storage blocked).
+ *
+ * The browser keeps an arrival up to three times: as the first, as the latest
+ * and in the path. A tagged button on one of our own pages (the Instagram bio
+ * page has them) adds its tags to the latest and to the path, never to the
+ * first (lib/attribution.ts `recordArrival`). So the first visit is read from
+ * whichever of the other two holds the same arrival. Read from its own copy, a
+ * visitor from our Instagram profile was an "untagged link" in this email while
+ * the record saved with the same booking said "Instagram (not an ad)".
  */
 export function describeAttribution(
   attr: Attribution | undefined
 ): { lines: string[]; oneLine: string } | undefined {
   if (!attr || (!attr.first && !attr.last)) return undefined;
-  const { first, last } = attr;
+  const { last } = attr;
+  const bare = attr.first;
+  const first = bare && ([last, ...(attr.path ?? [])].find((t) => t && sameArrival(t, bare)) ?? bare);
   const lines: string[] = [];
   const say = (prefix: string, t: Touch) => {
     const detail = touchDetail(t);

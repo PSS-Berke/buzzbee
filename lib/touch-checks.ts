@@ -103,6 +103,9 @@ export function isDirect(touch: Touch | undefined): boolean {
  * A link clicked in Facebook or Instagram that says nothing else about itself:
  * Meta's click id (or the name of one that was taken out) and no source, no
  * medium, no ad ids, no other platform's click id, no mark of a Google ad.
+ * The id Google puts on its free product listings (srsltid) is not counted as
+ * one: it is no ad's, and it is still in the address when somebody copies a
+ * product from a listing and shares it.
  *
  * Meta adds its click id to every link clicked there: ads, ordinary posts, the
  * link in a profile, a link in a message. So the id alone does not prove an
@@ -115,5 +118,5 @@ export function isUntaggedMetaLink(touch: Touch | undefined): boolean {
   const t = withItsClickIds(touch);
   if (!t.fbclid || t.utm_source || t.utm_medium || hasAdIds(t)) return false;
   if (t.gad_source || t.gad_campaignid) return false;
-  return !CLICK_ID_KEYS.some((k) => k !== 'fbclid' && t[k]);
+  return !CLICK_ID_KEYS.some((k) => k !== 'fbclid' && k !== 'srsltid' && t[k]);
 }
