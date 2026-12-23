@@ -94,7 +94,8 @@ export async function POST(req: NextRequest) {
       sendGuide: sendUserSleepGuideEmail,
       // Work the customer does not wait for.
       later: (work) => after(work),
-      saveContext: (kind, ref, ctx) => recordContext(contextRow(kind, ref, ctx)),
+      // Only on the live site under its own name, like a booking and a checkout.
+      saveContext: (kind, ref, ctx) => (ctx.live ? recordContext(contextRow(kind, ref, ctx)) : Promise.resolve(false)),
       report: reportSignup,
     },
     { body, formPost }
