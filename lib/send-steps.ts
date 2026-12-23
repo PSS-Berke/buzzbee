@@ -5,7 +5,7 @@
 // database. They live here, with the database passed in, so
 // tests/tracking-sql.spec.ts can run every path against a real Postgres: the
 // second request that must not send, the failure that may be retried, the
-// database that is down.
+// database that is down, and the database that answers late.
 
 import { claimSend, finishSend, insertSkip } from './marketing-queries';
 // Types only, so nothing from the server-only module is loaded here.
@@ -47,6 +47,22 @@ function why(err: unknown): string {
  *
  * `send` is called at most once, and not at all when another request already
  * sent this conversion or is sending it now (`duplicate`).
+ *
+ * A claim that takes longer than its wait is not forgotten. It can still reach
+ * the database a moment later, and would then sit in the log as "being sent"
+ * with nobody sending it: for ten minutes every other try is told "duplicate",
+ * and after that the line is written off as "no answer" for good, although
+ * nothing ever went out. So the claim is kept hold of, and whichever way this
+ * request goes on, the line it may have made is finished:
+ * - A caller that asked for `skip` sends nothing. It waits once more for the
+ *   late claim, and if that claim won the line, hands the line back as
+ *   "failed", so the next try sends it.
+ * - Everyone else sends anyway, and writes down how it went once the claim has
+ *   come back, not before: a note written ahead of the line finds nothing to
+ *   change.
+ * Both stay attached to the claim after this function has stopped waiting, so
+ * a claim that lands later still, on a server that is still running, is
+ * finished too.
  */
 export async function sendOnceWith(
   q: Q,
@@ -56,9 +72,10 @@ export async function sendOnceWith(
 ): Promise<SendOutcome> {
   const ledgerMs = opts.ledgerMs ?? LEDGER_MS;
 
+  const claim = claimSend(q, key);
   let claimed = true;
   try {
-    const attempt = await within(ledgerMs, claimSend(q, key));
+    const attempt = await within(ledgerMs, claim);
     // No claim: this conversion already went out, may have gone out, or is going out right now.
     if (attempt === null) return { state: 'duplicate' };
   } catch (err) {
@@ -66,7 +83,10 @@ export async function sendOnceWith(
     // Without the log there is no telling whether this was sent before. For
     // most events a rare second copy is better than a lost conversion. A caller
     // whose event must never go twice asks for `skip`.
-    if (key.onClaimError === 'skip') return { state: 'failed', detail: 'ledger_unavailable' };
+    if (key.onClaimError === 'skip') {
+      await handBack(q, key, claim, ledgerMs);
+      return { state: 'failed', detail: 'ledger_unavailable' };
+    }
     claimed = false;
   }
 
@@ -80,19 +100,31 @@ export async function sendOnceWith(
     result = { ok: false, detail: 'error' };
   }
   const outcome = sendOutcome(result);
+  const note = () =>
+    finishSend(q, key, {
+      state: outcome.state,
+      status: result.status,
+      detail: outcome.detail,
+      ms: Date.now() - started,
+    });
 
   try {
-    // Also tried when the claim failed: the claim may have reached the database
-    // after we stopped waiting, and its row must not stay "pending". If there is
-    // no such row, this changes nothing.
     await within(
       ledgerMs,
-      finishSend(q, key, {
-        state: outcome.state,
-        status: result.status,
-        detail: outcome.detail,
-        ms: Date.now() - started,
-      })
+      claimed
+        ? note()
+        : claim.then(
+            // The late claim came back "not yours": the line is another
+            // request's, which may be sending at this moment. Only "the
+            // platform has it" is written onto it. That is true whoever sent
+            // it, and it stops any further try. Anything else would hand the
+            // other request's line back while it is still in use.
+            (attempt) => (attempt === null && outcome.state !== 'ok' ? false : note()),
+            // The claim failed outright. It may have reached the database all
+            // the same, so the note is still tried. If there is no line, this
+            // changes nothing.
+            () => note()
+          )
     );
   } catch (err) {
     // The send itself is done. Only its line in the log is missing. If the
@@ -102,6 +134,33 @@ export async function sendOnceWith(
     console.error(`${TAG} could not record ${label(key)} as ${outcome.state}${claimed ? '' : ' (no claim)'}`, why(err));
   }
   return outcome;
+}
+
+/**
+ * For a caller that sends nothing without the log: see a claim that outlasted
+ * its wait through for one more wait, and if it won the line after all, hand
+ * the line back as "failed" (nothing was sent, so trying again is safe).
+ *
+ * Only a line this claim won is handed back. A late claim that comes back
+ * "not yours" found another request's line, and that request may be sending
+ * right now: its line is not touched. Never throws.
+ */
+async function handBack(q: Q, key: SendKey, claim: Promise<number | null>, ledgerMs: number): Promise<void> {
+  const handedBack = claim
+    .then(
+      (attempt) => (attempt === null ? false : finishSend(q, key, { state: 'failed', detail: 'ledger_unavailable' })),
+      // The claim failed outright. Nearly always that means it never reached
+      // the database and there is no line. If there is one, nothing tells
+      // whether it is this claim's or another request's, so it is not touched.
+      () => false
+    )
+    .catch((err) => {
+      console.error(`${TAG} could not hand back ${label(key)}`, why(err));
+      return false;
+    });
+  // A claim that is later than this second wait is still handed back when it
+  // lands, as long as this server is running. Nobody waits for it any longer.
+  await within(ledgerMs, handedBack).catch(() => {});
 }
 
 /**

@@ -4,7 +4,8 @@ import https from 'https';
 import { resolveLineItem } from '@/data/products';
 import { recordContext } from '@/lib/marketing-db';
 import { checkoutTracking, untrackedCheckout, type CheckoutTracking } from '@/lib/order-tracking';
-import { getClientIp, rateLimit } from '@/lib/rate-limit';
+import { getClientIp, underLimit } from '@/lib/rate-limit';
+import { retryAfter } from '@/lib/rate-limit-steps';
 import { contextRow, requestContext, type RequestContext } from '@/lib/request-context';
 import { isEventId, sendShopEvent } from '@/lib/shop-events';
 import { saveShopStep } from '@/lib/shop-record';
@@ -22,25 +23,6 @@ interface CheckoutItemInput {
 // How the order reaches the customer. Only the Studio Go page sends this
 // today; the regular cart leaves it unset and always ships.
 type Fulfillment = 'pickup' | 'delivery';
-
-/** The limiter asks the database, which may be asleep. A shopper on the way to pay never waits on it for longer than this. */
-const LIMIT_WAIT_MS = 2000;
-
-/** False once this address has opened too many checkouts in a short time. A limiter that is slow or down lets everyone through. */
-async function underLimit(ip: string): Promise<{ allowed: boolean; resetSec: number }> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  try {
-    const decision = await Promise.race([
-      rateLimit('checkout', ip),
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), LIMIT_WAIT_MS);
-      }),
-    ]);
-    return decision ?? { allowed: true, resetSec: 0 };
-  } finally {
-    clearTimeout(timer);
-  }
-}
 
 export async function POST(req: NextRequest) {
   // Only our own pages may open a payment. A browser says where a request came
@@ -126,12 +108,14 @@ export async function POST(req: NextRequest) {
     }));
 
     // Every press of the button opens a session at Stripe, so a script cannot
-    // be left to press it without end. Checked before Stripe is called.
-    const limit = await underLimit(getClientIp(req));
+    // be left to press it without end. Checked before Stripe is called. A
+    // shopper never waits on the limiter for more than two seconds, and one
+    // that is slow or down lets everyone through (lib/rate-limit.ts `underLimit`).
+    const limit = await underLimit('checkout', getClientIp(req));
     if (!limit.allowed) {
       return NextResponse.json(
         { error: 'Too many tries in a short time. Please wait a few minutes and try again.' },
-        { status: 429, headers: limit.resetSec > 0 ? { 'Retry-After': String(limit.resetSec) } : undefined }
+        { status: 429, headers: retryAfter(limit) }
       );
     }
 

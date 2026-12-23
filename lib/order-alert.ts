@@ -4,7 +4,7 @@ import { stripeClient } from './stripe';
 import { sendAdminOrderEmail, type OrderPayload } from './email';
 import { mq } from './marketing-db';
 import { refundLinesOfPayments, refundsOfRefundedPayments } from './order-queries';
-import { REFUND_SEND, reportMissedRefundsWith, type MissedRefundsResult } from './order-shapes';
+import { REFUND_SEND, refundLookCap, reportMissedRefundsWith, type MissedRefundsResult } from './order-shapes';
 import { saveOrder, saveRefunds } from './shop-record';
 import {
   googleAdsPurchase,
@@ -36,8 +36,11 @@ import { isProduction } from './request-context';
 // A refund has two callers: the Stripe webhook, when Stripe says a refund was
 // made, and the nightly order check, for a refund the webhook never reported
 // (`reportMissedRefunds`). The log of sends lets one of them take it off
-// Google's revenue. Neither reports a refund on an order that
-// scripts/erase-person.mjs left marked "do not report".
+// Google's revenue.
+//
+// Nobody reports an order, or a refund on it, that scripts/erase-person.mjs
+// left marked "do not report": not the page, not the webhook, not the nightly
+// check (lib/order-shapes.ts `reportPurchase` and `refundOutcome` both ask).
 
 function toOrderPayload(session: Stripe.Checkout.Session): OrderPayload {
   const customer = session.customer_details;
@@ -264,9 +267,10 @@ export async function finishMissedOrders(days: number): Promise<{ checked: numbe
 /** The nightly check reports at most this many refunds a night. A shop this size refunds a handful a month. */
 const MISSED_REFUNDS_A_NIGHT = 20;
 /**
- * How long the nightly look at refunds may take. It shares its minute with the
- * order check before it and the housekeeping after it, and each refund means
- * two questions to Stripe and one send to Google.
+ * How long the nightly look at refunds may take on an ordinary night. It
+ * shares its minute with the order check before it and the housekeeping after
+ * it, and each refund means two questions to Stripe and one send to Google.
+ * On a night when the order check ran long it gets less (`reportMissedRefunds`).
  */
 const MISSED_REFUNDS_MS = 15_000;
 /**
@@ -279,6 +283,12 @@ const MISSED_REFUNDS_MS = 15_000;
 const ROOM_FOR_ONE_MS = 10_000;
 /** How long Stripe gets to hand over one order. Past that, the refund is left for tomorrow night. */
 const READ_ORDER_MS = 4000;
+/**
+ * With less time than this the look is not started at all: it could not be
+ * sure of reading our own record, and a look that breaks off halfway only
+ * writes a failure into the log.
+ */
+const LOOK_NEEDS_MS = 2000;
 
 /** "This table does not exist": no order has been saved yet, so there is no refund to look at. */
 function isMissingTable(err: unknown): boolean {
@@ -304,9 +314,23 @@ function isMissingTable(err: unknown): boolean {
  * within its own time. A refund that is already being sent is seen through, so
  * on a night when Stripe, the database and Google are all slow it can run
  * over, by one refund at most.
+ *
+ * `timeMs` is how much of the nightly run's minute the look may have. With
+ * less than its usual time it starts fewer refunds, with less than one send
+ * needs it starts none and only counts, and with next to nothing it is left
+ * for tomorrow night (`outOfTime`). The housekeeping after it, with the alert
+ * email at its end, is not to be squeezed out by a slow night here.
  */
-export async function reportMissedRefunds(days: number): Promise<{ ran: false } | ({ ran: true } & MissedRefundsResult)> {
+export async function reportMissedRefunds(
+  days: number,
+  timeMs?: number
+): Promise<{ ran: false; outOfTime?: true } | ({ ran: true } & MissedRefundsResult)> {
   if (!isProduction()) return { ran: false };
+  const capMs = refundLookCap(MISSED_REFUNDS_MS, timeMs, LOOK_NEEDS_MS);
+  if (capMs === null) {
+    console.log('[order-alert] nightly look at refunds left for tomorrow night: the run is out of time');
+    return { ran: false, outOfTime: true };
+  }
   const result = await reportMissedRefundsWith(
     {
       savedRefunds: async (within) => {
@@ -321,12 +345,14 @@ export async function reportMissedRefunds(days: number): Promise<{ ran: false } 
       orderOf: orderOfPayment,
       report: tryRefund,
     },
-    { days, atMost: MISSED_REFUNDS_A_NIGHT, capMs: MISSED_REFUNDS_MS, roomMs: ROOM_FOR_ONE_MS, readMs: READ_ORDER_MS }
+    { days, atMost: MISSED_REFUNDS_A_NIGHT, capMs, roomMs: ROOM_FOR_ONE_MS, readMs: READ_ORDER_MS }
   );
-  // A quiet night says nothing. `unsure` and `gaveUp` are worth a line too:
-  // such a refund is not reported from here, and somebody may want to check it
-  // in Google by hand. Both count only what the log of sends cannot account for.
-  if (result.missed || result.unsure || result.gaveUp || result.failed) {
+  // A quiet night says nothing. `unsure`, `gaveUp` and `noAnswer` are worth a
+  // line too: such a refund is not reported from here, and somebody may want
+  // to check it in Google by hand. The first two count only what the log of
+  // sends cannot account for. The third counts what the log itself is not
+  // sure of: a send that timed out, or was begun and never heard from again.
+  if (result.missed || result.unsure || result.gaveUp || result.noAnswer || result.failed) {
     console.log('[order-alert] nightly look at refunds', JSON.stringify(result));
   }
   return { ran: true, ...result };

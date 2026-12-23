@@ -1,7 +1,10 @@
 import { after, NextRequest, NextResponse } from 'next/server';
+import { gaConfigured } from '@/lib/ga-server';
 import { openOrder } from '@/lib/order-alert';
-import { orderForBrowser, type Asker } from '@/lib/order-shapes';
-import { requestContext } from '@/lib/request-context';
+import { orderForBrowser, serverOwnsPurchase, type Asker } from '@/lib/order-shapes';
+import { getClientIp, underLimit } from '@/lib/rate-limit';
+import { retryAfter } from '@/lib/rate-limit-steps';
+import { isProduction, requestContext } from '@/lib/request-context';
 
 export const runtime = 'nodejs';
 
@@ -37,6 +40,12 @@ function askerOf(req: NextRequest): Asker | undefined {
 // Stripe account does anything, and repeat calls for the same session are
 // deduplicated, so this is safe to leave public.
 //
+// Every id of the right shape, real or made up, is a question to Stripe under
+// the site's own key. So one address may ask thirty times in ten minutes, and
+// is then turned away before Stripe is asked. A real buyer is never hurt by
+// that: the page counts nothing when it is handed no order, and the Stripe
+// webhook and the nightly check finish the order all the same.
+//
 // The order is handed back only when this browser's copy is wanted
 // (lib/order-shapes.ts `orderForBrowser`): in the first 24 hours after payment,
 // to the browser that opened the checkout where that can be told, and never for
@@ -44,6 +53,13 @@ function askerOf(req: NextRequest): Asker | undefined {
 // address stays in browser history and can be passed on; opened days later or
 // in another browser it would otherwise count the sale again as a new visitor.
 // Everyone else gets a bare "done".
+//
+// With the order goes `purchaseSent: true` when the server's own copy is the
+// one Google Analytics should get (lib/order-shapes.ts `serverOwnsPurchase`):
+// the checkout noted no Google Analytics id, so the server reports the order
+// under a stand-in id, and the page's copy under the browser's own id would be
+// a second sale to Google. The page then leaves that one event out and sends
+// the rest as usual.
 //
 // The reply never holds the customer's name, email, phone or street in readable
 // form. In the first hour it can carry them hashed for Google Ads, with city,
@@ -58,6 +74,11 @@ export async function POST(req: NextRequest) {
   }
   if (typeof sessionId !== 'string' || !/^cs_(test|live)_[A-Za-z0-9]+$/.test(sessionId)) {
     return NextResponse.json({ error: 'Invalid session' }, { status: 400 });
+  }
+  // Before Stripe is asked. A limiter that is slow or down lets everyone through.
+  const limit = await underLimit('confirm', getClientIp(req));
+  if (!limit.allowed) {
+    return NextResponse.json({ error: 'Too many requests' }, { status: 429, headers: retryAfter(limit) });
   }
   try {
     const opened = await openOrder(sessionId);
@@ -87,7 +108,8 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ ok: true, result: 'done' });
     }
     const { livemode, order, ads } = opened;
-    return NextResponse.json({ ok: true, result: 'done', livemode, order, ads });
+    const purchaseSent = serverOwnsPurchase(opened.notes, livemode, { production: isProduction(), gaReady: gaConfigured() });
+    return NextResponse.json({ ok: true, result: 'done', livemode, order, ads, ...(purchaseSent ? { purchaseSent: true } : {}) });
   } catch (err) {
     console.error('[order-alert] confirm failed', sessionId, err);
     return NextResponse.json({ error: 'Could not confirm order' }, { status: 500 });

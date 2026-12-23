@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { JOB_WORST_MS } from '@/lib/marketing-job-steps';
 import { runDailyMarketingJobs } from '@/lib/marketing-jobs';
 import { finishMissedOrders, reportMissedRefunds } from '@/lib/order-alert';
 import { authorizeCron } from '@/lib/reminder-runner';
@@ -9,6 +10,13 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 // A slow answer from Stripe, Google or Meta must not cut the night's work short.
 export const maxDuration = 60;
+
+/**
+ * What the night's parts plan with: the minute above, less five seconds. The
+ * host stops the run at the minute whatever it is doing, so the last part must
+ * be done a little before, with time for the answer to get out.
+ */
+const RUN_MS = (maxDuration - 5) * 1000;
 
 const LABEL = 'cron/orders';
 
@@ -36,14 +44,33 @@ const REFUND_DAYS = 30;
  * Last comes the daily housekeeping for the marketing tables
  * (lib/marketing-jobs.ts), which rides on this run because the site has no
  * other nightly one: the clean-up, then one more try for showroom reports
- * Google or Meta refused (under `marketing.refusedReports`; it normally takes
- * under a second and gives up well inside this route's time limit), then the
- * alert email. The answer's status says how the order work went and
- * nothing else: housekeeping reports under `marketing` and cannot fail the run.
+ * Google or Meta refused (under `marketing.refusedReports`), then the alert
+ * email. The answer's status says how the order work went and nothing else:
+ * housekeeping reports under `marketing` and cannot fail the run.
+ *
+ * All of it shares one minute. On an ordinary night the whole run takes a few
+ * seconds. Each part has a time limit of its own, but those were set part by
+ * part and add up to more than the minute, so on a night when Stripe, Google
+ * and the database are all slow the host would cut the run off before its
+ * last step, which is the alert email. So the time is noted when the run
+ * starts, and each later part is told what is left:
+ * - the look at refunds gets what is left once the housekeeping's own worst
+ *   case is set aside (never more than its usual time), and is left for
+ *   tomorrow night when that is next to nothing
+ * - the housekeeping starts a clean-up statement, and the retry of refused
+ *   showroom reports, only while there is still time for that and the alert
+ * What is skipped is found again the next night. What this does not promise:
+ * the order work at the top has no limit of its own, and a refund whose send
+ * has begun is always seen through. A night with very many missed orders can
+ * still use the minute up before the alert.
  */
 export async function GET(req: NextRequest) {
   const denied = authorizeCron(req, LABEL);
   if (denied) return denied;
+
+  const started = Date.now();
+  /** How much of the run's time is left, in milliseconds. */
+  const left = () => RUN_MS - (Date.now() - started);
 
   let body: Record<string, unknown>;
   let status = 200;
@@ -66,7 +93,7 @@ export async function GET(req: NextRequest) {
   let refunds: object = { ran: false };
   if (refundsSaved) {
     try {
-      refunds = await reportMissedRefunds(REFUND_DAYS);
+      refunds = await reportMissedRefunds(REFUND_DAYS, left() - JOB_WORST_MS);
     } catch (err) {
       // It does not throw. Should that ever change, the orders' answer still stands.
       console.error(`[${LABEL}] refund check failed`, err);
@@ -79,7 +106,7 @@ export async function GET(req: NextRequest) {
   // old ids are not cleared.
   let marketing: Record<string, unknown>;
   try {
-    marketing = await runDailyMarketingJobs();
+    marketing = await runDailyMarketingJobs(left());
   } catch (err) {
     // It does not throw. Should that ever change, the orders' answer still stands.
     console.error(`[${LABEL}] marketing housekeeping failed`, err);

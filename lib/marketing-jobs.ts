@@ -30,7 +30,9 @@ import type { Q } from './sql-types';
 //
 // Only the live site does any of this. The steps themselves, their order and
 // their time limits are in lib/marketing-job-steps.ts, where tests run them
-// against a real database. This file hands them the live one.
+// against a real database. This file hands them the live one, and what the
+// nightly run says is left of its minute, so that a night that ran long
+// before this point costs the retry and not the alert.
 
 /**
  * The plain connection, on purpose, not `mq` from lib/marketing-db.ts: `mq`
@@ -44,14 +46,15 @@ const plain: Q = async <T>(strings: TemplateStringsArray, ...values: unknown[]) 
 /**
  * Runs every daily job and returns a short count of what each did, for the cron
  * log. Never throws: a housekeeping failure must not fail the order check it
- * rides on.
+ * rides on. `leftMs` is how much of the nightly run's time is left for it.
  */
-export async function runDailyMarketingJobs(): Promise<Record<string, unknown>> {
+export async function runDailyMarketingJobs(leftMs?: number): Promise<Record<string, unknown>> {
   return dailyJobSteps({
     production: process.env.VERCEL_ENV === 'production',
     q: plain,
     reporting: reportingFacts,
     report: reportOutcome,
     alert: sendTrackingAlert,
+    leftMs,
   });
 }

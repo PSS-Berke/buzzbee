@@ -271,9 +271,11 @@ export interface OrderSenders {
    * Is this order marked "do not report" (lib/order-queries.ts
    * `ordersMarkedDoNotReport`)? Null when that cannot be read.
    *
-   * Only a refund asks. A paid order is noted as counted on its Stripe
-   * payment, which the erase script cannot reach, so it is not counted again.
-   * A refund has no such note: the log of sends is all that says it was sent.
+   * Both a paid order and a refund ask, before anything else. The erase
+   * script takes the buyer's lines out of the log of sends, and for a refund
+   * the log is all that says it was sent. A paid order is also noted as
+   * counted on its Stripe payment, but an order a promo code made free has no
+   * payment to carry the note, and the note can fail to be written.
    */
   doNotReport(orderNumber: string): Promise<boolean | null>;
 }
@@ -288,6 +290,13 @@ async function sendAndSettle(
 }
 
 /**
+ * Meta drops a second copy of an event only within 48 hours of the first copy
+ * it received (the pixel's, sent by the buyer's browser at payment). The
+ * server stops trying an order again an hour before that runs out.
+ */
+export const META_REPEAT_MS = 47 * HOUR_MS;
+
+/**
  * Report a paid order to Google Analytics and to Meta, each exactly once.
  * Returns whether the order is dealt with (`purchaseDone`). Never throws, as
  * long as the senders do not.
@@ -295,9 +304,22 @@ async function sendAndSettle(
  * Three callers reach this for one order, often in the same second (the
  * order-confirmed page, the Stripe webhook, the nightly check). The log of
  * sends lets one of them send to each platform; the others are told
- * "duplicate". Both platforms also drop a repeat by themselves (Google by
- * order number for one visitor, Meta by event id), which is why a send that
- * timed out may be tried again.
+ * "duplicate". Both platforms also drop a repeat by themselves, which is why
+ * a send that timed out may be tried again: Google by order number for one
+ * visitor, Meta by event id.
+ *
+ * Meta does so for 48 hours only, and an order that failed is tried again for
+ * days (the nightly check, a confirmation page opened again). After two days
+ * of Meta refusing everything, a late try would be kept as a second sale next
+ * to the pixel's copy. So an order paid more than 47 hours ago that the log
+ * already has a line for at Meta (an earlier try) is not sent there again.
+ * Its line is finished as skipped, "too_old", and the order counts as dealt
+ * with. An order with no line yet is still sent: nobody has tried it, and
+ * that is a payment that cleared late (a bank debit), which no browser was
+ * handed to count.
+ *
+ * Nothing at all is sent for an order marked "do not report": its buyer asked
+ * to be forgotten (scripts/erase-person.mjs).
  *
  * `nowMs` is the time, passed in so tests can fix the clock.
  */
@@ -311,6 +333,21 @@ export async function reportPurchase(
   const google: SendKey = { platform: 'ga4', event: 'purchase', ref: order.id, dedupeSafe: true };
   const metaKey: SendKey = { platform: 'meta', event: 'Purchase', ref: order.id, dedupeSafe: true };
 
+  // An order marked "do not report": the erase script took the buyer's lines
+  // out of the log of sends, so the log can no longer say that this order was
+  // counted. Without this question, a confirmation page opened again or a
+  // repeat of Stripe's notice would send the order a second time, with the
+  // buyer's ids and hashed contact details, wherever the note on the Stripe
+  // payment is missing. Nothing is sent, and nothing is written down: a new
+  // line under the order would be a line about the buyer again.
+  const marked = await deps.doNotReport(order.id);
+  // Not knowing is not a no. The order is left for the next caller.
+  if (marked === null) return false;
+  if (marked) {
+    console.log(`[order-tracking] order ${order.id} not sent: marked do not report`);
+    return true;
+  }
+
   // Dealt with either way: there is nothing to try again later. An order the
   // log already holds keeps its line, since a skip never replaces one.
   const skip = purchaseSkipReason(session) ?? (purchaseTooOld(paidAt, nowMs) ? 'too_old' : undefined);
@@ -322,6 +359,10 @@ export async function reportPurchase(
 
   const m = session.metadata ?? {};
   const keys = [google, metaKey];
+  // Asked only for an order past the two days. When the log cannot be read
+  // the answer is "no line", and the order is sent as before: not knowing
+  // must not lose a sale.
+  const tooLateForMeta = nowMs - paidAt.getTime() > META_REPEAT_MS && (await deps.sendState(metaKey)) !== null;
   const results = await Promise.all([
     sendAndSettle(deps, google, () =>
       deps.sendGa({
@@ -334,8 +375,12 @@ export async function reportPurchase(
         events: [{ name: 'purchase', params: gaPurchaseParams(order) }],
       })
     ),
-    sendAndSettle(deps, metaKey, () =>
-      deps.sendMeta({
+    sendAndSettle(deps, metaKey, async () => {
+      // Answered inside the claim, so the line of the earlier try is taken
+      // over and finished as skipped. Written as a skip beside it, it would
+      // change nothing: a skip never replaces a line.
+      if (tooLateForMeta) return { ok: false, detail: 'too_old' };
+      return deps.sendMeta({
         name: 'Purchase',
         eventId: purchaseEventId(order.id),
         at: paidAt,
@@ -343,8 +388,8 @@ export async function reportPurchase(
         visitor: { fbp: m.meta_fbp, fbc: m.meta_fbc, ip: m.visitor_ip, userAgent: m.visitor_browser },
         contact: metaContact(contactOf(session)),
         customData: { ...metaItemsData(order.items, order.currency, order.value), order_id: order.id },
-      })
-    ),
+      });
+    }),
   ]);
   // Two callers at once can each win one platform. By the time this one has
   // finished its own send, the other has usually finished too, so a platform
@@ -376,6 +421,13 @@ export const REFUND_SEND = { platform: 'ga4', event: 'refund' } as const;
 export type RefundOutcome =
   /** Dealt with for good: Google has it, or it is a refund that is never sent. */
   | 'done'
+  /**
+   * Nobody knows whether Google has it: a send timed out, or the server that
+   * was sending it stopped before it wrote down how that went. It is never
+   * sent again, because a second copy would take the money off twice. The log
+   * of sends says "unknown" for it, and so does this.
+   */
+  | 'unknown'
   /** Google itself refused it. The same refund sent again would be refused again. */
   | 'refused'
   /** Not sent, and another try may work. */
@@ -441,7 +493,13 @@ export async function refundOutcome(
   });
   // Another delivery of this notice claimed the refund first. Whether that is
   // the end of it depends on how the other one fared, so the log is asked.
-  if (state === 'duplicate') return refundSettled(await deps.sendState(key)) ? 'done' : 'not_yet';
+  if (state === 'duplicate') {
+    const line = await deps.sendState(key);
+    if (!refundSettled(line)) return 'not_yet';
+    return line === 'unknown' ? 'unknown' : 'done';
+  }
+  // This try timed out: Google may have it.
+  if (state === 'unknown') return 'unknown';
   if (state !== 'failed') return 'done';
   // Not sent. Worth another try, unless Google itself refused it.
   const refusedByGoogle = answer?.status !== undefined && answer.status >= 400 && answer.status < 500;
@@ -449,17 +507,14 @@ export async function refundOutcome(
 }
 
 /**
- * `refundOutcome` as the webhook needs it: false when the refund could not be
- * sent and trying again may work, so the webhook can ask Stripe to send the
- * notice again. True for a refund Google refused: Stripe repeating its notice
- * would only have it refused again.
+ * What the webhook answers Stripe after a try at a refund (`refundOutcome`):
+ * true when Stripe can stop repeating its notice, false when the refund could
+ * not be sent and another try may work. True for a refund Google refused, and
+ * for one nobody knows the fate of: Stripe repeating its notice would only
+ * have the first refused again, and the second is never sent again.
  */
-export async function reportRefund(
-  deps: OrderSenders,
-  session: Stripe.Checkout.Session,
-  refund: { newCents: number; totalCents: number }
-): Promise<boolean> {
-  return (await refundOutcome(deps, session, refund)) !== 'not_yet';
+export function refundNoticeDone(outcome: RefundOutcome): boolean {
+  return outcome !== 'not_yet';
 }
 
 /**
@@ -651,9 +706,10 @@ function givenUpOn(line: RefundLine): boolean {
  * is every line the log holds for refunds on these payments
  * (lib/order-queries.ts `refundLinesOfPayments`).
  *
- * A refund the log has a finished line for (`refundSettled`) is nobody's
- * business any more, and is counted nowhere. That goes for one Stripe has not
- * finished, too: the webhook reported it when it was made.
+ * A refund the log has a finished line for (`refundSettled`) is not tried
+ * again. One that was sent, or deliberately not sent, is nobody's business any
+ * more, and is counted nowhere. That goes for one Stripe has not finished,
+ * too: the webhook reported it when it was made.
  *
  * A refund whose total is not certain has no name to look up. But a finished
  * line on its payment, under a name that none of the payment's other refunds
@@ -665,14 +721,24 @@ function givenUpOn(line: RefundLine): boolean {
  * `gaveUp` counts the refunds Google keeps refusing
  * (`REFUND_TRIES_WHEN_REFUSED`). Their line in the log stays "failed", where
  * the tracking health page shows it.
+ *
+ * `noAnswer` counts the recent refunds whose line says "unknown": a send
+ * timed out, or the server that was sending stopped before it wrote down how
+ * that went. Such a refund is finished in the sense that it is never sent
+ * again. But nobody can say that Google has it, so it is not passed over in
+ * silence like one that was sent: it is counted here every night for as long
+ * as it is recent, for somebody to check in Google by hand. A refund whose
+ * total is not certain counts too, when the line that accounts for it says
+ * "unknown".
  */
 export function refundsMissed(
   saved: SavedRefund[],
   lines: RefundLine[]
-): { missed: DueRefund[]; waiting: number; unsure: number; gaveUp: number } {
+): { missed: DueRefund[]; waiting: number; unsure: number; gaveUp: number; noAnswer: number } {
   const { due, waiting, unsure, named } = refundsDue(saved);
   const byName = new Map(lines.map((line) => [line.ref, line]));
   const finished = (refund: DueRefund) => refundSettled(byName.get(refund.ref)?.state);
+  let noAnswer = [...due, ...waiting].filter((refund) => byName.get(refund.ref)?.state === 'unknown').length;
 
   const missed: DueRefund[] = [];
   let gaveUp = 0;
@@ -689,11 +755,12 @@ export function refundsMissed(
     const onPayment = unsure.filter((refund) => refund.paymentId === paymentId).length;
     const accountedFor = lines.filter(
       (line) => line.paymentId === paymentId && refundSettled(line.state) && !certainNames.has(line.ref)
-    ).length;
-    stillUnsure += Math.max(onPayment - accountedFor, 0);
+    );
+    stillUnsure += Math.max(onPayment - accountedFor.length, 0);
+    noAnswer += Math.min(onPayment, accountedFor.filter((line) => line.state === 'unknown').length);
   }
 
-  return { missed, waiting: waiting.filter((refund) => !finished(refund)).length, unsure: stillUnsure, gaveUp };
+  return { missed, waiting: waiting.filter((refund) => !finished(refund)).length, unsure: stillUnsure, gaveUp, noAnswer };
 }
 
 /**
@@ -751,8 +818,26 @@ export interface MissedRefundsResult {
   unsure: number;
   /** Refunds Google has refused so often that they are not tried again (`REFUND_TRIES_WHEN_REFUSED`). */
   gaveUp: number;
+  /**
+   * Refunds nobody can vouch for: a send timed out, or was begun and never
+   * heard from again, tonight or on an earlier night. Google may or may not
+   * have them, and they are never sent again (`refundsMissed`).
+   */
+  noAnswer: number;
   /** Set when the look itself broke off (the database could not be read). */
   failed?: true;
+}
+
+/**
+ * How long tonight's look may take: its usual time, or less when the nightly
+ * run it rides on has less than that to give (app/api/cron/orders hands over
+ * what is left of its minute once the housekeeping's share is set aside).
+ * Null when even reading our own record would not fit in what is left: the
+ * look is then left for tomorrow night, which finds the same refunds.
+ */
+export function refundLookCap(usualMs: number, givenMs: number | undefined, needsMs: number): number | null {
+  const capMs = Math.min(usualMs, givenMs ?? usualMs);
+  return capMs >= needsMs ? capMs : null;
 }
 
 class OutOfTime extends Error {}
@@ -779,6 +864,11 @@ async function inTime<T>(ms: number, work: Promise<T>): Promise<T> {
  * or a send timed out and must not be repeated. A refund whose send failed, or
  * that was never claimed at all, is reported here.
  *
+ * A refund is counted as done only when it is: sent, or deliberately not
+ * sent. One that ends with nobody knowing whether Google has it (the try
+ * timed out, or it found the line of a server that stopped halfway and wrote
+ * it off) is counted under `noAnswer`, tonight and on the nights after.
+ *
  * It is safe to run this next to the webhook, and to run it again. Each refund
  * goes through `refundOutcome`, which claims the refund's line before it
  * sends. Whoever comes second, tonight or days later, finds the line and sends
@@ -793,9 +883,10 @@ async function inTime<T>(ms: number, work: Promise<T>): Promise<T> {
  *   claimed by then, so nothing is lost: tomorrow night starts it afresh.
  * - The send is never dropped. By then the refund's line is claimed, and the
  *   request may be with Google. Walking away, with the server free to stop,
- *   could leave the line saying "being sent" for good, and the next night
- *   would take it over and send the refund a second time. The send ends by
- *   itself: the log and Google's sender each have a time limit of their own.
+ *   could leave the line saying "being sent", and the next night would have
+ *   to write the refund off as one nobody can vouch for (`noAnswer`). The send
+ *   ends by itself: the log and Google's sender each have a time limit of
+ *   their own.
  * So the look can outlast `capMs` by one refund, and never by more.
  */
 export async function reportMissedRefundsWith<Order>(
@@ -804,15 +895,15 @@ export async function reportMissedRefundsWith<Order>(
 ): Promise<MissedRefundsResult> {
   const now = deps.nowMs ?? Date.now;
   const stopAt = now() + limits.capMs;
-  const result: MissedRefundsResult = { missed: 0, done: 0, notYet: 0, left: 0, waiting: 0, unsure: 0, gaveUp: 0 };
+  const result: MissedRefundsResult = { missed: 0, done: 0, notYet: 0, left: 0, waiting: 0, unsure: 0, gaveUp: 0, noAnswer: 0 };
   try {
     const saved = await inTime(stopAt - now(), deps.savedRefunds(limits.days));
     // No recent refund, so nothing to hold against the log.
     if (!saved.some((refund) => refund.recent)) return result;
 
     const lines = await inTime(stopAt - now(), deps.refundLines(saved.map((refund) => refund.paymentId)));
-    const { missed, waiting, unsure, gaveUp } = refundsMissed(saved, lines);
-    Object.assign(result, { missed: missed.length, waiting, unsure, gaveUp });
+    const { missed, waiting, unsure, gaveUp, noAnswer } = refundsMissed(saved, lines);
+    Object.assign(result, { missed: missed.length, waiting, unsure, gaveUp, noAnswer });
 
     let started = 0;
     for (const refund of missed.slice(0, Math.max(limits.atMost, 0))) {
@@ -827,8 +918,10 @@ export async function reportMissedRefundsWith<Order>(
         // One refund that cannot be reported must not stop the ones after it.
         console.error('[order-tracking] missed refund not reported', refund.ref, err instanceof Error ? err.name : 'error');
       }
-      // Refused by Google is not sent, whatever the webhook makes of it.
+      // Refused by Google is not sent, whatever the webhook makes of it. And
+      // a refund nobody knows the fate of is not "done" either.
       if (outcome === 'done') result.done++;
+      else if (outcome === 'unknown') result.noAnswer++;
       else result.notYet++;
     }
     result.left = missed.length - started;
@@ -880,6 +973,9 @@ export interface Asker {
  *   that can be told (its Google Analytics id was noted then). An in-app
  *   browser that hands over to Safari, or a forwarded link, would count the
  *   sale a second time as a new visitor, and Google cannot merge the two.
+ *   Where it cannot be told, every browser is handed the order. If the
+ *   server reports the order itself, `serverOwnsPurchase` then keeps Google
+ *   Analytics to that one copy.
  *
  * A no costs nothing that matters: the server's own copy reaches Google
  * Analytics and Meta for every order that may be reported.
@@ -899,6 +995,34 @@ export function orderForBrowser(
   if (m.bb_not_live === '1' && asker.live) return false;
   if (m.ga_client_id && m.ga_client_id !== asker.gaClientId) return false;
   return true;
+}
+
+/**
+ * Is the server's copy of this order the only one Google Analytics should
+ * get? The answer goes to the order-confirmed page as `purchaseSent`, and the
+ * page then leaves its own Google Analytics purchase out (lib/track.ts).
+ *
+ * Yes when the checkout noted no Google Analytics id and the server reports
+ * the order. The server then files the order under a stand-in id made from
+ * the order itself (`gaClientId`), and a browser's copy would arrive under
+ * that browser's own id. Google merges two copies of an order only for one
+ * visitor, so it would count the sale twice. With no id noted there is also
+ * nothing to tell a second browser from the first (`orderForBrowser`).
+ *
+ * It is decided by the set-up, not by how the server's send went, like a
+ * booking's lead (lib/booking-events.ts `serverOwnsLead`): a failed send is
+ * tried again by the nightly check. Where the server reports nothing (not the
+ * live site, no password for Google, an order that is never reported), the
+ * browser's copy is the only one and must still go.
+ */
+export function serverOwnsPurchase(
+  notes: Record<string, string> | null | undefined,
+  livemode: boolean,
+  server: { production: boolean; gaReady: boolean }
+): boolean {
+  if (!server.production || !server.gaReady) return false;
+  if (notes?.ga_client_id) return false;
+  return purchaseSkipReason({ livemode, metadata: notes }) === undefined;
 }
 
 /**

@@ -10,6 +10,7 @@ import {
   adsContactAllowed,
   checkoutMetadata,
   contactOf,
+  refundNoticeDone,
   refundOutcome,
   reportPurchase,
   type CheckoutVisitor,
@@ -27,7 +28,12 @@ import { recordSkip, sendOnce } from './send-once';
 // whichever way the site hears about the payment.
 //
 // The order-confirmed page also reports the sale from the browser. Both copies
-// carry the same order number, and Google and Meta each keep one.
+// carry the same order number, and Google and Meta each keep one. Each does so
+// within limits, and the server keeps inside them: Meta merges two copies for
+// two days only, so a late try is not sent there again, and Google only for
+// one visitor, so where the server has to stand in for the visitor's id the
+// page leaves its own copy out (lib/order-shapes.ts `reportPurchase`,
+// `serverOwnsPurchase`).
 //
 // Three callers can hear about one payment in the same second. Each platform is
 // sent the order through lib/send-once.ts, which lets exactly one of them send
@@ -38,6 +44,8 @@ import { recordSkip, sendOnce } from './send-once';
 // Google and Meta. All four are decided from what was frozen on the checkout
 // when it opened. Nor is an order paid more than two weeks ago: by then it has
 // been counted or it never will be, and an old link must not count it again.
+// Nor an order, or a refund on it, whose buyer has since asked to be forgotten
+// (scripts/erase-person.mjs leaves the order marked "do not report").
 //
 // The decisions themselves live in lib/order-shapes.ts, where tests run them
 // with made-up senders. This file gives them the live ones.
@@ -139,13 +147,14 @@ export async function tryRefund(
 
 /**
  * `tryRefund` as the webhook needs it: false when the refund was not sent and
- * another try may work, so Stripe is asked to send its notice again. Never throws.
+ * another try may work, so Stripe is asked to send its notice again
+ * (lib/order-shapes.ts `refundNoticeDone` has the rule). Never throws.
  */
 export async function trackRefund(
   session: Stripe.Checkout.Session,
   refund: { newCents: number; totalCents: number }
 ): Promise<boolean> {
-  return (await tryRefund(session, refund)) !== 'not_yet';
+  return refundNoticeDone(await tryRefund(session, refund));
 }
 
 export interface GoogleAdsPurchase {
