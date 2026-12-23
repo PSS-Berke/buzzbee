@@ -478,6 +478,224 @@ test.describe('sending one conversion once, start to finish', () => {
     expect(made.calls).toBe(1);
   });
 
+  // ── A database that answers late ──────────────────────────────────────────
+  // Neither down nor silent: the claim takes longer than its wait and reaches
+  // the database all the same. Both ways that can happen are run: the
+  // statement is held up before it runs (a database waking up), or it runs at
+  // once and its answer is slow to come back. Only the claim is late. Every
+  // other statement is answered as usual.
+
+  const CLAIM = 'insert into tracking_sends as s';
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  type Late = 'held up' | 'answered late';
+  const LATE: Late[] = ['held up', 'answered late'];
+  function lateClaim(mode: Late, ms: number): Q {
+    return async <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+      if (!strings.join('?').includes(CLAIM)) return db.q<T>(strings, ...values);
+      if (mode === 'held up') await sleep(ms);
+      const rows = await db.q<T>(strings, ...values);
+      if (mode === 'answered late') await sleep(ms);
+      return rows;
+    };
+  }
+
+  test('the claim statement is the one these tests hold up', async () => {
+    // If the claim is ever reworded, the tests below must not quietly stop testing a late claim.
+    const seen: string[] = [];
+    const watching: Q = <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+      seen.push(strings.join('?'));
+      return db.q<T>(strings, ...values);
+    };
+    await claimSend(watching, { platform: 'ga4', event: 'refund', ref: 'pi_reworded:1' });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]).toContain(CLAIM);
+  });
+
+  test('a claim that lands after its wait, for a send that must never go twice: nothing is sent, and the line is handed back for the next try', async () => {
+    for (const mode of LATE) {
+      // A refund: Google cannot tell a repeat from a second refund, so without the log it is not sent.
+      const key: SendKey = { platform: 'ga4', event: 'refund', ref: `pi_late_${mode.replace(' ', '_')}:5000`, onClaimError: 'skip' };
+      const { send, made } = sender(ACCEPTED);
+
+      // The wait is one second, the claim takes 1.2. It lands inside the second wait.
+      const first = await quietly(() => sendOnceWith(lateClaim(mode, 1200), key, send, { ledgerMs: 1000 }));
+      expect(first.result, mode).toEqual({ state: 'failed', detail: 'ledger_unavailable' });
+      expect(made.calls, mode).toBe(0);
+      expect(first.logged.join('\n'), mode).toContain(`could not claim ga4 refund ${key.ref}`);
+      // By the time the caller has its answer, the line no longer says "being
+      // sent". Left like that with nobody sending, it would be written off
+      // ten minutes later as "no answer", and the refund never sent at all.
+      expect(await sendLine(key), mode).toEqual({ state: 'failed', attempts: 1, status: null, detail: 'ledger_unavailable', ms: null });
+
+      // Stripe's repeat of the notice, or the nightly check: sent, once.
+      await ageSend(key, '11 minutes');
+      expect(await sendOnceWith(db.q, key, send), mode).toEqual({ state: 'ok' });
+      expect(await sendOnceWith(db.q, key, send), mode).toEqual({ state: 'duplicate' });
+      expect(made.calls, mode).toBe(1);
+      expect(await sendLine(key), mode).toMatchObject({ state: 'ok', attempts: 2, status: 204, detail: null });
+    }
+  });
+
+  test('a claim later still is handed back when it lands, and nobody is kept waiting for it', async () => {
+    for (const mode of LATE) {
+      const key: SendKey = { platform: 'meta', event: 'store_purchase', ref: `late-sale-${mode.replace(' ', '-')}`, onClaimError: 'skip' };
+      const { send, made } = sender(ACCEPTED);
+
+      // The claim takes a second and a half. The caller waits 60 ms for it, and 60 more.
+      const started = Date.now();
+      const first = await quietly(() => sendOnceWith(lateClaim(mode, 1500), key, send, { ledgerMs: 60 }));
+      expect(first.result, mode).toEqual({ state: 'failed', detail: 'ledger_unavailable' });
+      expect(Date.now() - started, mode).toBeLessThan(1200);
+      expect(made.calls, mode).toBe(0);
+      expect((await sendLine(key))?.state, mode).not.toBe('failed');
+
+      // The server is still running when the claim lands: the line is handed back then.
+      await expect.poll(async () => (await sendLine(key))?.state, { message: mode }).toBe('failed');
+      expect(await sendLine(key), mode).toEqual({ state: 'failed', attempts: 1, status: null, detail: 'ledger_unavailable', ms: null });
+      expect(await sendOnceWith(db.q, key, send), mode).toEqual({ state: 'ok' });
+      expect(made.calls, mode).toBe(1);
+    }
+  });
+
+  test('a late claim that did not win the line leaves it alone: it is another request\'s, which may be sending right now', async () => {
+    for (const mode of LATE) {
+      const key: SendKey = { platform: 'ga4', event: 'refund', ref: `pi_held_${mode.replace(' ', '_')}:5000`, onClaimError: 'skip' };
+      // Another delivery of the same notice has the line and is sending.
+      expect(await claimSend(db.q, key)).toBe(1);
+
+      const { send, made } = sender(ACCEPTED);
+      const late = await quietly(() => sendOnceWith(lateClaim(mode, 300), key, send, { ledgerMs: 200 }));
+      expect(late.result, mode).toEqual({ state: 'failed', detail: 'ledger_unavailable' });
+      expect(made.calls, mode).toBe(0);
+      // Handing this line back would let a third request send while the first still is.
+      await sleep(250);
+      expect(await sendLine(key), mode).toEqual({ state: 'pending', attempts: 1, status: null, detail: null, ms: null });
+      expect(await claimSend(db.q, key), mode).toBeNull();
+
+      // The one that holds it finishes as usual.
+      expect(await finishSend(db.q, key, { state: 'ok', status: 204 })).toBe(true);
+      expect(await sendLine(key), mode).toMatchObject({ state: 'ok', attempts: 1 });
+    }
+  });
+
+  test('a claim that lands after its wait, for a send that goes anyway: how it went is written down once the claim is there', async () => {
+    for (const mode of LATE) {
+      // A booking's lead. Nobody ever claims it again, so a line left "being
+      // sent" would show on the health page as "no answer" for ninety days,
+      // for a lead Google took.
+      const key: SendKey = { platform: 'ga4', event: 'generate_lead', ref: `booking-late-${mode.replace(' ', '-')}` };
+      const { send, made } = sender(ACCEPTED);
+
+      // The wait is one second, the claim takes 1.2: it lands after the send
+      // is over, and inside the wait for the note.
+      const sent = await quietly(() => sendOnceWith(lateClaim(mode, 1200), key, send, { ledgerMs: 1000 }));
+      expect(sent.result, mode).toEqual({ state: 'ok' });
+      expect(made.calls, mode).toBe(1);
+      // Written down before the caller has its answer, and nothing but the late claim was complained about.
+      expect(await sendLine(key), mode).toMatchObject({ state: 'ok', attempts: 1, status: 204, detail: null });
+      expect(sent.logged, mode).toHaveLength(1);
+      expect(sent.logged[0], mode).toContain(`could not claim ga4 generate_lead ${key.ref}`);
+      expect(await sendOnceWith(db.q, key, send), mode).toEqual({ state: 'duplicate' });
+      expect(made.calls, mode).toBe(1);
+
+      // A claim later than both waits (60 ms each, the claim takes 500), and a
+      // send Google refused: the caller is not kept waiting, and the line is
+      // finished when the claim lands. It says "failed", so it may be tried again.
+      const refusedKey: SendKey = { ...key, ref: `${key.ref}-refused` };
+      const refused = sender({ ok: false, status: 503, detail: 'rejected' });
+      const failed = await quietly(() => sendOnceWith(lateClaim(mode, 500), refusedKey, refused.send, { ledgerMs: 60 }));
+      expect(failed.result, mode).toEqual({ state: 'failed', detail: 'rejected' });
+      await expect.poll(async () => (await sendLine(refusedKey))?.state, { message: mode }).toBe('failed');
+      expect(await sendLine(refusedKey), mode).toMatchObject({ state: 'failed', attempts: 1, status: 503, detail: 'rejected' });
+      // The time on the line is the send's own (none to speak of here), not the wait for the claim after it.
+      expect((await sendLine(refusedKey))?.ms, mode).toBeLessThan(300);
+      expect(await sendOnceWith(db.q, refusedKey, send), mode).toEqual({ state: 'ok' });
+      expect(await sendLine(refusedKey), mode).toMatchObject({ state: 'ok', attempts: 2 });
+    }
+  });
+
+  /** A claim that makes its line at once and never says so: its answer got lost on the way back. */
+  const neverSays: Q = async <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+    const rows = await db.q<T>(strings, ...values);
+    return strings.join('?').includes(CLAIM) ? new Promise<T[]>(() => {}) : rows;
+  };
+
+  test('a send the platform took is on record before the caller has its answer, even when the claim answers far too late or never', async () => {
+    // The request may be over by the time the claim answers, and the server
+    // with it. So a line that is there already is finished right after the
+    // send, or it would stay "being sent" and read as "no answer" ten minutes
+    // later, for an order the platform has.
+    const claims: Array<[string, Q]> = [['far too late', lateClaim('answered late', 1500)], ['never', neverSays]];
+    for (const [when, claim] of claims) {
+      for (const key of [
+        { platform: 'ga4', event: 'purchase', ref: `BB-late-${when}`, dedupeSafe: true },
+        { platform: 'ga4', event: 'generate_lead', ref: `booking-late-${when}` },
+      ] satisfies SendKey[]) {
+        const what = `${key.event}, ${when}`;
+        const { send, made } = sender(ACCEPTED);
+        const started = Date.now();
+        const sent = await quietly(() => sendOnceWith(claim, key, send, { ledgerMs: 250 }));
+        expect(sent.result, what).toEqual({ state: 'ok' });
+        expect(await sendLine(key), what).toMatchObject({ state: 'ok', attempts: 1, status: 204, detail: null });
+        // Nobody waited for the claim's answer, and only the late claim was complained about.
+        expect(Date.now() - started, what).toBeLessThan(1400);
+        expect(sent.logged, what).toHaveLength(1);
+        // Ten minutes on it is still "sent", and nothing sends it again.
+        await ageSend(key, '11 minutes');
+        expect(await sendOnceWith(db.q, key, send), what).toEqual({ state: 'duplicate' });
+        expect(await sendLine(key), what).toMatchObject({ state: 'ok', attempts: 1 });
+        expect(made.calls, what).toBe(1);
+      }
+    }
+  });
+
+  test('a claim that made its line and never says so leaves an unsent conversion "being sent": it is written off, not sent on a guess', async () => {
+    // The limit lib/send-steps.ts owns up to. The line may as well be another
+    // request's, which could be sending at this moment, so it is not touched.
+    const refund: SendKey = { platform: 'ga4', event: 'refund', ref: 'pi_never_says:5000', onClaimError: 'skip' };
+    const lead: SendKey = { platform: 'ga4', event: 'generate_lead', ref: 'booking-never-says-refused' };
+    const google = sender({ ok: false, status: 503, detail: 'rejected' });
+    const held = await quietly(() => sendOnceWith(neverSays, refund, google.send, { ledgerMs: 60 }));
+    expect(held.result).toEqual({ state: 'failed', detail: 'ledger_unavailable' });
+    expect(google.made.calls).toBe(0);
+    const refused = await quietly(() => sendOnceWith(neverSays, lead, google.send, { ledgerMs: 60 }));
+    expect(refused.result).toEqual({ state: 'failed', detail: 'rejected' });
+    expect(google.made.calls).toBe(1);
+
+    for (const key of [refund, lead]) {
+      expect(await sendLine(key), key.event).toEqual({ state: 'pending', attempts: 1, status: null, detail: null, ms: null });
+      await ageSend(key, '11 minutes');
+      expect(await sendOnceWith(db.q, key, google.send), key.event).toEqual({ state: 'duplicate' });
+      expect(await sendLine(key), key.event).toMatchObject({ state: 'unknown', attempts: 1, detail: 'no_answer' });
+    }
+    expect(google.made.calls).toBe(1);
+  });
+
+  test('a send that went anyway writes nothing but "taken" onto a line its late claim did not win', async () => {
+    // Another request holds the line and is sending. This one's claim is late,
+    // so it sends too (a rare second copy is better than a lost booking), and
+    // then learns the line is not its own.
+    const key: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-late-not-mine', dedupeSafe: true };
+    expect(await claimSend(db.q, key)).toBe(1);
+    const refused = sender({ ok: false, status: 400, detail: 'OAuthException_190' });
+    const failed = await quietly(() => sendOnceWith(lateClaim('held up', 300), key, refused.send, { ledgerMs: 60 }));
+    expect(failed.result).toEqual({ state: 'failed', detail: 'OAuthException_190' });
+    expect(refused.made.calls).toBe(1);
+    // Its failure is not written onto the other request's line: that would
+    // hand the line to a third request while the first is still sending.
+    await sleep(450);
+    expect(await sendLine(key)).toEqual({ state: 'pending', attempts: 1, status: null, detail: null, ms: null });
+    expect(await claimSend(db.q, key)).toBeNull();
+
+    // Had the platform taken its copy, that is the truth whoever sent it, and it ends every further try.
+    const other: SendKey = { ...key, ref: 'booking-late-not-mine-taken' };
+    expect(await claimSend(db.q, other)).toBe(1);
+    const taken = sender(ACCEPTED);
+    expect((await quietly(() => sendOnceWith(lateClaim('held up', 300), other, taken.send, { ledgerMs: 60 }))).result).toEqual({ state: 'ok' });
+    await expect.poll(async () => (await sendLine(other))?.state).toBe('ok');
+    expect(await claimSend(db.q, other)).toBeNull();
+  });
+
   test('a skip is recorded with its reason, and never throws', async () => {
     const key: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-skip-steps' };
     await recordSkipWith(db.q, key, 'opted_out');

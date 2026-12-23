@@ -1,7 +1,8 @@
 // The steps of the once-a-day housekeeping for the marketing tables, in the
 // order they run: the clean-up statements, the retry of the showroom reports a
 // platform refused, and the check for the "tracking needs a look" email. Each
-// has its own time limit.
+// has its own time limit, and each is only started while enough of the nightly
+// run's minute is left for it and for the alert that comes last.
 //
 // lib/marketing-jobs.ts is the door the nightly run uses; it says what the job
 // is for and hands these steps the live database, the real report and the real
@@ -28,6 +29,15 @@ const TAG = '[marketing-jobs]';
  *   retry, then the alert's 10. That is 30.
  * - a quick database: a clean-up of 5 seconds at most (a longer one cancels
  *   the retry), the retry's 18, then the alert's 10. That is 33.
+ *
+ * That holds when the job starts with those 33 seconds in hand. The parts of
+ * the night before it can run long (many missed orders, a refund whose send is
+ * slow), so the job is also told how much of the minute is left when it starts
+ * (`JobTools.leftMs`), and keeps the alert safe by that: a clean-up statement
+ * is only started while there is time for it and the alert, and the retry only
+ * while there is time for the retry and the alert. What is skipped is left for
+ * tomorrow night, which loses nothing. The alert is what must not be lost: it
+ * is how the team hears that sales have stopped reaching the ads.
  */
 export const JOB_TIMING = {
   /** One clean-up statement gets this long. Each changes only a few rows a night, so a slow one means a sick database. */
@@ -61,6 +71,13 @@ export const JOB_TIMING = {
 
 export type JobTiming = Record<keyof typeof JOB_TIMING, number>;
 
+/**
+ * The job's worst case with a quick database, from the list above: 33
+ * seconds. The nightly run sets this much of its minute aside for the job
+ * before it lets the look at refunds start (app/api/cron/orders).
+ */
+export const JOB_WORST_MS = JOB_TIMING.quickMs + JOB_TIMING.retryWaitMs + JOB_TIMING.alertMs;
+
 /** Everything the night's steps reach outside themselves for. */
 export interface JobTools {
   /** This is the live site. Anywhere else the job does nothing at all. */
@@ -76,6 +93,11 @@ export interface JobTools {
   report: SweepTools['report'];
   /** Check the log of sends and email the team if something is wrong (lib/health-alert.ts `sendTrackingAlert`). */
   alert: () => Promise<void>;
+  /**
+   * How much of the nightly run's time is left when the job starts, in
+   * milliseconds. Left out, the job runs as if it had all the time it wants.
+   */
+  leftMs?: number;
   /** Other time limits, for tests. */
   timing?: Partial<JobTiming>;
   /** The time in milliseconds, for tests that fix the clock. */
@@ -163,13 +185,21 @@ export async function dailyJobSteps(tools: JobTools): Promise<Record<string, unk
   const clock = tools.clock ?? Date.now;
   const result: Record<string, unknown> = { ran: true };
   const started = clock();
+  // Is too little of the nightly run left to start something that can take
+  // `needMs`, with the alert still to come after it? Never, when the run did
+  // not say how much it had to give.
+  const leftAtStart = tools.leftMs;
+  const noTimeFor = (needMs: number) =>
+    leftAtStart !== undefined && leftAtStart - (clock() - started) < needMs + timing.alertMs;
   let stuck = false;
   try {
     for (const [key, name, run] of STEPS) {
       // A database that did not answer one statement will not answer the next.
       // Waiting on each in turn could use up the whole nightly run; they are
-      // all safe to leave for tomorrow night.
-      const outcome: StepResult = stuck ? 'not_run' : await step(tools.q, timing.stepMs, name, run);
+      // all safe to leave for tomorrow night. So is a statement there is no
+      // longer time for, with the alert still to come.
+      const skip = stuck || noTimeFor(timing.stepMs);
+      const outcome: StepResult = skip ? 'not_run' : await step(tools.q, timing.stepMs, name, run);
       if (outcome === 'timed_out') stuck = true;
       result[key] = outcome;
     }
@@ -182,9 +212,11 @@ export async function dailyJobSteps(tools: JobTools): Promise<Record<string, unk
   // After the clean-up, so a line the log has just dropped is not looked at,
   // and before the alert (lib/marketing-jobs.ts says why). Left for tomorrow
   // night when the database has stopped answering or is slow tonight
-  // (`quickMs` above).
+  // (`quickMs` above), and when the run has too little time left for the
+  // retry at its longest and the alert after it.
   const slow = stuck || clock() - started > timing.quickMs;
-  result.refusedReports = slow ? 'not_run' : await retryRefusedReports(tools, timing);
+  result.refusedReports =
+    slow || noTimeFor(timing.retryWaitMs) ? 'not_run' : await retryRefusedReports(tools, timing);
 
   try {
     await within(timing.alertMs, tools.alert());

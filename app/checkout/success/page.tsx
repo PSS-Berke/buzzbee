@@ -78,7 +78,12 @@ function FulfillmentNote() {
 // number. Both sides deduplicate, so a refresh is fine. This page counts
 // nothing by itself: no order in the answer means nothing is sent. The server
 // leaves the order out for an old link, an unpaid session, a buyer who opted
-// out, and a browser other than the one that opened the checkout.
+// out or asked to be forgotten, and a browser other than the one that opened
+// the checkout. It also says when its own copy is the one Google Analytics
+// should get (`purchaseSent`), and that one event is then left out here. An
+// answer with no order in it at all (the server is busy, or turned this address
+// away for asking too often) is simply ignored: the order is finished without
+// the page.
 function OrderAlert() {
   const sessionId = useSearchParams().get('session_id');
 
@@ -92,7 +97,14 @@ function OrderAlert() {
     })
       .then((res) => res.json())
       .then((data: Partial<ConfirmedOrder>) => {
-        if (data.order) trackPurchase({ livemode: data.livemode === true, order: data.order, ads: data.ads });
+        if (data.order) {
+          trackPurchase({
+            livemode: data.livemode === true,
+            order: data.order,
+            ads: data.ads,
+            purchaseSent: data.purchaseSent === true,
+          });
+        }
       })
       .catch(() => {});
   }, [sessionId]);

@@ -41,7 +41,9 @@ export const NO_ANSWER = 'no_answer';
  * three cases only:
  * - the last try failed, so nothing reached the platform
  * - the last try timed out and `dedupeSafe` says the platform drops a repeat by
- *   itself, so sending again cannot count twice
+ *   itself, so sending again does not count twice. Meta does that for 48 hours
+ *   only, and this statement does not watch the clock: a caller that may still
+ *   be trying after two days stops by itself (lib/order-shapes.ts `reportPurchase`)
  * - a try has been "pending" for over 10 minutes (the server that made it
  *   died), and `dedupeSafe` says the same
  * A send that worked, was skipped, or timed out without `dedupeSafe` is final.

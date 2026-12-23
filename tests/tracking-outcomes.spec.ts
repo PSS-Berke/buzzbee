@@ -2615,6 +2615,78 @@ test.describe('one report to Google and Meta, start to finish', () => {
     expect((await night(p).run()).result).toMatchObject({ refusedReports: { found: 1, tried: 1, delivered: 1 } });
   });
 
+  test('a night that ran long before the housekeeping: what is left of the minute decides what is started, and the alert is checked every time', async () => {
+    // A showroom sale Meta refused is waiting for the retry, and Meta would take it now.
+    const p = platforms();
+    p.answers.meta = () => REFUSED;
+    const waiting = await booked();
+    await sale(waiting);
+    await p.run(waiting);
+    p.answers.meta = () => ACCEPTED;
+    p.sent.length = 0;
+    const { stepMs, retryWaitMs, alertMs } = JOB_TIMING;
+    const NOT_RUN = { contextIdsCleared: 'not_run', sendsDeleted: 'not_run', rateLimitsDeleted: 'not_run', notesCleaned: 'not_run' };
+
+    // The order check and the look at refunds before it ran long. What is left
+    // is one millisecond short of the retry at its longest plus the alert. The
+    // clean-up still fits, and is quick. The retry is left for tomorrow night,
+    // and the database is not even asked what was refused.
+    const tight = night(p, { leftMs: retryWaitMs + alertMs - 1, clock: () => 0 });
+    expect((await tight.run()).result).toEqual({ ran: true, ...CLEAN, refusedReports: 'not_run', alert: 'checked' });
+    expect(tight.log.filter((line) => CLEAN_UP.test(line))).toHaveLength(4);
+    expect(tight.log.filter((line) => line.includes(RETRY_READ) || line.startsWith('report'))).toEqual([]);
+    expect(tight.log.at(-1)).toBe('alert');
+
+    // The time runs out during the clean-up: 22 seconds left, and each
+    // statement takes four by this clock. A statement is only started while
+    // there is time for it (five seconds at most) and the alert (ten).
+    let now = 0;
+    let statements = 0;
+    const fourSecondsEach: Q = <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+      now += 4000;
+      statements += 1;
+      return db.q<T>(strings, ...values);
+    };
+    const during = night(p, { q: fourSecondsEach, leftMs: 22_000, clock: () => now });
+    expect((await during.run()).result).toEqual({
+      ran: true,
+      // Started with 22 seconds left, and with 18.
+      contextIdsCleared: 0,
+      sendsDeleted: 0,
+      // With 14 left, not started.
+      rateLimitsDeleted: 'not_run',
+      notesCleaned: 'not_run',
+      refusedReports: 'not_run',
+      alert: 'checked',
+    });
+    expect(statements).toBe(2);
+    expect(during.log).toEqual(['alert']);
+
+    // Next to nothing left, or less than nothing: the alert is all that is tried.
+    for (const leftMs of [stepMs + alertMs - 1, 3000, 0, -20_000]) {
+      const late = night(p, { leftMs, clock: () => 0 });
+      expect((await late.run()).result, String(leftMs)).toEqual({ ran: true, ...NOT_RUN, refusedReports: 'not_run', alert: 'checked' });
+      expect(late.log, String(leftMs)).toEqual(['alert']);
+    }
+
+    // Through all of that nothing was sent, and the refused sale is still waiting.
+    expect(p.sent).toEqual([]);
+    expect(await ledger(waiting)).toContain('meta store_purchase failed OAuthException_190 x1');
+
+    // With exactly enough left the retry runs, as on any night.
+    const enough = night(p, { leftMs: retryWaitMs + alertMs, clock: () => 0 });
+    const { result, errors } = await enough.run();
+    expect(errors).toEqual([]);
+    expect(result).toEqual({
+      ran: true,
+      ...CLEAN,
+      refusedReports: { found: 1, tried: 1, delivered: 1, errors: 0, nothingToSend: 0, leftForLater: 0 },
+      alert: 'checked',
+    });
+    expect(p.sent).toEqual(['meta Purchase 2149']);
+    expect(enough.log.at(-1)).toBe('alert');
+  });
+
   test('the nightly run leaves the order check its minute: at the very worst its own parts take 33 seconds', () => {
     const { stepMs, quickMs, retryMs, retryWaitMs, alertMs } = JOB_TIMING;
     // A slow database: four clean-up statements, no retry, the alert.

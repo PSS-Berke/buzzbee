@@ -138,6 +138,13 @@ export interface ConfirmedOrder {
   livemode: boolean;
   order: TrackedOrder;
   ads?: { sendTo: string; userData?: Params };
+  /**
+   * Only ever `true`: the server's copy is the one Google Analytics gets
+   * (lib/order-shapes.ts `serverOwnsPurchase`). The checkout noted no Google
+   * Analytics id, so the server reports the order under a stand-in id, and a
+   * copy from this browser under its own id would be a second sale to Google.
+   */
+  purchaseSent?: boolean;
 }
 
 /** True the first time this browser is handed an order, false on every reload after. */
@@ -151,13 +158,21 @@ function firstSight(orderId: string): boolean {
   return firstTime(`order_${orderId}`);
 }
 
-/** Count a paid order once per browser, however often its page is reopened. */
-export function trackPurchase({ livemode, order, ads }: ConfirmedOrder) {
+/**
+ * Count a paid order once per browser, however often its page is reopened.
+ *
+ * With `purchaseSent` only the Google Analytics purchase is left out, the way
+ * a booking's page leaves out its lead when the server sent it. Meta's pixel
+ * copy still goes (Meta matches it to the server's by event id), and so do the
+ * Google Ads conversion, which only ever comes from the browser, and Studio
+ * Go's own count.
+ */
+export function trackPurchase({ livemode, order, ads, purchaseSent }: ConfirmedOrder) {
   if (!firstSight(order.id)) return;
   // A Stripe test order is not a sale, even on the live site.
   if (!livemode && isLiveSite()) return;
 
-  google('purchase', gaPurchaseParams(order));
+  if (!purchaseSent) google('purchase', gaPurchaseParams(order));
   meta(
     'Purchase',
     { ...metaItemsData(order.items, order.currency, order.value), order_id: order.id },

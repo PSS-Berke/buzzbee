@@ -15,6 +15,9 @@ import { recordSkipWith, sendOnceWith } from './send-steps';
 // can one whose server died before it wrote down how the send went: after ten
 // minutes it is marked as never answered, and left at that. The exception to
 // both is `dedupeSafe`, for events the platform itself drops a repeat of.
+// Meta only does that for 48 hours after the first copy it received, so a
+// caller whose tries can go on for longer stops them itself before then
+// (lib/order-shapes.ts `reportPurchase`).
 //
 // Only the live site sends or writes. Callers run this after the customer has
 // their answer, and nothing here can throw.
@@ -60,6 +63,10 @@ export interface SendKey {
   /**
    * The platform drops a repeat by itself (same event id), so trying again is
    * safe after a timeout, and after a try that was never heard from again.
+   *
+   * Not for ever: Meta drops a repeat only within 48 hours of the first copy
+   * it received. This flag does not watch the clock. A caller that may still
+   * be trying two days on has to stop by itself.
    */
   dedupeSafe?: boolean;
   /** If the claim itself cannot be made (database down): `send` anyway (default), or `skip`. */
