@@ -12,6 +12,8 @@ import {
   UNKNOWN,
   WAIT_BUCKETS,
   WAIT_COUNTED_FROM,
+  WAIT_DESCRIBED_AS,
+  WAIT_TABLE_HEAD,
   adPlatform,
   addDays,
   addMonths,
@@ -1450,7 +1452,13 @@ test.describe('the charts', () => {
     // Thirteen days from the first visit. Saved without it, the same booking read as five days from the ad.
     expect(bucket(counted)).toBe('8 to 14 days');
     expect(bucket(asBefore)).toBe('4 to 7 days');
-    expect(WAIT_COUNTED_FROM).toBe('From the first visit on record');
+    // The chart's words for what it counts from: its caption, its table's first column, its description.
+    expect([WAIT_COUNTED_FROM, WAIT_TABLE_HEAD, WAIT_DESCRIBED_AS]).toEqual([
+      'From the first visit on record',
+      'First visit to booking',
+      'Counted from the first visit on record',
+    ]);
+    for (const words of [WAIT_COUNTED_FROM, WAIT_TABLE_HEAD, WAIT_DESCRIBED_AS]) expect(words).not.toMatch(/ad or link/i);
 
     // Who gets the booking is the same with the first visit saved as without it, under every rule and in every table.
     for (const c of CREDITS) {
@@ -1475,6 +1483,16 @@ test.describe('the charts', () => {
     const bare: Touch = { click_kinds: 'gclid', landing: '/sale-booking', at: '2026-11-28T15:00:00.000Z' };
     const [alike] = toConversions({ bookings: [{ ...BOOKINGS[0], ...record({ landing: '/sale-booking' }, 'Paid Search', 'Google ad', { touches: [sameLanding, bare] }) }] });
     for (const c of CREDITS) expect(creditsFor(alike, c.key), c.key).toEqual([{ weight: 1, group: 'Paid Search', touch: bare, saved: true }]);
+    // Nor when it is the only entry that looks like the saved record, in a list that is not this
+    // booking's story (no arrival in it is the credited one). The first visit was never an arrival
+    // the site chose from, so the list is not trusted and the saved record takes all of it.
+    const elsewhere: Touch = { utm_source: 'newsletter', utm_medium: 'email', landing: '/appointment', at: '2026-11-29T15:00:00.000Z' };
+    const [onlyTheFirstVisit] = toConversions({ bookings: [{ ...BOOKINGS[0], ...record({ landing: '/sale-booking' }, 'Paid Search', 'Google ad', { touches: [sameLanding, elsewhere] }) }] });
+    for (const c of CREDITS) {
+      expect(creditsFor(onlyTheFirstVisit, c.key), c.key).toEqual([{ weight: 1, group: 'Paid Search', touch: onlyTheFirstVisit.stored, saved: true }]);
+    }
+    // The wait is still counted from it.
+    expect(bucket(onlyTheFirstVisit)).toBe('8 to 14 days');
   });
 
   test('when people book, by weekday and hour in Chicago', () => {

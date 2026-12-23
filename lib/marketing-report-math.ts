@@ -1167,9 +1167,14 @@ export interface WaitChart {
 
 /**
  * What the chart of days to booking counts from, in words that are true of
- * every booking it holds (see `daysToBook`). Meant as the chart's caption.
+ * every booking it holds (see `daysToBook`). The screen says it in three
+ * places, so the three wordings are kept here, next to the counting they
+ * describe: the chart's caption, the head of the first column of its table,
+ * and the start of its description for screen readers.
  */
 export const WAIT_COUNTED_FROM = 'From the first visit on record';
+export const WAIT_TABLE_HEAD = 'First visit to booking';
+export const WAIT_DESCRIBED_AS = 'Counted from the first visit on record';
 
 /**
  * How long people take from their first visit to booking, in showroom days. A

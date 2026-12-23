@@ -407,12 +407,14 @@ function timeOf(t: Touch): number {
  *
  * "Before all of them" is asked because the browser starts its first visit
  * afresh after 90 days. That newer "first" is no older than the arrivals
- * already listed and says nothing about when the visitor first came. A first
- * visit that is one of the listed arrivals is already there. One whose time
- * cannot be read cannot be shown to be the earliest, so it is left out.
+ * already listed and says nothing about when the visitor first came. The same
+ * question keeps a first visit that is one of the listed arrivals from being
+ * saved twice: it is in the list, so it is not earlier than all of the list.
+ * One whose time cannot be read cannot be shown to be the earliest, so it is
+ * left out.
  */
 function firstVisitBefore(first: Touch | undefined, listed: Touch[]): Touch | undefined {
-  if (!first || !listed.length || listed.some((t) => sameArrival(t, first))) return undefined;
+  if (!first || !listed.length) return undefined;
   const at = timeOf(first);
   const times = listed.map(timeOf).filter((time) => !Number.isNaN(time));
   if (Number.isNaN(at) || !times.length || at >= Math.min(...times)) return undefined;

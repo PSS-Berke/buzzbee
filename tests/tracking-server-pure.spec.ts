@@ -194,9 +194,25 @@ test.describe('reading a request', () => {
       'GuzzleHttp/7',
       'Dart/3.4 (dart:io)',
       'RestSharp/110.2.0.0',
+      'reqwest/0.11.23',
+      'PycURL/7.45.2 libcurl/8.5.0 OpenSSL/3.0.13',
+      'libcurl/8.5.0',
+      'http.rb/5.1.1',
+      'rest-client/2.1.0 (linux x86_64) ruby/3.2.2p53',
       'PostmanRuntime/7.39.0',
       'insomnia/9.2.0',
       'k6/0.51.0 (https://k6.io/)',
+      // The same programs under the other names they go by.
+      'python3-requests',
+      'python-urllib3/2.2.1',
+      'nodejs',
+      // Windows' command line. The older one starts its name like a browser does.
+      'PowerShell/7.4.1',
+      'Mozilla/5.0 (Windows NT 10.0; Microsoft Windows 10.0.19045; en-US) PowerShell/7.4.1',
+      'Mozilla/5.0 (Windows NT; Windows NT 10.0; en-US) WindowsPowerShell/5.1.19041.3031',
+      // An iPhone or Mac app fetching an address by itself, with no page around it.
+      'MyApp/1.0 CFNetwork/1410.0.3 Darwin/22.6.0',
+      'MobileSafari/604.1 CFNetwork/1568.200.51 Darwin/24.1.0',
       // Browsers driven by a program, with nobody looking.
       'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36',
       'Mozilla/5.0 (Unknown; Linux x86_64) AppleWebKit/538.1 (KHTML, like Gecko) PhantomJS/2.1.1 Safari/538.1',
@@ -209,8 +225,44 @@ test.describe('reading a request', () => {
       expect(contextFrom(facts({ userAgent: ua })), ua).toMatchObject({ bot: true, sendable: false, live: true });
     }
     // Each of these names is caught by itself, not by luck of another word beside it.
-    for (const word of ['curl', 'Wget', 'python-requests', 'python-urllib', 'Go-http-client', 'node-fetch', 'axios', 'okhttp', 'Java', 'libwww-perl', 'PostmanRuntime', 'HeadlessChrome']) {
+    const words = ['curl', 'Wget', 'python-requests', 'python-urllib', 'Go-http-client', 'node-fetch', 'axios', 'okhttp', 'Java', 'libwww-perl', 'PostmanRuntime', 'HeadlessChrome'];
+    for (const word of [...words, 'reqwest', 'PycURL', 'libcurl', 'http.rb', 'rest-client', 'PowerShell', 'CFNetwork']) {
       expect(BOT_UA_RE.test(`${word}/1.0`), word).toBe(true);
+    }
+    // A program's name counts as a whole word, or with a number behind it. A longer word that only begins like one is something else.
+    for (const name of ['python3', 'Java17', 'node_fetch/2']) expect(BOT_UA_RE.test(name), name).toBe(true);
+    for (const name of ['Nodes/1.0', 'Gotham/2.0', 'Curling/3', 'JavaScript-Reader/1', 'httpxrb/1', 'Rubymine/2']) expect(BOT_UA_RE.test(name), name).toBe(false);
+  });
+
+  test('a phone whose name ends in "bot" is a person, and every robot named "bot" is still a robot', () => {
+    // Cubot makes Android phones. Chrome on one of them puts the maker's name in its own.
+    const phones = [
+      'Mozilla/5.0 (Linux; Android 11; CUBOT KINGKONG 5 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 13; CUBOT NOTE 21) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 9; CUBOT_X19) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 12; Cubot P60 Build/SP1A.210812.016; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.81 Mobile Safari/537.36 Instagram 359.0.0.59.89 Android',
+    ];
+    for (const ua of phones) {
+      expect(isBotUserAgent(ua), ua).toBe(false);
+      expect(contextFrom(facts({ userAgent: ua })), ua).toMatchObject({ bot: false, sendable: true });
+    }
+    const robots = [
+      UA.googlebot,
+      'Mozilla/5.0 (compatible; bingbot/2.0; +http://www.bing.com/bingbot.htm)',
+      'Mozilla/5.0 (compatible; YouBot/1.0; +https://about.you.com/youbot/)',
+      'Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko; compatible; GPTBot/1.2; +https://openai.com/gptbot)',
+      'Mozilla/5.0 (compatible; AhrefsBot/7.0; +http://ahrefs.com/robot/)',
+      'UptimeRobot/2.0',
+      'bot',
+      'Bot/1.0',
+      'ubot/1.0',
+      'my-robot',
+      // A crawler that borrows that phone's name is still a crawler.
+      `${phones[0]} (compatible; Googlebot/2.1; +http://www.google.com/bot.html)`,
+    ];
+    for (const ua of robots) {
+      expect(isBotUserAgent(ua), ua).toBe(true);
+      expect(contextFrom(facts({ userAgent: ua })), ua).toMatchObject({ bot: true, sendable: false });
     }
   });
 
@@ -1394,11 +1446,63 @@ test.describe('the bucket a visit belongs in', () => {
   });
 });
 
+const META_NAMES_BEFORE = new Map([
+  ['ig', 'Instagram'],
+  ['instagram', 'Instagram'],
+  ['fb', 'Facebook'],
+  ['facebook', 'Facebook'],
+  ['meta', 'Meta'],
+  ['an', 'Meta Audience Network'],
+  ['msg', 'Messenger'],
+  ['messenger', 'Messenger'],
+]);
+const PAID_MEDIUMS_BEFORE = new Set(['paid', 'cpc', 'ppc', 'paidsocial', 'paid_social', 'paid-social', 'ads', 'ad', 'display']);
+
+/**
+ * `channelLabel` as it stood before this upgrade (lib/attribution.ts at commit
+ * a1223b3), copied line for line. It named every booking and order saved until
+ * now, so the new rules are run beside it further down, and every difference
+ * between the two has to be one that was meant.
+ */
+function nameBefore(t: Touch): string {
+  const source = t.utm_source?.toLowerCase();
+  const medium = t.utm_medium?.toLowerCase();
+  const paid = medium ? PAID_MEDIUMS_BEFORE.has(medium) : false;
+  let ref: string | undefined;
+  try {
+    ref = t.referrer ? new URL(t.referrer).hostname.replace(/^www\./, '').toLowerCase() : undefined;
+  } catch {
+    ref = undefined;
+  }
+  const metaName = source ? META_NAMES_BEFORE.get(source) : undefined;
+
+  if (t.gclid || t.gbraid || t.wbraid || (source === 'google' && paid)) return 'Google ad';
+  if (metaName) return paid || t.fbclid ? `${metaName} ad` : `${metaName} (not an ad)`;
+  if (t.fbclid) {
+    if (ref?.includes('instagram')) return 'Instagram ad';
+    if (ref?.includes('facebook') || ref === 'fb.me' || ref === 'm.facebook.com') return 'Facebook ad';
+    return 'Facebook or Instagram ad';
+  }
+  if ((source === 'bing' || source === 'microsoft') && paid) return 'Microsoft (Bing) ad';
+  if (source) return `${t.utm_source}${t.utm_medium ? ` / ${t.utm_medium}` : ''}`;
+  if (ref) {
+    if (/(^|\.)google\./.test(ref)) return 'Google search (not an ad)';
+    if (ref.includes('bing.com')) return 'Bing search (not an ad)';
+    if (ref.includes('duckduckgo') || ref.includes('yahoo.')) return 'Web search (not an ad)';
+    if (ref.includes('instagram.com')) return 'Instagram (not an ad)';
+    if (ref.includes('facebook.com')) return 'Facebook (not an ad)';
+    if (ref.includes('yelp.')) return 'Yelp';
+    return `Link on ${ref}`;
+  }
+  return 'Direct visit, typed the address or a bookmark';
+}
+
 /**
  * What `channelLabel` answered before this change, for touches made of the keys
  * the site stored then. Taken by running the old function (lib/attribution.ts
- * at commit a1223b3) on each touch. These names are saved with every order and
- * booking; if one changed, the same source would show as two rows in a report.
+ * at commit a1223b3, `nameBefore` above) on each touch. These names are saved
+ * with every order and booking; if one changed, the same source would show as
+ * two rows in a report.
  * Two were changed all the same, and their rows say so: Gemini, and a link
  * whose medium is "email" on a source named for Facebook.
  */
@@ -1566,6 +1670,20 @@ const AGREED_LABELS: Array<[Touch, string, ChannelGroup]> = [
   [{ utm_source: 'microsoft', utm_medium: 'paid_social' }, 'microsoft / paid_social', 'Paid Social'],
   // "paid social" with a space was a social ad to the bucket and "not an ad" to the name.
   [{ utm_source: 'instagram', utm_medium: 'paid social' }, 'Instagram ad', 'Paid Social'],
+  [{ utm_source: 'facebook', utm_medium: 'paid social' }, 'Facebook ad', 'Paid Social'],
+  // The same medium with no source, passed on in Facebook or Instagram: it comes from there with
+  // Meta's click id. These read "Instagram ad", "Facebook ad" and "Facebook or Instagram ad".
+  [{ utm_medium: 'email', fbclid: 'x', referrer: 'https://l.instagram.com/' }, 'Email', 'Email'],
+  [{ utm_medium: 'qr', fbclid: 'x', referrer: 'https://l.facebook.com/' }, 'QR code', 'Offline'],
+  [{ utm_medium: 'sms', fbclid: 'x', referrer: 'https://www.google.com/' }, 'Text message', 'SMS'],
+  // An assistant's address is a site like any other: the medium names the link before it does.
+  // These read "ChatGPT (AI assistant)" and "Gemini (AI assistant)" in the Email and Offline buckets.
+  [{ utm_source: 'chatgpt.com', utm_medium: 'email' }, 'Email', 'Email'],
+  [{ utm_medium: 'email', referrer: 'https://chatgpt.com/' }, 'Email', 'Email'],
+  [{ utm_medium: 'qr', referrer: 'https://gemini.google.com/app' }, 'QR code', 'Offline'],
+  // Only the medium "ai-assistant" leaves the assistant its own name, which says more.
+  [{ utm_source: 'chatgpt.com', utm_medium: 'ai-assistant', fbclid: 'x' }, 'ChatGPT (AI assistant)', 'AI Assistant'],
+  [{ utm_medium: 'ai-assistant', referrer: 'https://www.perplexity.ai/search' }, 'Perplexity (AI assistant)', 'AI Assistant'],
 ];
 
 /** What stays as it was: where a click id or a paid medium proves the ad, the ad's own name stands. */
@@ -1583,6 +1701,35 @@ const STILL_NAMED_BY_THE_AD: Array<[Touch, string, ChannelGroup]> = [
   [{ utm_source: 'newsletter', utm_medium: 'email', ttclid: 'x' }, 'TikTok ad', 'Paid Social'],
   // Our own email is an email. Its bucket says whose.
   [{ utm_source: 'busby', utm_medium: 'email', fbclid: 'x' }, 'Email', 'Own'],
+  // Any other platform's click id is only ever on an ad (Meta's is on every link shared there).
+  // The bucket goes by it before it reads a tag, and so does the name. The first of these read
+  // "Email" in Paid Search, the next two "Facebook (not an ad)" and "Facebook or Instagram ad" there.
+  [{ utm_source: 'instagram', utm_medium: 'email', msclkid: 'x' }, 'Microsoft (Bing) ad', 'Paid Search'],
+  [{ utm_source: 'facebook', msclkid: 'x' }, 'Microsoft (Bing) ad', 'Paid Search'],
+  [{ fbclid: 'x', msclkid: 'y' }, 'Microsoft (Bing) ad', 'Paid Search'],
+  [{ utm_source: 'facebook', utm_medium: 'qr', ttclid: 'x' }, 'TikTok ad', 'Paid Social'],
+  [{ utm_source: 'instagram', ttclid: 'x' }, 'TikTok ad', 'Paid Social'],
+  [{ utm_source: 'instagram', utm_medium: 'email', fbclid: 'x', ttclid: 'y' }, 'Instagram ad', 'Paid Social'],
+  [{ utm_medium: 'email', dclid: 'x' }, 'Google display ad', 'Display'],
+  [{ utm_medium: 'qr', srsltid: 'x' }, 'Google free listing', 'Organic Shopping'],
+];
+
+/**
+ * Names kept from before the upgrade although they sit oddly in their bucket.
+ * Each is what the old rules said, and bookings are saved under it: renaming
+ * one would split a row in every report, so that is the owner's call, not a
+ * side effect. The first is the one that matters: a tagged post (not an ad)
+ * clicked on Facebook, which adds its click id to every link.
+ */
+const KEPT_FROM_BEFORE: Array<[Touch, string, ChannelGroup]> = [
+  [{ utm_source: 'facebook', utm_medium: 'social', fbclid: 'x' }, 'Facebook ad', 'Organic Social'],
+  [{ utm_source: 'instagram', utm_medium: 'social', fbclid: 'x' }, 'Instagram ad', 'Organic Social'],
+  [{ utm_source: 'partner', utm_medium: 'referral', fbclid: 'x' }, 'Facebook or Instagram ad', 'Referral'],
+  // A medium with no source, on a visit from a site that had a name of its own.
+  [{ utm_medium: 'email', referrer: 'https://mail.google.com/mail/u/0/' }, 'Google search (not an ad)', 'Email'],
+  [{ utm_medium: 'qr', referrer: 'https://www.instagram.com/' }, 'Instagram (not an ad)', 'Offline'],
+  // A paid medium the old rules did not know as one.
+  [{ utm_source: 'instagram', utm_medium: 'cpm' }, 'Instagram (not an ad)', 'Paid Social'],
 ];
 
 /**
@@ -1605,6 +1752,7 @@ function bucketsFor(name: string): ChannelGroup[] | undefined {
   if (name === 'Text message') return ['SMS', 'Own'];
   if (name.endsWith('(AI assistant)') || name === 'AI assistant') return ['AI Assistant', 'Own'];
   if (offlineNames.has(name)) return ['Offline', 'Own'];
+  if (name === 'Google free listing') return ['Organic Shopping'];
   if (name.startsWith('Direct visit')) return ['Direct'];
   if (name.startsWith('Link on ') || name === 'Yelp') return ['Referral', 'Organic Social', 'Organic Search', 'Organic Shopping'];
   return undefined;
@@ -1625,6 +1773,171 @@ test.describe('the plain name of a visit', () => {
     expect(bucketsFor('Facebook (not an ad)')).not.toContain('Offline');
     expect(bucketsFor('Instagram (not an ad)')).not.toContain('Email');
     expect(bucketsFor('Google ad')).not.toContain('Paid Social');
+  });
+
+  test('run beside the old rules over thousands of visits, every name that differs is a change that was meant', () => {
+    // The copy of the old rules is the function the table above was taken from:
+    // it gives every name in the table, but for the two rows changed on purpose.
+    const notAsBefore = OLD_LABELS.filter(([touch, label]) => nameBefore(touch) !== label).map(([touch]) => [touch, nameBefore(touch)]);
+    expect(notAsBefore).toEqual([
+      [{ utm_source: 'facebook', utm_medium: 'email' }, 'Facebook (not an ad)'],
+      [{ referrer: 'https://gemini.google.com/app' }, 'Google search (not an ad)'],
+    ]);
+
+    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), 'ig', 'fb', 'meta', 'an', 'msg', 'messenger', 'microsoft', 'newsletter', 'klaviyo', 'chatgpt.com', 'Google', 'Facebook'];
+    const offered: readonly string[] = UTM_VOCAB.mediums.map((m) => m.value);
+    const mediums = [undefined, ...new Set([...offered, ...UTM_VOCAB.offlineMediums]), 'text', 'e-mail', 'ai-assistant', 'paid-social', 'paid social', 'paidsocial', 'ppc', 'paid', 'ads', 'ad', 'organic', 'banner', 'cpm', 'video', 'affiliate', 'Email', 'CPC'];
+    const referrers = [
+      undefined,
+      'https://www.google.com/',
+      'https://mail.google.com/mail/u/0/',
+      'https://gemini.google.com/app',
+      'https://www.bing.com/search',
+      'https://duckduckgo.com/',
+      'https://l.instagram.com/',
+      'https://l.facebook.com/l.php',
+      'https://fb.me/',
+      'https://www.yelp.com/biz/busby',
+      'https://chatgpt.com/',
+      'https://example.org/blog',
+      'https://www.paypal.com/checkoutnow',
+    ];
+    // The click ids the site stored then.
+    const ids: Array<Partial<Touch>> = [{}, { gclid: 'g' }, { gbraid: 'g' }, { wbraid: 'g' }, { fbclid: 'f' }, { gclid: 'g', fbclid: 'f' }];
+
+    const metaClickNames = ['Facebook or Instagram ad', 'Instagram ad', 'Facebook ad'];
+    const socialAdWords = ['paid_social', 'paid-social', 'paidsocial'];
+    /** Which of the changes listed in lib/channels.ts `channelLabel` this one is. Undefined: none of them. */
+    const kindOfChange = (t: Touch, was: string, now: string): string | undefined => {
+      const source = t.utm_source?.toLowerCase();
+      const medium = t.utm_medium?.toLowerCase();
+      // The name a medium gives when it names its channel outright ("Email", "QR code").
+      const named = medium ? channelLabel({ utm_source: 'partner', utm_medium: medium }) : undefined;
+      const byMedium = named && !named.startsWith('partner') ? named : undefined;
+      const anAssistant = now.endsWith('(AI assistant)');
+      const rawTags = `${t.utm_source}${t.utm_medium ? ` / ${t.utm_medium}` : ''}`;
+      const metaSource = source ? META_NAMES_BEFORE.get(source) : undefined;
+
+      const hadNoName = (t.utm_source !== undefined && was === rawTags) || was.startsWith('Link on ') || was.startsWith('Direct visit');
+      if (hadNoName && (now === byMedium || anAssistant)) return 'a name where there was none';
+      if (was === 'Google search (not an ad)' && t.referrer?.includes('//gemini.google.com/') && (now === 'Gemini (AI assistant)' || now === byMedium)) return 'Gemini';
+      if (byMedium && metaSource && (was === `${metaSource} ad` || was === `${metaSource} (not an ad)`) && now === byMedium) return 'a medium that names its channel, on a Meta source';
+      if (byMedium && t.fbclid && metaClickNames.includes(was) && (now === byMedium || anAssistant)) return 'a medium that names its channel, with a Meta click id';
+      if (medium && socialAdWords.includes(medium) && (was === 'Google ad' || was === 'Microsoft (Bing) ad') && (now === rawTags || (t.fbclid && metaClickNames.includes(now)))) return 'a search engine tagged as a social ad';
+      if (medium === 'paid social' && metaSource && was === `${metaSource} (not an ad)` && now === `${metaSource} ad`) return '"paid social" with a space';
+      return undefined;
+    };
+
+    const found = new Map<string, number>();
+    const notMeant: string[] = [];
+    let asBefore = 0;
+    for (const utm_source of sources) {
+      for (const utm_medium of mediums) {
+        for (const referrer of referrers) {
+          for (const id of ids) {
+            const visit: Touch = { ...id, ...(utm_source ? { utm_source } : {}), ...(utm_medium ? { utm_medium } : {}), ...(referrer ? { referrer } : {}) };
+            const was = nameBefore(visit);
+            const now = channelLabel(visit);
+            if (was === now) {
+              asBefore += 1;
+              continue;
+            }
+            const kind = kindOfChange(visit, was, now);
+            if (kind) found.set(kind, (found.get(kind) ?? 0) + 1);
+            else notMeant.push(`${JSON.stringify(visit)}: "${was}" is now "${now}"`);
+          }
+        }
+      }
+    }
+    expect(notMeant).toEqual([]);
+    // Every kind of change in the list does happen, so the list holds nothing that is not so.
+    expect([...found.keys()].sort()).toEqual([
+      '"paid social" with a space',
+      'Gemini',
+      'a medium that names its channel, on a Meta source',
+      'a medium that names its channel, with a Meta click id',
+      'a name where there was none',
+      'a search engine tagged as a social ad',
+    ]);
+    expect(asBefore).toBeGreaterThan(50_000);
+  });
+
+  test('a medium that names its channel names the visit whatever its source, and only another platform\'s click id is believed before it', () => {
+    const outright = [...UTM_VOCAB.offlineMediums, 'email', 'e-mail', 'sms', 'text'];
+    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), 'ig', 'fb', 'meta', 'messenger', 'microsoft', 'newsletter', 'chatgpt.com', 'perplexity.ai'];
+    const referrers = [
+      undefined,
+      'https://www.google.com/',
+      'https://www.bing.com/search',
+      'https://l.instagram.com/',
+      'https://l.facebook.com/l.php',
+      'https://www.yelp.com/biz/busby',
+      'https://chatgpt.com/',
+      'https://gemini.google.com/app',
+      'https://example.org/blog',
+    ];
+    // The ad platforms known by a click id of their own, and the bucket that id puts a visit in.
+    const ads: Array<[keyof Touch, string, ChannelGroup]> = [
+      ['msclkid', 'Microsoft (Bing) ad', 'Paid Search'],
+      ['ttclid', 'TikTok ad', 'Paid Social'],
+      ['twclid', 'X ad', 'Paid Social'],
+      ['li_fat_id', 'LinkedIn ad', 'Paid Social'],
+      ['epik', 'Pinterest ad', 'Paid Social'],
+      ['sccid', 'Snapchat ad', 'Paid Social'],
+      ['rdt_cid', 'Reddit ad', 'Paid Social'],
+    ];
+    const wrong: string[] = [];
+    const judge = (visit: Touch, name: string, bucket: ChannelGroup) => {
+      const got = { name: channelLabel(visit), bucket: channelGroup(visit) };
+      if (got.name !== name || got.bucket !== bucket) wrong.push(`${JSON.stringify(visit)}: "${got.name}" in ${got.bucket}, not "${name}" in ${bucket}`);
+    };
+    let checked = 0;
+    for (const medium of outright) {
+      const byMedium = channelLabel({ utm_source: 'partner', utm_medium: medium });
+      const itsBucket = channelGroup({ utm_source: 'partner', utm_medium: medium });
+      expect(bucketsFor(byMedium), medium).toContain(itsBucket);
+      for (const source of sources) {
+        // Our own emails and printed pieces are named the same way. Their bucket says whose they are.
+        const own = source === UTM_VOCAB.ownedSource;
+        for (const referrer of referrers) {
+          const tagged: Touch = { utm_medium: medium, ...(source ? { utm_source: source } : {}), ...(referrer ? { referrer } : {}) };
+          // As it is, and passed on in Facebook or Instagram, which add Meta's click id to every link.
+          for (const visit of [tagged, { ...tagged, fbclid: 'x' }]) {
+            let name = byMedium;
+            // The one thing kept from before the upgrade: with no source and no Meta click id, a
+            // site that had a name of its own then (a search engine, Instagram, Facebook, Yelp) still names the visit.
+            if (!source && !visit.fbclid && referrer && !nameBefore({ referrer }).startsWith('Link on ') && !referrer.includes('gemini')) {
+              name = nameBefore({ referrer });
+            }
+            judge(visit, name, own ? 'Own' : itsBucket);
+            checked += 1;
+          }
+          // The same link under an ad of another platform: the ad brought them, and it says so in name and bucket.
+          for (const [key, adName, adBucket] of ads) {
+            judge({ ...tagged, [key]: 'x' }, adName, own ? 'Own' : adBucket);
+            checked += 1;
+          }
+          // Google's banner ads and its free listings have a click id too. Next to one, the medium names nothing.
+          for (const key of ['dclid', 'srsltid'] as const) {
+            const visit: Touch = { ...tagged, [key]: 'x' };
+            if (channelLabel(visit) === byMedium) wrong.push(`${JSON.stringify(visit)}: "${byMedium}" next to ${key}`);
+            checked += 1;
+          }
+        }
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect(checked).toBeGreaterThan(20_000);
+  });
+
+  test('names kept from before the upgrade, also where they sit oddly in their bucket', () => {
+    for (const [touch, label, group] of KEPT_FROM_BEFORE) {
+      expect(nameBefore(touch), JSON.stringify(touch)).toBe(label);
+      expect(channelLabel(touch), JSON.stringify(touch)).toBe(label);
+      expect(channelGroup(touch), JSON.stringify(touch)).toBe(group);
+      // Odd they are: whoever makes one of these agree must take its row out of the list, knowingly.
+      expect(bucketsFor(label), `${label} in ${group}`).not.toContain(group);
+    }
   });
 
   test('for every source and medium the link builder offers, the name and the bucket it shows do not contradict each other', () => {

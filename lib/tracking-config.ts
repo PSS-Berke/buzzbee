@@ -171,13 +171,19 @@ export const CONSENT_COUNTRIES = [
  * Each begins its name for itself with one of these words ("curl/8.5.0",
  * "python-requests/2.31", "Go-http-client/2.0", "Java/17", plain "node").
  *
- * They are only looked for at the very start of the name. Every browser people
- * use, the ones inside the Instagram, Facebook and TikTok apps too, starts its
- * name with "Mozilla/" (a very old Opera with "Opera/"), so a person's browser
- * can never match here, whatever words its name goes on to hold.
+ * They are only looked for at the very start of the name, and only as a whole
+ * word or with a number behind it ("python3-requests"), never as the start of
+ * a longer word. Every browser people use, the ones inside the Instagram,
+ * Facebook and TikTok apps too, starts its name with "Mozilla/" (a very old
+ * Opera with "Opera/"), so a person's browser can never match here, whatever
+ * words its name goes on to hold.
+ *
+ * Each entry is a piece of a pattern, so a dot is written "\\.".
  */
 const NOT_A_BROWSER = [
   'curl',
+  'libcurl',
+  'pycurl',
   'wget',
   'httpie',
   'python',
@@ -185,6 +191,7 @@ const NOT_A_BROWSER = [
   'scrapy',
   'go-http-client',
   'node',
+  'nodejs',
   'undici',
   'axios',
   'got',
@@ -198,30 +205,56 @@ const NOT_A_BROWSER = [
   'lwp',
   'ruby',
   'faraday',
+  'http\\.rb',
+  'rest-client',
   'php',
   'guzzlehttp',
   'dart',
   'restsharp',
+  'reqwest',
   'postmanruntime',
   'insomnia',
   'k6',
 ] as const;
 
 /**
+ * Words a robot puts anywhere in its name: "Googlebot", "HeadlessChrome".
+ *
+ * Two of them are not robots' words but are just as sure a sign. "PowerShell"
+ * is Windows' command line, which calls itself "Mozilla/5.0 (...)
+ * WindowsPowerShell/5.1". "CFNetwork" is the part of an iPhone or Mac app that
+ * fetches an address with no page around it ("MyApp/1.0 CFNetwork/1410
+ * Darwin/22.6"); Safari and the browsers inside apps never put it in theirs.
+ */
+const ROBOT_WORDS = ['crawl', 'spider', 'slurp', 'headless', 'phantomjs', 'lighthouse', 'preview', 'powershell', 'cfnetwork'] as const;
+
+/**
+ * "bot" anywhere in the name, unless it is the end of "cubot". Cubot makes
+ * Android phones, and Chrome on one of them calls itself "... Android 11;
+ * CUBOT KINGKONG 5 Pro ...": a person, whose booking must be reported like
+ * anyone's. Every other name with "bot" in it still counts, "YouBot" too.
+ *
+ * Spelled out as two cases: "bot" at the very start or after anything but a
+ * "u", or "ubot" at the very start or after anything but a "c". The short way
+ * to write "not after cu" is one of the newer pattern features this file must
+ * do without (see below).
+ */
+const BOT_WORD = '(?:^|[^u])bot|(?:^|[^c])ubot';
+
+/**
  * Crawlers, uptime checks, test browsers, and programs that are no browser at
  * all. Their visits are never reported.
  *
- * Two kinds of match: a word a robot puts anywhere in its name ("Googlebot",
- * "HeadlessChrome"), or a program's own name at the start (the list above).
- * Written without the newer pattern features, because this file also runs in
- * visitors' browsers, and an old phone refuses a whole page over one pattern it
- * cannot read.
+ * Two kinds of match: a word a robot puts anywhere in its name, or a program's
+ * own name at the start (the lists above). Written without the newer pattern
+ * features, because this file also runs in visitors' browsers, and an old
+ * phone refuses a whole page over one pattern it cannot read.
  *
  * A request that names no browser at all is decided in lib/request-shapes.ts
  * `isBotUserAgent`, not here.
  */
 export const BOT_UA_RE = new RegExp(
-  `bot|crawl|spider|slurp|headless|phantomjs|lighthouse|preview|^\\s*(?:${NOT_A_BROWSER.join('|')})\\b`,
+  `${BOT_WORD}|${ROBOT_WORDS.join('|')}|^\\s*(?:${NOT_A_BROWSER.join('|')})(?![a-z])`,
   'i'
 );
 /**

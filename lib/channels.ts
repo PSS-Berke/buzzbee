@@ -34,7 +34,9 @@ import { CLICK_ID_KEYS, PAYMENT_HOSTS, UTM_VOCAB } from './tracking-config';
  *
  * The name and the bucket are worked out side by side and must not contradict
  * each other: the link builder shows both for every link it makes, and a
- * report by bucket is read next to emails that carry the name.
+ * report by bucket is read next to emails that carry the name. (A few names
+ * from before this upgrade are kept although they sit oddly in their bucket,
+ * because bookings are saved under them: see `channelLabel`.)
  *
  * This file must not load lib/attribution.ts (that file loads this one). It
  * takes the type from there and every list from lib/tracking-config.ts.
@@ -342,6 +344,9 @@ function offlineName(medium: string): string | undefined {
   return UTM_VOCAB.mediums.find((m) => m.value === medium)?.label ?? OTHER_OFFLINE_NAMES[medium] ?? 'Offline ad or printed piece';
 }
 
+/** What a link with the medium "ai-assistant" is called when nothing says which assistant. */
+const AI_MEDIUM_NAME = 'AI assistant';
+
 /**
  * The plain name of a medium that names its channel outright: an email, a text
  * message, an AI assistant, or something off the internet. These are the
@@ -351,8 +356,22 @@ function mediumName(medium: string | undefined): string | undefined {
   if (!medium) return undefined;
   if (EMAIL_VALUES.has(medium)) return 'Email';
   if (SMS_MEDIUMS.has(medium)) return 'Text message';
-  if (medium === 'ai-assistant') return 'AI assistant';
+  if (medium === 'ai-assistant') return AI_MEDIUM_NAME;
   return offlineName(medium);
+}
+
+/**
+ * "ChatGPT (AI assistant)" for an assistant's address, in a link's source or as
+ * the site a visit came from. `byMedium` is the name the medium gives when it
+ * names its channel outright and is believed (see `channelLabel`). The medium
+ * comes before the site here as well: a link tagged as an email is an email,
+ * also when it was opened inside an assistant. Only the medium "ai-assistant"
+ * leaves the assistant its own name, which says more than the medium does.
+ */
+function assistantName(address: string | undefined, byMedium: string | undefined): string | undefined {
+  const assistant = address ? AI_ASSISTANTS.get(address.replace(/^www\./, '')) : undefined;
+  if (!assistant) return undefined;
+  return byMedium && byMedium !== AI_MEDIUM_NAME ? byMedium : `${assistant} (AI assistant)`;
 }
 
 /**
@@ -360,10 +379,8 @@ function mediumName(medium: string | undefined): string | undefined {
  * tags ("newsletter / email"): an AI assistant, an email, a text message, or
  * something off the internet.
  */
-function taggedName(source: string | undefined, medium: string | undefined): string | undefined {
-  const assistant = source ? AI_ASSISTANTS.get(source.replace(/^www\./, '')) : undefined;
-  if (assistant) return `${assistant} (AI assistant)`;
-  return mediumName(medium);
+function taggedName(source: string | undefined, byMedium: string | undefined): string | undefined {
+  return assistantName(source, byMedium) ?? byMedium;
 }
 
 /**
@@ -372,18 +389,33 @@ function taggedName(source: string | undefined, medium: string | undefined): str
  * These names are saved with every order and booking, so a touch that had a
  * name before must keep it: change one and the same source shows up as two rows
  * in every report. New names are only given where the old answer was the raw
- * tags, "Link on <site>", or nothing. There are two exceptions:
+ * tags, "Link on <site>", or nothing. These are the exceptions, and there are
+ * no others (tests/tracking-server-pure.spec.ts runs the old rules beside
+ * these over thousands of arrivals and sorts every difference into this list):
  * - Gemini, which used to read as a Google search because its address ends in
- *   google.com.
+ *   google.com. It is named as the assistant, or by its medium as below.
  * - A link whose medium names its channel outright while its source names a
- *   site. The bucket has always gone by the medium there ("facebook" with
+ *   Meta site. The bucket has always gone by the medium there ("facebook" with
  *   "qr" is Offline, "instagram" with "email" is Email), and the name said
  *   "Facebook (not an ad)" beside it. Now the medium names such a link too:
- *   "QR code", "Email". Likewise a search engine tagged as a social ad
- *   ("google" with "paid_social") is in Paid Social, so it is no longer called
- *   a "Google ad"; it shows its tags as written, as every site without a rule
- *   of its own does. Links tagged that way are rare, and a name that denies
- *   its own bucket is worse than two rows for them.
+ *   "QR code", "Email".
+ * - The same medium on a link that carries Meta's click id, whatever its
+ *   source and whatever site it came from. Facebook adds that id to every
+ *   link shared there, so the name used to say "Facebook or Instagram ad" of
+ *   an emailed link somebody passed on.
+ * - A search engine tagged as a social ad ("google" with "paid_social") is in
+ *   Paid Social, so it is no longer called a "Google ad". It shows its tags as
+ *   written, as every site without a rule of its own does.
+ * - A Meta site tagged "paid social", with a space, was a social ad to the
+ *   bucket and "(not an ad)" to the name. It is an ad to both now.
+ * Links tagged in these ways are rare, and a name that denies its own bucket
+ * is worse than two rows for them.
+ *
+ * Every other name from before is kept, also where it sits oddly in its
+ * bucket: a link tagged "social" that was clicked on Facebook is still a
+ * "Facebook ad" in Organic Social, and a medium with no source on a visit from
+ * a site that had a name of its own before (a search engine, Instagram,
+ * Facebook, Yelp) is still named by that site.
  */
 export function channelLabel(touch: Touch): string {
   const t = withItsClickIds(touch);
@@ -392,16 +424,28 @@ export function channelLabel(touch: Touch): string {
   const paid = medium ? PAID_MEDIUMS.has(medium) : false;
   // "Social ad" in so many words. Never a search ad, whatever site it names.
   const socialAd = medium ? SOCIAL_AD_MEDIUMS.has(medium) : false;
-  // A medium that names its channel outright, and the name it gives.
-  const byMedium = mediumName(medium);
+  // A click id of any platform but Meta. Only an ad click carries one (or a
+  // free listing on Google), and the bucket goes by it before it reads a tag.
+  // Meta's is the odd one out: Facebook adds it to every link shared there.
+  const otherClickId = CLICK_ID_KEYS.some((key) => key !== 'fbclid' && t[key]);
+  // A medium that names its channel outright, and the name it gives. It is not
+  // believed next to such a click id: whoever clicked a TikTok ad was not
+  // brought by an email, whatever the ad's link was tagged.
+  const byMedium = otherClickId ? undefined : mediumName(medium);
   const ref = hostOf(t.referrer);
   const metaName = source ? META_SOURCES.get(source) : undefined;
 
   if (t.gclid || t.gbraid || t.wbraid || (source === 'google' && paid && !socialAd) || isGoogleAdByMark(t)) return 'Google ad';
+  // Microsoft's click id decides the bucket together with Google's, before any
+  // tag is read, so it names the arrival here.
+  if (t.msclkid) return 'Microsoft (Bing) ad';
   if (metaName) {
     // The medium before the site: an email is an email, wherever it says it is from.
     if (byMedium) return byMedium;
-    return paid || socialAd || t.fbclid ? `${metaName} ad` : `${metaName} (not an ad)`;
+    if (paid || socialAd || t.fbclid) return `${metaName} ad`;
+    // Next to another platform's click id the bucket is not Meta's to name.
+    // That platform names the arrival further down, or its tags do.
+    if (!otherClickId) return `${metaName} (not an ad)`;
   }
   // Facebook adds its id to every link shared there, an emailed one too. Next
   // to a medium that names another channel it proves nothing, and the bucket
@@ -411,7 +455,7 @@ export function channelLabel(touch: Touch): string {
     if (ref?.includes('facebook') || ref === 'fb.me' || ref === 'm.facebook.com') return 'Facebook ad';
     return 'Facebook or Instagram ad';
   }
-  if (t.msclkid || ((source === 'bing' || source === 'microsoft') && paid && !socialAd)) return 'Microsoft (Bing) ad';
+  if ((source === 'bing' || source === 'microsoft') && paid && !socialAd) return 'Microsoft (Bing) ad';
   // The other ad platforms, each known by the click id it adds to its ads' links.
   if (t.ttclid) return 'TikTok ad';
   if (t.twclid) return 'X ad';
@@ -420,13 +464,18 @@ export function channelLabel(touch: Touch): string {
   if (t.sccid) return 'Snapchat ad';
   if (t.rdt_cid) return 'Reddit ad';
 
-  const named = taggedName(source, medium);
+  const named = taggedName(source, byMedium);
   if (source) return named ?? `${t.utm_source}${t.utm_medium ? ` / ${t.utm_medium}` : ''}`;
+  // An emailed link or a QR code that somebody passed on in Facebook or
+  // Instagram arrives from there with Meta's click id. The medium still says
+  // what it is, before the site it came through does. (Without the click id, a
+  // visit from one of the sites below keeps the name it always had.)
+  if (byMedium && t.fbclid) return byMedium;
   if (ref) {
     // Before the search engines: Gemini lives at gemini.google.com, and the
     // next line would take it for a Google search.
-    const assistant = AI_ASSISTANTS.get(ref);
-    if (assistant) return `${assistant} (AI assistant)`;
+    const assistant = assistantName(ref, byMedium);
+    if (assistant) return assistant;
     if (/(^|\.)google\./.test(ref)) return 'Google search (not an ad)';
     if (ref.includes('bing.com')) return 'Bing search (not an ad)';
     if (ref.includes('duckduckgo') || ref.includes('yahoo.')) return 'Web search (not an ad)';
