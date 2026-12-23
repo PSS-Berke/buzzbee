@@ -1,13 +1,15 @@
 // What the server does about tracking once a booking is saved: keep our own
 // record of where it came from, and tell Google Analytics and Meta about it,
-// each exactly once and only for a visitor who may be reported.
+// each exactly once and only for a visitor who may be reported. And what it
+// answers when a booking is refused because its time slot is already held.
 //
 // lib/booking-events.ts is the door the booking route uses; it hands these
 // steps the real database and the real senders. They live here, with those
 // handed in, so tests/tracking-booking-sql.spec.ts can run every case with
 // plain values: no server, no network, no password.
 
-import { leadParams, scheduleData, type BookingFacts } from './booking-shapes';
+import type { OwnBooking } from './booking-queries';
+import { leadParams, metaPageAddress, scheduleData, type BookingFacts } from './booking-shapes';
 import type { BookingOffer, ConsultMode } from './consult';
 import { googleContact, metaContact } from './order-events';
 import { contextRowFrom } from './request-shapes';
@@ -84,6 +86,63 @@ export function skipReason(ctx: RequestContext): 'internal' | 'bot' | 'opted_out
   return 'other';
 }
 
+// ── A time slot that is already held ────────────────────────────────────────
+
+/**
+ * Who holds a time slot that a booking was just refused for.
+ *
+ * - `someone_else`: another person. Also this visitor's own booking when it is
+ *   of another kind (a showroom visit already booked is not a video call
+ *   booked, and a plain visit is not one with the senior discount), or when it
+ *   was made more than 30 minutes ago. The visitor is told the time is taken.
+ * - `this_form`: the booking this very form made a moment ago. The form sent
+ *   the same key again, so its first answer never reached the visitor (a lost
+ *   signal). They get that answer now, and their browser counts the booking.
+ *   It can only count it once (lib/tracker.ts `firstTime`), and the server
+ *   reported it the first time, so nothing is counted twice.
+ * - `this_visitor`: the visitor's own booking, made from another form (a
+ *   reloaded page, another tab or device), or one whose form we cannot name.
+ *   They are told they are booked. That booking was counted when it was made,
+ *   so this time nothing is.
+ */
+export type SlotHolder = 'someone_else' | 'this_form' | 'this_visitor';
+
+export interface SlotQuestion {
+  date: string;
+  slot: string;
+  email: string;
+  /** The `source` this booking would have been saved with (lib/consult.ts `knownSource`). */
+  source: string;
+  /** This request's booking id: "booking-<the form's key>". */
+  eid: string;
+}
+
+/** The two lookups `whoHoldsSlotWith` needs (lib/booking-queries.ts), handed in by lib/booking-events.ts. */
+export interface SlotLookups {
+  findOwn(date: string, slot: string, email: string): Promise<OwnBooking | null>;
+  savedEventId(reservationId: number): Promise<string | null>;
+}
+
+/**
+ * Answer "who holds this slot?" Never throws. A lookup that fails is read the
+ * careful way round: if we cannot find the visitor's own booking the slot is
+ * simply taken, and if we cannot tell which form made it nothing is counted.
+ */
+export async function whoHoldsSlotWith(look: SlotLookups, ask: SlotQuestion): Promise<SlotHolder> {
+  let own: OwnBooking | null;
+  try {
+    own = await look.findOwn(ask.date, ask.slot, ask.email);
+  } catch {
+    return 'someone_else';
+  }
+  if (!own || own.source !== ask.source) return 'someone_else';
+  try {
+    return (await look.savedEventId(own.id)) === ask.eid ? 'this_form' : 'this_visitor';
+  } catch {
+    return 'this_visitor';
+  }
+}
+
 // ── After the booking is saved ──────────────────────────────────────────────
 
 export interface BookingReportInput {
@@ -126,14 +185,17 @@ async function safely(what: string, eid: string, step: () => Promise<unknown>): 
  * Save where the booking came from and send it to Google Analytics and Meta.
  * Runs after the customer has their answer. Never throws.
  *
- * - Our own record (`tracking_context`) is kept for every booking, with the ids
- *   left out for a visitor who opted out.
+ * - Our own record (`tracking_context`) is kept for every booking made on the
+ *   live site, with the ids left out for a visitor who opted out.
  * - Google Analytics gets `generate_lead` and Meta gets `Schedule`, each only
  *   when its password is set, each at most once per booking (lib/send-once.ts).
  * - Nothing is sent for staff, robots or a visitor who opted out. On the live
  *   site that is written to the send log as a skip with the reason, so the
  *   health page can tell "chose not to send" from "failed to send".
- * - Off the live site nothing is sent and nothing is logged.
+ * - Off the live site nothing is saved, nothing is sent and nothing is logged.
+ *   "Live" is the live deployment asked for by its real name: the same
+ *   deployment reached by its vercel.app address is somebody testing, and a
+ *   record of that would later be read as a customer's booking.
  *
  * Google cannot merge two copies of a lead, so a send that timed out is never
  * repeated. Meta drops a repeat with the same event id, so its send may be.
@@ -142,13 +204,15 @@ export async function reportBookingWith(deps: BookingReportDeps, b: BookingRepor
   const { ctx, eid } = b;
   const facts: BookingFacts = { mode: b.mode, offer: b.offer, value: deps.value };
 
-  const ours = () =>
-    deps.recordContext(
+  const ours = async () => {
+    if (!ctx.live) return;
+    await deps.recordContext(
       contextRowFrom('booking', String(b.reservationId), ctx, {
         eventId: eid,
         valueCents: deps.value ? Math.round(deps.value * 100) : undefined,
       })
     );
+  };
 
   const google = async () => {
     if (!ctx.live || !deps.gaConfigured()) return;
@@ -175,7 +239,9 @@ export async function reportBookingWith(deps: BookingReportDeps, b: BookingRepor
         name: 'Schedule',
         // The pixel on the confirmation page sends the same id, and Meta keeps one.
         eventId: eid,
-        sourceUrl: ctx.pageUrl,
+        // The page the booking was made on. The senior page is not named here,
+        // because this event carries the customer's hashed contact details.
+        sourceUrl: metaPageAddress(ctx.pageUrl, b.offer),
         visitor: ctx.meta,
         contact: metaContact(b.record),
         customData: scheduleData(facts),

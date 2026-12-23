@@ -1,12 +1,19 @@
 import 'server-only';
-import { findOwnRecentBooking as findOwn } from './booking-queries';
-import { reportBookingWith, type BookingReportInput } from './booking-report';
+import { findOwnRecentBooking, savedBookingEventId } from './booking-queries';
+import {
+  reportBookingWith,
+  whoHoldsSlotWith,
+  type BookingReportInput,
+  type SlotHolder,
+  type SlotQuestion,
+} from './booking-report';
 import { bookingValueUsd } from './booking-shapes';
 import { gaConfigured, sendGa } from './ga-server';
-import { mq, recordContext } from './marketing-db';
+import { mq, mqSafe, recordContext } from './marketing-db';
 import { metaConfigured, sendMeta } from './meta-server';
 import type { RequestContext } from './request-context';
 import { recordSkip, sendOnce } from './send-once';
+import type { Q } from './sql-types';
 
 // The tracking side of a booking, for app/api/reserve/route.ts.
 //
@@ -25,38 +32,63 @@ import { recordSkip, sendOnce } from './send-once';
 // for Meta. Without one, that platform gets nothing from the server and the
 // browser's copy is the only one, as before. Only the live site sends.
 //
+// It also answers one question for a booking that was refused because its time
+// is already held: is the booking that holds it this visitor's own, and did this
+// very form make it (`whoHoldsSlot`)? That is how a second press after a lost
+// answer ends in "you are booked", counted once, instead of "that time is taken".
+//
 // The rules themselves are in lib/booking-report.ts, where tests run them. This
 // file gives them the live database and the real senders.
 
-export { bookingMatch, withBrowserOptOut, type BookingReportInput } from './booking-report';
-export { bookingIdFromKey, bookingValueUsd } from './booking-shapes';
+export { bookingMatch, withBrowserOptOut, type BookingReportInput, type SlotHolder } from './booking-report';
+export { bookingIdFromKey, bookingValueUsd, matchForOffer } from './booking-shapes';
 
 const TAG = '[booking-events]';
 
-/** The lookup below gets this long. It runs while the customer waits, so it must not hang. */
+/** Each lookup below gets this long. They run while the customer waits, so they must not hang. */
 const LOOKUP_MS = 3000;
 
-/**
- * The id of this visitor's own booking of a time slot, made in the last 30
- * minutes, or null (lib/booking-queries.ts). Asked only when a booking was
- * refused because the slot is taken. Never throws: if the database cannot say,
- * the answer is null and the visitor is told the slot is taken, as before.
- */
-export async function findOwnRecentBooking(date: string, slot: string, email: string): Promise<number | null> {
+/** `lookup`, given up on after three seconds. A lookup that fails or is given up on is logged and passed on. */
+async function inTime<T>(what: string, lookup: Promise<T>): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
     return await Promise.race([
-      findOwn(mq, date, slot, email),
-      new Promise<null>((_, reject) => {
+      lookup,
+      new Promise<never>((_, reject) => {
         timer = setTimeout(() => reject(new Error(`gave up after ${LOOKUP_MS} ms`)), LOOKUP_MS);
       }),
     ]);
   } catch (err) {
-    console.error(`${TAG} could not look for an earlier booking`, err instanceof Error ? err.name : 'error');
-    return null;
+    console.error(`${TAG} could not look for ${what}`, err instanceof Error ? err.name : 'error');
+    throw err;
   } finally {
     clearTimeout(timer);
   }
+}
+
+/**
+ * Our own records, read so that a failure is "nothing there": off the live site
+ * the table may not exist at all, and that is not worth an error in the log.
+ */
+const ourRecords: Q = async <T>(strings: TemplateStringsArray, ...values: unknown[]) =>
+  (await mqSafe<T>(strings, ...values)) ?? [];
+
+/**
+ * Who holds a time slot that a booking was just refused for: somebody else,
+ * this visitor from another form, or this very form on its second press (the
+ * rules are in lib/booking-report.ts `whoHoldsSlotWith`). Asked only when a
+ * booking was refused because the slot is taken. Never throws: if the database
+ * cannot say, the visitor is told the slot is taken, as before.
+ */
+export function whoHoldsSlot(ask: SlotQuestion): Promise<SlotHolder> {
+  return whoHoldsSlotWith(
+    {
+      findOwn: (date, slot, email) => inTime('an earlier booking', findOwnRecentBooking(mq, date, slot, email)),
+      savedEventId: (reservationId) =>
+        inTime("an earlier booking's form", savedBookingEventId(ourRecords, reservationId)),
+    },
+    ask
+  );
 }
 
 /**

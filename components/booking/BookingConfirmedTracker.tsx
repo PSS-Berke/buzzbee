@@ -54,8 +54,9 @@ function countBooking(eid: string): void {
  * when the server says the booking is saved (lib/handoff.ts), and this takes
  * the note. No note, nothing counted: a reload, the back button, a link opened
  * on another device or passed to a friend, a hand-typed address and a robot
- * that the server turned away all show the page and count nothing. A booking
- * the server had already (the same form sent twice) counts nothing either.
+ * that the server turned away all show the page and count nothing. Nor does a
+ * booking the server marks `duplicate`: the visitor's own, made and counted
+ * from another form a moment before.
  *
  * What is sent, each through lib/tracker.ts, so only on the live site and only
  * for a visitor who is not staff and has not opted out:
@@ -64,7 +65,9 @@ function countBooking(eid: string): void {
  * - Meta `Schedule`, with the booking's id. The server sends the same event
  *   with the same id (lib/booking-events.ts), and Meta keeps one of the two.
  * - For a booking made on an ad landing page: that page's own Google Analytics
- *   event (e.g. `sale_booking`) and Meta event (e.g. `SaleBooking`).
+ *   event (e.g. `sale_booking`) and Meta event (e.g. `SaleBooking`). After a
+ *   booking on the senior page the pixel here holds no contact details, so
+ *   `SeniorBooking` goes out without any (lib/booking-shapes.ts).
  * - The Google Ads booking conversion, with the customer's hashed email and
  *   phone, when NEXT_PUBLIC_GOOGLE_ADS_BOOKING_SEND_TO is set. Without it the
  *   site sends Google Ads nothing of its own for a booking.

@@ -11,9 +11,10 @@ import { describeAttribution, sanitizeAttribution } from '@/lib/attribution';
 import {
   bookingIdFromKey,
   bookingMatch,
-  findOwnRecentBooking,
+  matchForOffer,
   reportBooking,
   serverOwnsLead,
+  whoHoldsSlot,
   withBrowserOptOut,
 } from '@/lib/booking-events';
 import { isVirtualSource, knownSource, modeFromSource, offerFromSource } from '@/lib/consult';
@@ -70,25 +71,65 @@ function isFormPost(req: NextRequest): boolean {
   return req.headers.get('content-type')?.includes('form') ?? false;
 }
 
-export async function POST(req: NextRequest) {
-  let payload: ReservePayload;
+const text = (v: unknown): string | undefined => (typeof v === 'string' ? v : undefined);
+
+/**
+ * What the form sent, read once. A request's body can only be read one time:
+ * trying it as JSON and then again as a form, as this route used to, failed on
+ * the second read and answered every plain form post with a server error.
+ *
+ * So the request's own content type decides how it is read. Our pages send
+ * JSON. A plain form post (a browser with JavaScript off) is read as a form.
+ * Anything that cannot be read, or is not a set of fields, counts as an empty
+ * form, and a field of the wrong kind (a number where text belongs) counts as
+ * left out. Both are then turned away below like any other incomplete form,
+ * instead of failing with a server error.
+ */
+async function readPayload(req: NextRequest): Promise<ReservePayload> {
   try {
-    payload = (await req.json()) as ReservePayload;
-  } catch {
-    const form = await req.formData();
-    payload = {
-      name: form.get('name')?.toString(),
-      email: form.get('email')?.toString(),
-      phone: form.get('phone')?.toString(),
-      date: form.get('date')?.toString(),
-      timeSlot: form.get('timeSlot')?.toString() ?? form.get('time_slot')?.toString(),
-      mattresses: form.getAll('mattresses').map((v) => v.toString()),
-      notes: form.get('notes')?.toString(),
-      source: form.get('source')?.toString(),
-      preferredTime: form.get('preferredTime')?.toString(),
-      bb_check: form.get('bb_check')?.toString(),
+    if (isFormPost(req)) {
+      const form = await req.formData();
+      return {
+        name: form.get('name')?.toString(),
+        email: form.get('email')?.toString(),
+        phone: form.get('phone')?.toString(),
+        date: form.get('date')?.toString(),
+        timeSlot: form.get('timeSlot')?.toString() ?? form.get('time_slot')?.toString(),
+        mattresses: form.getAll('mattresses').map((v) => v.toString()),
+        notes: form.get('notes')?.toString(),
+        source: form.get('source')?.toString(),
+        preferredTime: form.get('preferredTime')?.toString(),
+        bb_check: form.get('bb_check')?.toString(),
+      };
+    }
+    const body: unknown = await req.json();
+    if (!body || typeof body !== 'object' || Array.isArray(body)) return {};
+    const sent = body as Record<string, unknown>;
+    return {
+      name: text(sent.name),
+      email: text(sent.email),
+      phone: text(sent.phone),
+      date: text(sent.date),
+      timeSlot: text(sent.timeSlot),
+      mattresses: Array.isArray(sent.mattresses)
+        ? sent.mattresses.filter((m): m is string => typeof m === 'string')
+        : undefined,
+      notes: text(sent.notes),
+      source: text(sent.source),
+      preferredTime: text(sent.preferredTime),
+      attribution: sent.attribution,
+      bookingKey: sent.bookingKey,
+      optedOut: sent.optedOut,
+      // The hidden field, filled in any way at all, marks a robot.
+      bb_check: typeof sent.bb_check === 'string' ? sent.bb_check : sent.bb_check ? 'on' : undefined,
     };
+  } catch {
+    return {};
   }
+}
+
+export async function POST(req: NextRequest) {
+  const payload = await readPayload(req);
 
   // Honeypot — bot filled the hidden field. Pretend success, do nothing.
   // The answer carries no event id, and without one the confirmation page
@@ -207,20 +248,48 @@ export async function POST(req: NextRequest) {
     location: elmhurstStore.slug,
   };
 
+  const offer = offerFromSource(record.source);
+  const mode = modeFromSource(record.source);
+
+  // The answer to a saved booking, and what the confirmation page needs to
+  // count it once:
+  // - eventId: the browser's Meta event carries it, so Meta keeps one of the two copies.
+  // - leadSent: the server reports to Google Analytics, so the browser must not.
+  // - match: the customer's contact details as hashes, for the Meta and Google
+  //   tags on that page. Only for a visitor whose booking may be reported at
+  //   all, and for the senior page without Meta's (lib/booking-shapes.ts).
+  const savedAnswer = () => {
+    const match = ctx?.sendable
+      ? matchForOffer(bookingMatch({ email: record.email, phone: record.phone, name: record.name }), offer)
+      : undefined;
+    return NextResponse.json({ ok: true, leadSent, eventId: eid, ...(match ? { match } : {}) });
+  };
+
   let reservationId: number;
   try {
     reservationId = await insertReservation(record);
   } catch (err) {
     if (err instanceof SlotTakenError) {
-      // Taken by this same visitor a moment ago? Then the first press did go
-      // through and only its answer was lost. Tell them they are booked. The
-      // booking was already reported the first time, so nothing is sent again,
-      // and `duplicate` tells the confirmation page to count nothing either.
-      const own = await findOwnRecentBooking(date, timeSlot, normalizedEmail);
-      if (own !== null) {
+      // Taken by this same visitor a moment ago, with the same kind of booking?
+      // Then they are booked, and are told so (lib/booking-report.ts
+      // `whoHoldsSlotWith`). The booking was reported when it was saved, so the
+      // server sends nothing again either way.
+      const holder = await whoHoldsSlot({
+        date,
+        slot: timeSlot,
+        email: normalizedEmail,
+        source: record.source,
+        eid,
+      });
+      if (holder !== 'someone_else') {
         if (isFormPost(req)) {
           return NextResponse.redirect(new URL('/locations/elmhurst?reserve=ok', req.url), 303);
         }
+        // This very form's own booking: its first answer was lost on the way,
+        // so here it is again, and the confirmation page counts the booking.
+        if (holder === 'this_form') return savedAnswer();
+        // Their booking from another form. It was counted then; `duplicate`
+        // tells the confirmation page to count nothing now.
         return NextResponse.json({ ok: true, duplicate: true, eventId: eid, leadSent });
       }
       return NextResponse.json(
@@ -244,8 +313,6 @@ export async function POST(req: NextRequest) {
   // The booking is saved. Reporting it to Google and Meta, and keeping our own
   // record of where it came from, happens after the customer has their answer
   // (lib/booking-events.ts), so a slow Google or Meta never keeps them waiting.
-  const offer = offerFromSource(record.source);
-  const mode = modeFromSource(record.source);
   if (ctx) {
     after(() =>
       reportBooking({
@@ -322,15 +389,5 @@ export async function POST(req: NextRequest) {
     return NextResponse.redirect(new URL('/locations/elmhurst?reserve=ok', req.url), 303);
   }
 
-  // What the confirmation page needs to count this booking once:
-  // - eventId: the browser's Meta event carries it, so Meta keeps one of the two copies.
-  // - leadSent: the server reports to Google Analytics, so the browser must not.
-  // - match: the customer's contact details as hashes, for the Meta and Google
-  //   tags on that page. Only for a visitor whose booking may be reported at all.
-  return NextResponse.json({
-    ok: true,
-    leadSent,
-    eventId: eid,
-    ...(ctx?.sendable ? { match: bookingMatch({ email: record.email, phone: record.phone, name: record.name }) } : {}),
-  });
+  return savedAnswer();
 }

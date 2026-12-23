@@ -1,7 +1,7 @@
 import type { Locator, Page } from '@playwright/test';
 import { bookingMatch } from '../lib/booking-report';
 import { BOOKED_AT_KEY, parseBookingValue } from '../lib/booking-shapes';
-import { addDays, earliestBookingDate } from '../lib/slots';
+import { ALL_SLOTS, addDays, earliestBookingDate, showroomToday } from '../lib/slots';
 import { BOOKING_EVENT_ID_RE, META_PIXEL_ID } from '../lib/tracking-config';
 import { test, expect, watch, names, hydrated, withGpc, LIVE, LOCAL, type Sent } from './helpers';
 
@@ -277,10 +277,13 @@ test.describe('the steps of a booking', () => {
     expect(only(sent, 'cta_click')[0].params).toEqual({ cta: 'pick_my_time', placement: 'offer_where' });
   });
 
-  test('the senior page is named to Google and not to Meta', async ({ page }) => {
+  test('the senior page is named to Google and not to Meta, and its note keeps no Meta hashes', async ({ page }) => {
     const sent = await watch(page);
     await stubAvailability(page);
-    const bodies = await stubReserve(page, saved());
+    await keepHandoff(page);
+    const match = bookingMatch(CUSTOMER);
+    // Even if the server handed over all six hashes, as it does for every other page.
+    const bodies = await stubReserve(page, saved({ match }));
     await page.goto('/senior-booking');
     await hydrated(page);
     const form = page.locator('form[action="/api/reserve"]');
@@ -291,8 +294,19 @@ test.describe('the steps of a booking', () => {
     const eid = `booking-${bodies[0].bookingKey}`;
     await expect.poll(() => counted(sent)).toEqual(['google:generate_lead', 'google:senior_booking', 'meta:Schedule', 'meta:SeniorBooking']);
     expect(only(sent, 'generate_lead')[0].params).toMatchObject({ lead_source: 'senior-booking' });
-    // The Schedule event travels with the customer's hashed contact details, so it does not say "senior".
+    // Meta's Schedule does not say "senior".
     expect(only(sent, 'Schedule')[0].params).toEqual({ booking_type: 'in-person', content_category: 'offer-booking', eventID: eid });
+    // The confirmation page's address and the SeniorBooking event do name the offer, so the note
+    // for that page holds Google's two hashes only: the pixel there is given none.
+    expect(await keptHandoff(page)).toEqual({
+      eid,
+      leadSent: false,
+      mode: 'in-person',
+      offer: 'senior',
+      duplicate: false,
+      match: { gem: match.gem, gph: match.gph },
+      at: expect.any(Number),
+    });
   });
 
   test('/book-a-fitting and /virtual-consultation report under their own names', async ({ page }) => {
@@ -341,7 +355,12 @@ test.describe('the steps of a booking', () => {
     // The home pop-up would open on top of the picker in a slow run. It was dismissed a moment ago.
     await page.addInitScript(() => localStorage.setItem('busby_appt_modal_dismissed', String(Date.now())));
     const sent = await watch(page);
-    await stubAvailability(page);
+    // The second day of the strip has no time left. Every other day is wide open.
+    const fullDay = addDays(showroomToday(), 2);
+    await page.route('**/api/availability*', (route) => {
+      const asked = new URL(route.request().url()).searchParams.get('date');
+      return route.fulfill({ json: { ok: true, booked: asked === fullDay ? [...ALL_SLOTS] : [] } });
+    });
     const bodies = await stubReserve(page, saved());
 
     await page.goto('/');
@@ -352,11 +371,27 @@ test.describe('the steps of a booking', () => {
     const section = page.locator('#quick-book');
     await section.scrollIntoViewIfNeeded();
     const days = section.getByRole('group', { name: 'Day' }).getByRole('button');
-    await expect(days.nth(2)).toBeEnabled();
+    const full = days.filter({ hasText: 'Full' });
+    await expect(full).toHaveCount(1);
     await expect.poll(() => steps(sent)).toEqual(['booking_view']);
 
-    // A day is already chosen for the visitor; that is not a pick of theirs. This one is.
-    await days.nth(2).click();
+    // A day is already chosen for the visitor. Pressing it starts the form, but it is not a pick of theirs.
+    const chosen = section.getByRole('group', { name: 'Day' }).locator('button[aria-pressed="true"]');
+    await expect(chosen).toHaveCount(1);
+    await expect(chosen).not.toContainText('Full');
+    await chosen.click();
+    await expect.poll(() => steps(sent)).toEqual(['booking_view', 'booking_form_start']);
+    // Nor is a day with no time left: it shows, and there is nothing to pick on it.
+    await full.click();
+    await expect(full).toHaveAttribute('aria-pressed', 'true');
+    await expect(section.getByRole('group').nth(1).locator('button:not([disabled])')).toHaveCount(0);
+    await settle(page);
+    expect(steps(sent)).toEqual(['booking_view', 'booking_form_start']);
+
+    // A day with a time open, other than the one showing, is.
+    const open = days.nth(2);
+    await expect(open).toContainText('open');
+    await open.click();
     await section.getByRole('group').nth(1).locator('button:not([disabled])').first().click();
     const form = section.locator('form');
     await form.locator('input[name="name"]').fill(CUSTOMER.name);
@@ -367,7 +402,7 @@ test.describe('the steps of a booking', () => {
 
     expect(steps(sent)).toEqual(['booking_view', 'booking_form_start', 'booking_date_pick', 'booking_slot_pick', 'booking_submit']);
     for (const e of sent.filter((s) => s.name.startsWith('booking_'))) expect(e.params.booking_page).toBe('home_quick_book');
-    expect(bodies[0]).toMatchObject({ source: 'reserve-elmhurst' });
+    expect(bodies[0]).toMatchObject({ source: 'reserve-elmhurst', date: addDays(showroomToday(), 3) });
     expect(bodies[0].bookingKey).toMatch(UUID_RE);
     expect(url.searchParams.get('eid')).toBe(`booking-${bodies[0].bookingKey}`);
     await expect.poll(() => counted(sent)).toEqual(['google:generate_lead', 'meta:Schedule']);
@@ -473,6 +508,46 @@ test.describe('when a booking does not go through', () => {
       'booking_submit',
     ]);
     await expect.poll(() => counted(sent)).toEqual(['google:generate_lead', 'meta:Schedule']);
+  });
+
+  test('an answer lost on the way: the same form sent again is the same booking, and it is counted once', async ({ page }) => {
+    const sent = await watch(page);
+    await stubAvailability(page);
+    // The first answer never arrives. The server did save that booking, and knows the form
+    // by its key, so the second press gets the answer the first one earned
+    // (lib/booking-report.ts `whoHoldsSlotWith`, tested in tests/tracking-booking-sql.spec.ts).
+    const bodies = await stubReserve(page, (body, nth) => (nth === 1 ? { abort: true } : saved()(body)));
+    await page.goto('/sale-booking');
+    await hydrated(page);
+    const form = page.locator('#book form');
+    await fill(form);
+    await submit(form);
+    await expect(form.getByRole('alert')).toContainText('We couldn’t reach the server');
+    expect(counted(sent)).toEqual([]);
+
+    await submit(form);
+    await onConfirmedPage(page);
+    // What makes it the same booking to the server: the same key, day and time.
+    expect(bodies).toHaveLength(2);
+    expect(bodies[1].bookingKey).toBe(bodies[0].bookingKey);
+    expect([bodies[1].date, bodies[1].timeSlot]).toEqual([bodies[0].date, bodies[0].timeSlot]);
+    expect(steps(sent)).toEqual([
+      'booking_view',
+      'booking_form_start',
+      'booking_date_pick',
+      'booking_slot_pick',
+      'booking_submit',
+      'booking_error',
+      'booking_submit',
+    ]);
+    expect(only(sent, 'booking_error')[0].params.error_code).toBe('network');
+
+    // Counted, once: nothing the browser alone reports is lost with the first answer.
+    await expect.poll(() => counted(sent)).toEqual(['google:generate_lead', 'google:sale_booking', 'meta:Schedule', 'meta:SaleBooking']);
+    await page.reload();
+    await hydrated(page);
+    await settle(page);
+    expect(counted(sent)).toHaveLength(4);
   });
 
   test('every other refusal has its own fixed word, and the message shown is never sent', async ({ page }) => {
@@ -589,7 +664,7 @@ test.describe('what the confirmation page will not count', () => {
     expect(count(sent, 'generate_lead')).toBe(0);
   });
 
-  test('a booking the server already had (the same form sent twice)', async ({ page }) => {
+  test('a booking the server says was counted before (the visitor\'s own, made from another form)', async ({ page }) => {
     const sent = await watch(page);
     await stubAvailability(page);
     await keepHandoff(page);
@@ -754,6 +829,45 @@ test.describe('on the live site', () => {
       ['track', 'PageView'],
     ]);
     expect((await googleQueue(page)).filter((entry) => entry[0] === 'event')).toEqual([]);
+  });
+
+  test('after a booking on the senior page the pixel is given no hashed details', async ({ page }) => {
+    await stubAvailability(page);
+    const match = bookingMatch(CUSTOMER);
+    // Whatever the server hands over.
+    const bodies = await stubReserve(page, saved({ match }));
+
+    await page.goto(LIVE + '/senior-booking');
+    await hydrated(page);
+    expect(await page.evaluate(() => window.__bb)).toMatchObject({ live: true, tags: true });
+    const form = page.locator('form[action="/api/reserve"]');
+    await fill(form);
+    await submit(form);
+    const url = await onConfirmedPage(page);
+    const eid = `booking-${bodies[0].bookingKey}`;
+    // This page's address names the offer, and so does the SeniorBooking event below.
+    expect(url.searchParams.get('offer')).toBe('senior');
+
+    // So the pixel here starts plain, exactly as on any other page, and Schedule goes under a neutral name.
+    await expect.poll(async () => (await metaQueue(page))?.length).toBe(5);
+    const queued = await metaQueue(page);
+    expect(queued).toEqual([
+      ['set', 'autoConfig', false, META_PIXEL_ID],
+      ['init', META_PIXEL_ID],
+      ['track', 'PageView'],
+      ['track', 'Schedule', { booking_type: 'in-person', content_category: 'offer-booking' }, { eventID: eid }],
+      ['trackCustom', 'SeniorBooking', { booking_type: 'in-person' }],
+    ]);
+    // Not one hash anywhere in what Meta is given on this page.
+    expect(JSON.stringify(queued)).not.toMatch(/[0-9a-f]{64}/);
+    for (const hash of Object.values(match)) expect(JSON.stringify(queued)).not.toContain(hash);
+
+    // Google Analytics gets no contact details at all, and keeps the page's real name.
+    const events = (await googleQueue(page)).filter((entry) => entry[0] === 'event' || entry[0] === 'set');
+    expect(events).toEqual([
+      ['event', 'generate_lead', { lead_source: 'senior-booking', booking_type: 'in-person', transaction_id: eid }],
+      ['event', 'senior_booking', { booking_type: 'in-person' }],
+    ]);
   });
 });
 

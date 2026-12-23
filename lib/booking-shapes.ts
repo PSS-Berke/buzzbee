@@ -1,4 +1,5 @@
 import { BOOKING_OFFERS, type BookingOffer, type ConsultMode } from './consult';
+import { SITE_URL } from './site';
 import { BOOKING_EVENT_ID_RE, GOOGLE_ADS_ID, HASH_RE, type BookingSurface, type UserMatch } from './tracking-config';
 
 /**
@@ -72,12 +73,32 @@ export function leadParams(eid: string, b: BookingFacts): Record<string, string 
   };
 }
 
-/**
- * The senior page is for guests 65 and older. Meta receives a booking next to
- * the customer's hashed email and phone, and must not be told their age with
- * it. So that page's bookings go to Meta under a name that says nothing.
- * Google Analytics, which gets no contact details, keeps the real name.
- */
+// ── The senior page and Meta ────────────────────────────────────────────────
+//
+// /senior-booking is for guests 65 and older. Nothing sent to Meta may carry
+// both the customer's hashed email, phone and name and a word that gives their
+// age away. For a booking made on that page, three things keep the two apart:
+//
+// - `scheduleData`: Meta's `Schedule` goes under a category that says nothing,
+//   from the pixel and from the server alike.
+// - `metaPageAddress`: the server's copy is the one sent with the hashed
+//   details, so it gives the site's front page as its address, not the page.
+// - `matchForOffer`: the pixel on the confirmation page is not handed the
+//   hashed details. That page's address says `offer=senior`, the page before it
+//   was /senior-booking, and the pixel's own `SeniorBooking` event names the
+//   offer, so there the pixel runs as it does on any other page: with none.
+//
+// What this does not do. The pixel still loads on /senior-booking and on that
+// confirmation page, and its events carry Meta's own cookie, as on every page.
+// The server's copy carries the same cookie and the same booking id. So Meta
+// can still tie the page to the person if it joins the two; only taking the
+// pixel off the senior page would stop that, and that is the owner's choice.
+//
+// Google is a separate matter. Google Analytics gets no contact details and
+// keeps the page's real name. The Google Ads conversion, when one is set up,
+// does send the hashed email and phone from the confirmation page, senior
+// bookings included.
+
 const META_NEUTRAL_CATEGORY = 'offer-booking';
 
 /** What goes with Meta's `Schedule`, from the pixel and from the server alike. */
@@ -88,6 +109,41 @@ export function scheduleData(b: BookingFacts): Record<string, string | number> {
     ...(category ? { content_category: category } : {}),
     ...valueFields(b.value),
   };
+}
+
+/**
+ * The page address the server gives Meta with a booking. It is the page the
+ * booking was made on (`pageUrl`: where the site is and the path, no query
+ * string), except for the senior page, which is given as the site's front page.
+ * The page is recognised by the booking's offer and by the address itself, so
+ * neither can let it through alone.
+ */
+export function metaPageAddress(pageUrl: string, offer?: BookingOffer): string {
+  let page: URL | undefined;
+  try {
+    page = new URL(pageUrl);
+  } catch {
+    /* not an address we can read: decided below */
+  }
+  const path = page?.pathname.replace(/\/+$/, '').toLowerCase();
+  if (offer !== 'senior' && path !== BOOKING_OFFERS.senior.path) return pageUrl;
+  return page ? page.origin : SITE_URL;
+}
+
+/**
+ * The hashed contact details the confirmation page may be handed for a booking
+ * made on this page. For the senior page, Google's two only (`gem`, `gph`):
+ * Meta's four are left out, so the pixel there starts without them. Undefined
+ * when nothing is left.
+ */
+export function matchForOffer(match: UserMatch | undefined, offer: string | undefined): UserMatch | undefined {
+  if (!match) return undefined;
+  if (offer !== 'senior') return match;
+  const kept: UserMatch = {
+    ...(match.gem ? { gem: match.gem } : {}),
+    ...(match.gph ? { gph: match.gph } : {}),
+  };
+  return Object.keys(kept).length ? kept : undefined;
 }
 
 // ── Google Ads ──────────────────────────────────────────────────────────────

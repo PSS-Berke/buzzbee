@@ -1,18 +1,22 @@
 import type { Touch } from '../lib/attribution';
-import { OWN_BOOKING_MINUTES, findOwnRecentBooking } from '../lib/booking-queries';
+import { OWN_BOOKING_MINUTES, findOwnRecentBooking, savedBookingEventId } from '../lib/booking-queries';
 import {
   bookingMatch,
   reportBookingWith,
   skipReason,
+  whoHoldsSlotWith,
   withBrowserOptOut,
   type BookingReportDeps,
   type BookingReportInput,
+  type SlotLookups,
 } from '../lib/booking-report';
 import {
   adsConversion,
   bookingErrorCode,
   bookingIdFromKey,
   leadParams,
+  matchForOffer,
+  metaPageAddress,
   parseBookingValue,
   scheduleData,
 } from '../lib/booking-shapes';
@@ -20,7 +24,7 @@ import { BOOKING_OFFERS, KNOWN_SOURCES, knownSource, offerFromSource, type Booki
 import type { TrackingContextInput } from '../lib/marketing-db';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import { googleContact, metaContact } from '../lib/order-events';
-import { contextFrom, type RequestFacts } from '../lib/request-shapes';
+import { contextFrom, contextRowFrom, type RequestFacts } from '../lib/request-shapes';
 import type { SendKey, SendResult } from '../lib/send-once';
 import type { GaEventInput, MetaEventInput } from '../lib/server-event-shapes';
 import { syntheticClientId } from '../lib/server-event-shapes';
@@ -31,13 +35,14 @@ import { makeTestDb, type TestDb } from './pg';
 /**
  * The server side of booking tracking, without a browser.
  *
- * - The one database question the booking route asks (lib/booking-queries.ts),
- *   run against a real Postgres inside the test.
+ * - The two database questions the booking route asks when a time slot is
+ *   already held (lib/booking-queries.ts), and what it answers from them
+ *   (lib/booking-report.ts), run against a real Postgres inside the test.
  * - What is sent to Google and Meta for a saved booking, and for whom nothing
  *   is (lib/booking-report.ts), with stand-ins for the senders: nothing here
  *   can reach either of them.
  * - The hashing of a customer's contact details, against values worked out by hand.
- * - The real /api/reserve, for the two answers it can give without a database.
+ * - The real /api/reserve, for the answers it can give without a database.
  *
  * Run with: npm run build && npm run test:tracking
  */
@@ -57,10 +62,10 @@ test.describe('a second press of the same booking', () => {
   });
 
   /** Save a booking the way lib/db.ts does, and move its creation back by `minutesAgo`. */
-  async function book(date: string, slot: string, email: string, minutesAgo = 0): Promise<number> {
+  async function book(date: string, slot: string, email: string, minutesAgo = 0, source = 'reserve-elmhurst'): Promise<number> {
     const rows = await db.q<{ id: string }>`
       insert into reservations (name, email, phone, preferred_date, time_slot, mattresses, notes, source, location)
-      values (${'Avery Chen'}, ${email}, ${'+16305550142'}, ${date}, ${slot}, ${[]}, ${null}, ${'reserve-elmhurst'}, ${'elmhurst'})
+      values (${'Avery Chen'}, ${email}, ${'+16305550142'}, ${date}, ${slot}, ${[]}, ${null}, ${source}, ${'elmhurst'})
       returning id
     `;
     const id = Number(rows[0].id);
@@ -68,20 +73,31 @@ test.describe('a second press of the same booking', () => {
     return id;
   }
 
+  /** The two lookups, on the test database. */
+  const lookups = (): SlotLookups => ({
+    findOwn: (date, slot, email) => findOwnRecentBooking(db.q, date, slot, email),
+    savedEventId: (reservationId) => savedBookingEventId(db.q, reservationId),
+  });
+  /** Our own record of a booking, saved the way the route saves it, under the id of the form that made it. */
+  const remember = (reservationId: number, eid: string | undefined) =>
+    insertContext(db.q, contextRowFrom('booking', String(reservationId), contextFrom(facts()), { eventId: eid }));
+  /** A booking id of its own for each form in these tests: one id belongs to one booking. */
+  const formId = (n: number) => `booking-00000000-0000-4000-8000-${String(n).padStart(12, '0')}`;
+
   test('finds the visitor\'s own booking of that slot, made a moment ago', async () => {
     expect(await findOwnRecentBooking(db.q, '2027-01-12', '10:00', 'avery.chen@gmail.com')).toBeNull();
 
     const id = await book('2027-01-12', '10:00', 'avery.chen@gmail.com');
     const found = await findOwnRecentBooking(db.q, '2027-01-12', '10:00', 'avery.chen@gmail.com');
-    // A number, not the text the driver gives back for a bigserial.
-    expect(found).toBe(id);
-    expect(typeof found).toBe('number');
+    // With the page it was made on, and its number as a number, not the text the driver gives back for a bigserial.
+    expect(found).toEqual({ id, source: 'reserve-elmhurst' });
+    expect(typeof found?.id).toBe('number');
   });
 
   test('the address is matched whatever its capitals or stray spaces', async () => {
     const id = await book('2027-01-12', '10:30', 'Avery.Chen@Gmail.com');
-    expect(await findOwnRecentBooking(db.q, '2027-01-12', '10:30', 'avery.chen@gmail.com')).toBe(id);
-    expect(await findOwnRecentBooking(db.q, '2027-01-12', '10:30', '  AVERY.CHEN@GMAIL.COM ')).toBe(id);
+    expect((await findOwnRecentBooking(db.q, '2027-01-12', '10:30', 'avery.chen@gmail.com'))?.id).toBe(id);
+    expect((await findOwnRecentBooking(db.q, '2027-01-12', '10:30', '  AVERY.CHEN@GMAIL.COM '))?.id).toBe(id);
   });
 
   test('somebody else\'s booking of the slot is still "taken"', async () => {
@@ -99,7 +115,7 @@ test.describe('a second press of the same booking', () => {
     expect(OWN_BOOKING_MINUTES).toBe(30);
     const recent = await book('2027-01-15', '09:00', 'avery.chen@gmail.com', 29);
     await book('2027-01-15', '09:30', 'avery.chen@gmail.com', 31);
-    expect(await findOwnRecentBooking(db.q, '2027-01-15', '09:00', 'avery.chen@gmail.com')).toBe(recent);
+    expect((await findOwnRecentBooking(db.q, '2027-01-15', '09:00', 'avery.chen@gmail.com'))?.id).toBe(recent);
     expect(await findOwnRecentBooking(db.q, '2027-01-15', '09:30', 'avery.chen@gmail.com')).toBeNull();
   });
 
@@ -108,7 +124,70 @@ test.describe('a second press of the same booking', () => {
     expect(await findOwnRecentBooking(db.q, '2027-01-16', '09:00', "x' or '1'='1")).toBeNull();
     expect(await findOwnRecentBooking(db.q, '2027-01-16', "09:00' or '1'='1", 'avery.chen@gmail.com')).toBeNull();
     // The table is still there and the real booking is still found.
-    expect(await findOwnRecentBooking(db.q, '2027-01-16', '09:00', 'avery.chen@gmail.com')).toBe(id);
+    expect((await findOwnRecentBooking(db.q, '2027-01-16', '09:00', 'avery.chen@gmail.com'))?.id).toBe(id);
+  });
+
+  test('which form made a saved booking is read from our own record of it', async () => {
+    const id = await book('2027-01-18', '09:00', 'avery.chen@gmail.com');
+    // No record yet: it is saved a moment after the booking itself.
+    expect(await savedBookingEventId(db.q, id)).toBeNull();
+    expect(formId(1)).toMatch(BOOKING_EVENT_ID_RE);
+    expect(await remember(id, formId(1))).toBe(true);
+    expect(await savedBookingEventId(db.q, id)).toBe(formId(1));
+
+    // A record kept without an id says nothing about the form.
+    const other = await book('2027-01-18', '09:30', 'avery.chen@gmail.com');
+    await remember(other, undefined);
+    expect(await savedBookingEventId(db.q, other)).toBeNull();
+    // An order or a signup with the same number is not this booking.
+    await insertContext(db.q, contextRowFrom('signup', '987654', contextFrom(facts()), { eventId: formId(2) }));
+    expect(await savedBookingEventId(db.q, 987654)).toBeNull();
+  });
+
+  test('a second press of the very same form gets the first answer again; any other is a duplicate or "taken"', async () => {
+    const ask = { date: '2027-01-19', slot: '10:00', email: 'avery.chen@gmail.com', source: 'sale-booking', eid: formId(3) };
+    // Nobody holds the slot's booking under this address: it is simply taken.
+    expect(await whoHoldsSlotWith(lookups(), ask)).toBe('someone_else');
+
+    const id = await book(ask.date, ask.slot, ask.email, 0, 'sale-booking');
+    // Their own booking, but our record of it is not saved yet: they are booked, nothing is counted again.
+    expect(await whoHoldsSlotWith(lookups(), ask)).toBe('this_visitor');
+
+    await remember(id, ask.eid);
+    // The same form (the same key, so the same id) pressed again: its lost answer is given again.
+    expect(await whoHoldsSlotWith(lookups(), ask)).toBe('this_form');
+    // The same visitor on a fresh form (a reload, another tab): booked, and not counted twice.
+    expect(await whoHoldsSlotWith(lookups(), { ...ask, eid: formId(4) })).toBe('this_visitor');
+    // Somebody else asking for that slot learns nothing but "taken".
+    expect(await whoHoldsSlotWith(lookups(), { ...ask, email: 'someone.else@example.com' })).toBe('someone_else');
+  });
+
+  test('the visitor\'s own booking of another kind does not make this one "booked"', async () => {
+    // A showroom visit is booked. The same slot asked for as a video call was never made: no meeting, no email.
+    const id = await book('2027-01-20', '10:00', 'avery.chen@gmail.com', 0, 'reserve-elmhurst');
+    const ask = { date: '2027-01-20', slot: '10:00', email: 'avery.chen@gmail.com', eid: formId(5) };
+    await remember(id, ask.eid);
+    expect(await whoHoldsSlotWith(lookups(), { ...ask, source: 'reserve-virtual' })).toBe('someone_else');
+    // Nor does a plain visit stand in for one booked with the senior discount.
+    expect(await whoHoldsSlotWith(lookups(), { ...ask, source: 'senior-booking' })).toBe('someone_else');
+    expect(await whoHoldsSlotWith(lookups(), { ...ask, source: 'reserve-elmhurst' })).toBe('this_form');
+  });
+
+  test('a lookup that fails is read the careful way round, and nothing is thrown', async () => {
+    const id = await book('2027-01-21', '10:00', 'avery.chen@gmail.com');
+    const ask = { date: '2027-01-21', slot: '10:00', email: 'avery.chen@gmail.com', source: 'reserve-elmhurst', eid: formId(6) };
+    await remember(id, ask.eid);
+    const down = async () => {
+      throw new Error('database down');
+    };
+    // Cannot find their booking: the slot is taken, as it always was.
+    expect(await whoHoldsSlotWith({ ...lookups(), findOwn: down }, ask)).toBe('someone_else');
+    // Cannot tell which form made it: they are booked, and nothing is counted.
+    expect(await whoHoldsSlotWith({ ...lookups(), savedEventId: down }, ask)).toBe('this_visitor');
+    let asked = 0;
+    await whoHoldsSlotWith({ findOwn: async () => null, savedEventId: async () => (asked++, ask.eid) }, ask);
+    // The second question is only asked once the first has found their booking.
+    expect(asked).toBe(0);
   });
 
   test('the row a booking leaves behind is saved and read back as built', async () => {
@@ -286,12 +365,35 @@ test.describe('reporting a saved booking', () => {
     expect(seen.rows[0].value_cents).toBe(14950);
   });
 
-  test('the senior page is named to Google Analytics and not to Meta', async () => {
+  test('the senior page is named to Google Analytics, and nothing sent to Meta with the hashed details names it', async () => {
     const seen = newSeen();
-    await reportBookingWith(deps({}, seen), booking({ offer: 'senior' }));
+    // Booked on the senior page itself, as a real one is: that address is what the server sees.
+    const ctx = contextFrom(facts({ referer: 'https://www.mybusby.com/senior-booking?fbclid=IwAR-test' }));
+    expect(ctx.pageUrl).toBe('https://www.mybusby.com/senior-booking');
+    await reportBookingWith(deps({}, seen), booking({ ctx, offer: 'senior' }));
+
     expect(seen.ga[0].events[0].params.lead_source).toBe('senior-booking');
-    expect(seen.meta[0].customData).toEqual({ booking_type: 'in-person', content_category: 'offer-booking' });
+    // Meta's copy carries the customer's hashed details, so it gives the front page as its address and a plain category.
+    expect(seen.meta).toEqual([
+      {
+        name: 'Schedule',
+        eventId: EID,
+        sourceUrl: 'https://www.mybusby.com',
+        visitor: ctx.meta,
+        contact: metaContact(CUSTOMER),
+        customData: { booking_type: 'in-person', content_category: 'offer-booking' },
+      },
+    ]);
+    expect(Object.keys(seen.meta[0].contact ?? {}).sort()).toEqual(['em', 'fn', 'ln', 'ph']);
     expect(JSON.stringify(seen.meta)).not.toMatch(/senior/i);
+    // Our own record is not sent anywhere, and keeps the real page.
+    expect(seen.rows[0].page).toBe('/senior-booking');
+
+    // A request from that page is treated the same even if its source was lost on the way.
+    const lost = newSeen();
+    await reportBookingWith(deps({}, lost), booking({ ctx }));
+    expect(lost.meta[0].sourceUrl).toBe('https://www.mybusby.com');
+    expect(JSON.stringify(lost.meta)).not.toMatch(/senior/i);
   });
 
   test('a video booking from no ad page carries no page name', async () => {
@@ -354,7 +456,7 @@ test.describe('reporting a saved booking', () => {
     });
   }
 
-  test('off the live site nothing is sent and nothing is logged as skipped', async () => {
+  test('off the live site nothing is saved, nothing is sent and nothing is logged as skipped', async () => {
     const cases: Array<Partial<RequestFacts>> = [
       { production: false },
       { production: false, host: 'localhost:3000' },
@@ -365,8 +467,12 @@ test.describe('reporting a saved booking', () => {
     ];
     for (const over of cases) {
       const seen = newSeen();
-      await reportBookingWith(deps({}, seen), booking({ ctx: contextFrom(facts(over)) }));
+      const ctx = contextFrom(facts(over));
+      expect(ctx.live, JSON.stringify(over)).toBe(false);
+      await reportBookingWith(deps({}, seen), booking({ ctx }));
       expect([seen.claims, seen.ga, seen.meta, seen.skips], JSON.stringify(over)).toEqual([[], [], [], []]);
+      // Nor is our own record kept: it would later be read as a customer's booking.
+      expect(seen.rows, JSON.stringify(over)).toEqual([]);
     }
   });
 
@@ -459,6 +565,43 @@ test.describe('what a booking is called', () => {
   test('Meta is told every ad page by name except the senior one', () => {
     expect(scheduleData({ mode: 'in-person', offer: 'sale' })).toEqual({ booking_type: 'in-person', content_category: 'sale-booking' });
     expect(scheduleData({ mode: 'in-person', offer: 'senior' })).toEqual({ booking_type: 'in-person', content_category: 'offer-booking' });
+  });
+
+  test('the page address given to Meta is the page itself, except for the senior page', () => {
+    const site = 'https://www.mybusby.com';
+    expect(metaPageAddress(`${site}/sale-booking`, 'sale')).toBe(`${site}/sale-booking`);
+    expect(metaPageAddress(`${site}/appointment`)).toBe(`${site}/appointment`);
+    expect(metaPageAddress(site)).toBe(site);
+    // By the booking's offer, wherever the request says it came from.
+    expect(metaPageAddress(`${site}/senior-booking`, 'senior')).toBe(site);
+    expect(metaPageAddress(`${site}/appointment`, 'senior')).toBe(site);
+    expect(metaPageAddress(site, 'senior')).toBe(site);
+    // And by the address, whatever the booking's offer.
+    for (const page of ['/senior-booking', '/senior-booking/', '/Senior-Booking']) {
+      expect(metaPageAddress(`${site}${page}`), page).toBe(site);
+      expect(metaPageAddress(`${site}${page}`, 'sale'), page).toBe(site);
+    }
+    // A preview keeps its own address, without the page.
+    expect(metaPageAddress('https://busby-abc.vercel.app/senior-booking', 'senior')).toBe('https://busby-abc.vercel.app');
+    // Something that is not an address at all still never comes back for the senior page.
+    expect(metaPageAddress('senior-booking', 'senior')).toMatch(/^https?:\/\/[^/]+$/);
+    expect(metaPageAddress('not an address', 'sale')).toBe('not an address');
+  });
+
+  test('the confirmation page is handed no Meta hashes after a booking on the senior page', () => {
+    const match = bookingMatch(CUSTOMER);
+    expect(Object.keys(match).sort()).toEqual(['em', 'fn', 'gem', 'gph', 'ln', 'ph']);
+    // Every other page: all of them, untouched.
+    for (const offer of [undefined, 'sale', 'local', 'studio-go', 'sleep-tips', 'made-up']) {
+      expect(matchForOffer(match, offer), String(offer)).toBe(match);
+    }
+    // The senior page: Google's two only.
+    expect(matchForOffer(match, 'senior')).toEqual({ gem: match.gem, gph: match.gph });
+    expect(matchForOffer({ em: match.em, fn: match.fn, gph: match.gph }, 'senior')).toEqual({ gph: match.gph });
+    // Nothing left is nothing at all, not an empty set.
+    expect(matchForOffer({ em: match.em, ph: match.ph, fn: match.fn, ln: match.ln }, 'senior')).toBeUndefined();
+    expect(matchForOffer(undefined, 'senior')).toBeUndefined();
+    expect(matchForOffer(undefined, 'sale')).toBeUndefined();
   });
 
   test('the booking value is a plain positive amount under 100000, or nothing', () => {
@@ -633,6 +776,59 @@ test.describe('/api/reserve itself', () => {
       const res = await post(request, { ...data, bookingKey: '3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b' });
       expect(res.status(), error).toBe(400);
       expect(await res.json()).toEqual({ ok: false, error });
+    }
+  });
+
+  test('a request that is not a form at all is refused, not answered with a server error', async ({ request }) => {
+    const json = { 'content-type': 'application/json' };
+    const bodies = ['null', '[]', '"booking"', '42', '{"name":', ''];
+    for (const data of bodies) {
+      const res = await request.post(`${LOCAL}/api/reserve`, { data, headers: json, failOnStatusCode: false });
+      expect(res.status(), data).toBe(400);
+      expect(await res.json(), data).toEqual({ ok: false, error: 'Name and a valid email are required.' });
+    }
+    // Fields of the wrong kind count as left out.
+    const cases: Array<[Record<string, unknown>, string]> = [
+      [{ name: 42, email: 'avery.chen@gmail.com' }, 'Name and a valid email are required.'],
+      [{ name: 'Avery Chen', email: { a: 1 } }, 'Name and a valid email are required.'],
+      [{ name: 'Avery Chen', email: 'avery.chen@gmail.com', phone: 6305550142 }, 'Please enter a valid 10-digit US phone number.'],
+      [{ name: 'Avery Chen', email: 'avery.chen@gmail.com', phone: '6305550142', date: 20270112 }, 'Please choose a valid date.'],
+    ];
+    for (const [data, error] of cases) {
+      const res = await post(request, data);
+      expect(res.status(), error).toBe(400);
+      expect(await res.json()).toEqual({ ok: false, error });
+    }
+    // The hidden field marks a robot however it is filled in.
+    const robot = await post(request, { name: 'Bot', email: 'bot@example.com', bb_check: true });
+    expect(robot.status()).toBe(200);
+    expect(await robot.json()).toEqual({ ok: true });
+  });
+
+  test('a plain form post (no JavaScript) is read, and sent back to the page it belongs to', async ({ request }) => {
+    // Never followed: only the answer itself is read (tests/helpers.ts).
+    const form = (fields: Record<string, string>) =>
+      request.post(`${LOCAL}/api/reserve`, { form: fields, maxRedirects: 0, failOnStatusCode: false });
+    const sentTo = (res: import('@playwright/test').APIResponse) => {
+      const to = new URL(res.headers().location ?? '', LOCAL);
+      return to.pathname + to.search;
+    };
+
+    // A robot that fills the hidden field: the same "ok" page as anyone, and nothing is saved.
+    const robot = await form({ name: 'Bot', email: 'bot@example.com', phone: '6305550142', bb_check: 'on' });
+    expect(robot.status()).toBe(303);
+    expect(sentTo(robot)).toBe('/locations/elmhurst?reserve=ok');
+
+    // An incomplete form goes back with the error flag. It used to end in a server error.
+    const incomplete: Array<Record<string, string>> = [
+      { name: '', email: 'avery.chen@gmail.com' },
+      { name: 'Avery Chen', email: 'avery.chen@gmail.com', phone: '12345' },
+      { name: 'Avery Chen', email: 'avery.chen@gmail.com', phone: '6305550142', date: '2026-13-45' },
+    ];
+    for (const fields of incomplete) {
+      const res = await form(fields);
+      expect(res.status(), JSON.stringify(fields)).toBe(303);
+      expect(sentTo(res), JSON.stringify(fields)).toBe('/locations/elmhurst?reserve=error');
     }
   });
 });

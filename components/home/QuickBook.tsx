@@ -290,7 +290,13 @@ function Picker() {
                 aria-pressed={selected}
                 aria-label={`${long}, ${note === '…' ? 'loading' : note}`}
                 onClick={() => {
-                  funnel.datePicked(d);
+                  // Any press means the visitor has started. It is reported as
+                  // picking a day only when it is one: a day with a time still
+                  // open, and not the day already showing. A press on a full or
+                  // closed day still shows that day, so the visitor sees why
+                  // there is nothing to pick.
+                  funnel.start();
+                  if (open > 0 && !selected) funnel.datePicked(d);
                   setDate(d);
                   setSlot('');
                 }}

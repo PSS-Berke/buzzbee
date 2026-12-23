@@ -1,5 +1,5 @@
 import { readAttribution, type Attribution } from './attribution';
-import { bookingErrorCode, type BookingErrorCode } from './booking-shapes';
+import { bookingErrorCode, matchForOffer, type BookingErrorCode } from './booking-shapes';
 import type { BookingOffer, ConsultMode } from './consult';
 import { trackBookingStep } from './events';
 import { writeBookingHandoff } from './handoff';
@@ -46,7 +46,10 @@ export interface BookedReply {
   eventId?: string;
   /** The server reports this booking to Google Analytics, so the browser must not. */
   leadSent: boolean;
-  /** The server already had this booking: the same form was sent twice. */
+  /**
+   * The visitor already holds this time, booked from another form (a reloaded
+   * page, another tab), and that booking was counted then. Nothing is counted now.
+   */
   duplicate: boolean;
   /** The customer's contact details as hashes, for the tags on the confirmation page. */
   match?: UserMatch;
@@ -66,7 +69,9 @@ function isRecord(v: unknown): v is Record<string, unknown> {
 /**
  * Send one booking. `bookingKey` is the form's own random key: the same form
  * sent again carries the same key, and the server then knows it is the same
- * booking. Where the visitor came from is added here. Never throws.
+ * booking. If the first answer was lost on the way, the second press gets the
+ * answer the first one earned. Where the visitor came from is added here.
+ * Never throws.
  */
 export async function sendBooking(bookingKey: string, fields: Record<string, unknown>): Promise<BookingOutcome> {
   let res: Response;
@@ -138,9 +143,12 @@ export function openConfirmation(
   if (booking.offer) params.set('offer', booking.offer);
   if (reply.eventId) {
     // The hashes are only ever used by the tags. For a visitor with no tags
-    // (opted out, or staff) they are not kept at all.
+    // (opted out, or staff) they are not kept at all. For a booking made on
+    // the senior page Meta's are not kept either, whatever the server sent:
+    // the pixel on the confirmation page must start without them
+    // (lib/booking-shapes.ts `matchForOffer`).
     const state = bbState();
-    const match = state.optedOut || state.internal ? undefined : reply.match;
+    const match = state.optedOut || state.internal ? undefined : matchForOffer(reply.match, booking.offer);
     writeBookingHandoff({
       eid: reply.eventId,
       leadSent: reply.leadSent,
