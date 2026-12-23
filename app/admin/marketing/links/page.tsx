@@ -1,5 +1,6 @@
 import { Archive, Download, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
 import sitemap from '@/app/sitemap';
+import { requireAdminPage } from '@/lib/admin-auth';
 import { NOT_LISTED, isListedPage, linkPages } from '@/lib/link-pages';
 import type { ShortLinkWithClicks } from '@/lib/link-queries';
 import { SAMPLE_LINKS } from '@/lib/link-samples';
@@ -211,6 +212,7 @@ export default async function MarketingLinksPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
+  await requireAdminPage();
   const params = await searchParams;
   const demo = sampleMode(params.demo);
   // Only a word this page knows. Looked up plainly, "constructor" would find something every object has.

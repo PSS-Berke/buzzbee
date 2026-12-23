@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { requireAdminPage } from '@/lib/admin-auth';
 import { listReservations, listSubscribes, listWebOrders, summarizeShopByChannel } from '@/lib/db';
 import { formatSlot } from '@/lib/slots';
 import { formatPhone } from '@/lib/submissions';
@@ -65,6 +66,7 @@ function orNull<T>(what: string, read: Promise<T>): Promise<T | null> {
 }
 
 export default async function AdminPage() {
+  await requireAdminPage();
   const [subs, reservs, orders, channels] = await Promise.all([
     orNull('subscribes', listSubscribes(200)),
     orNull('reservations', listReservations(200)),

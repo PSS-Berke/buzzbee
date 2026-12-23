@@ -1,4 +1,5 @@
 import { adPlatformLabel, isOtherPlatform } from '@/lib/ad-platforms';
+import { requireAdminPage } from '@/lib/admin-auth';
 import { SAMPLE_SPEND_COVERAGE, SAMPLE_SPEND_MONTHS, SAMPLE_UNMATCHED_SPEND } from '@/lib/link-samples';
 import { reportDay } from '@/lib/link-shapes';
 import { sampleMode } from '@/lib/sample-mode';
@@ -98,6 +99,7 @@ export default async function MarketingSpendPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
+  await requireAdminPage();
   const demo = sampleMode((await searchParams).demo);
   const today = reportDay();
   const monthsFrom = monthsBefore(today, MONTHS_SHOWN - 1);

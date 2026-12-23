@@ -5,6 +5,10 @@ const nextConfig: NextConfig = {
   turbopack: {
     root: process.cwd(),
   },
+  // Left on, `npm run dev` writes instructions for AI coding tools into the
+  // project (AGENTS.md), and the next commit of everything would carry them along.
+  agentRules: false,
+  experimental: { agentUpgrade: false },
   async headers() {
     return [
       {
