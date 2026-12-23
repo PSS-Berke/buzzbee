@@ -4,6 +4,7 @@ import Image from 'next/image';
 import { Quote, BookOpen, Search, Compass, ArrowRight } from 'lucide-react';
 import { SITE_URL } from '@/lib/site';
 import EmailCaptureForm from '@/components/forms/EmailCaptureForm';
+import PrivacyChoices from '@/components/privacy/PrivacyChoices';
 import LpViewTracker from './LpViewTracker';
 
 export const metadata: Metadata = {
@@ -288,6 +289,9 @@ export default function SleepGuidePage() {
           <p>© {new Date().getFullYear()} Busby. All rights reserved.</p>
           <div className="flex flex-wrap items-center justify-center gap-x-6 gap-y-2">
             <Link href="/privacy-policy" className="hover:text-gold transition-colors">Privacy</Link>
+            <span className="hover:text-gold transition-colors">
+              <PrivacyChoices variant="link" />
+            </span>
             <Link href="/terms" className="hover:text-gold transition-colors">Terms</Link>
             <a href="mailto:support@mybusby.com" className="hover:text-gold transition-colors">
               support@mybusby.com

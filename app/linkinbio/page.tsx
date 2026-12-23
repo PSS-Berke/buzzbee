@@ -3,6 +3,7 @@ import Image from 'next/image';
 import { CalendarCheck, MapPin, Globe, Gift, Star, Phone, Instagram } from 'lucide-react';
 import { elmhurstStore, formatAddress } from '@/data/store';
 import { getGiveawayStatus, formatDay } from '@/data/giveaways';
+import PrivacyChoices from '@/components/privacy/PrivacyChoices';
 
 export const metadata: Metadata = {
   title: 'Busby Mattress | Links',
@@ -85,6 +86,7 @@ export default function LinksPage() {
           >
             <Instagram className="h-5 w-5" aria-hidden="true" />
           </a>
+          <PrivacyChoices variant="link" />
         </footer>
       </div>
     </div>

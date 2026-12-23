@@ -1,25 +1,176 @@
 'use client';
 
-import { useEffect } from 'react';
-import { ensureArrival } from '@/lib/tracker';
+import dynamic from 'next/dynamic';
+import { usePathname } from 'next/navigation';
+import { useEffect, useSyncExternalStore } from 'react';
+import { trackContactClick, trackCta, trackDirections, trackSocialClick, trackVideo } from '@/lib/events';
+import { refreshOptOut } from '@/lib/privacy';
+import { debugOn, ensureArrival, subscribeDebug } from '@/lib/tracker';
+import { CONTACT_TARGETS, SOCIAL_HOSTS } from '@/lib/tracking-config';
 
 /**
  * The site-wide listener for what visitors do.
  *
- * What this component will do (Step B1 fills it in): remember where the visitor
- * came from, then watch for the clicks worth counting anywhere on the site
- * (phone, text and email links, directions, social links, marked buttons,
- * videos) and report each through lib/events.ts, so pages need no tracking code
- * of their own. It also renews the opt-out cookie once a day and shows the
- * on-page event list when that is switched on.
+ * It remembers where the visitor came from, then watches for the clicks worth
+ * counting anywhere on the site (phone, text and email links, directions, social
+ * links, marked buttons, videos) and reports each through lib/events.ts. Most of
+ * those links sit in pages that have no code of their own, and this way they
+ * need none. It also renews the opt-out cookie once a day and shows the on-page
+ * event list when that is switched on.
  *
- * Step A (foundation): it does what AttributionCapture does today, remember
- * where the visitor came from on every full page load, and nothing else. It is
- * not in the layout yet; Step B1 puts it there in place of AttributionCapture.
+ * What it looks at is deliberately narrow. It reads where a link goes, never
+ * what it says: not the text, not a label, not a tooltip, not a form field, not
+ * the part of an address after the "?". A phone number or mailbox is looked up
+ * in our own short list and reported by its name there ("showroom"), or as
+ * "other". The number, the address and the link itself are never sent.
+ *
+ * How a page takes part, with attributes only:
+ *   data-track="name"        count clicks on this element as the button "name"
+ *   data-track-zone="name"   say where on the page everything inside sits
+ *   data-track-off           count nothing inside
+ *   data-video-id="name"     count this video's first play and first full watch
  */
+
+// Loaded only when someone asks for it with ?bb_debug=1, so customers never download it.
+const TrackingDebug = dynamic(() => import('./TrackingDebug'), { ssr: false });
+
+/**
+ * Staff pages are never watched: they show customers' own phone numbers and
+ * emails as links. Asked at the moment of each click, because moving between
+ * pages does not start this component again.
+ */
+function onStaffPage(): boolean {
+  const path = window.location.pathname;
+  return path === '/admin' || path.startsWith('/admin/');
+}
+
+/** Where on the page an element sits: the zone a page gave it, else the part of the page it is in. */
+function placementOf(el: Element): string {
+  const zone = el.closest('[data-track-zone]')?.getAttribute('data-track-zone');
+  if (zone) return zone;
+  const part = el.closest('header, footer, main')?.tagName.toLowerCase();
+  return part ?? 'other';
+}
+
+function lookUp(list: Readonly<Record<string, string>>, key: string): string | undefined {
+  return Object.prototype.hasOwnProperty.call(list, key) ? list[key] : undefined;
+}
+
+/** Our number is written three ways across the site: +18448861640, 18448861640 and without the 1. */
+function phoneTarget(number: string): string {
+  let digits = number.replace(/\D/g, '');
+  if (digits.length === 10) digits = `1${digits}`;
+  return lookUp(CONTACT_TARGETS, digits) ?? 'other';
+}
+
+function isMapsLink(host: string, path: string): boolean {
+  if (host === 'maps.google.com' || host === 'maps.app.goo.gl' || host === 'maps.apple.com') return true;
+  return (host === 'google.com' || host === 'goo.gl') && (path === '/maps' || path.startsWith('/maps/'));
+}
+
+/** Report a link if it is one of the kinds we count. Answers whether it was. */
+function reportLink(link: Element): boolean {
+  const href = link.getAttribute('href') ?? '';
+  const placement = placementOf(link);
+  const scheme = /^([a-z]+):/i.exec(href)?.[1].toLowerCase();
+
+  if (scheme === 'tel' || scheme === 'sms') {
+    // Only the number: a text link can carry a ready-made message after it.
+    const number = href.slice(4).split(/[?&;,]/)[0];
+    trackContactClick({ method: scheme === 'tel' ? 'phone' : 'sms', target: phoneTarget(number), placement });
+    return true;
+  }
+  if (scheme === 'mailto') {
+    // Only the address: a subject or a message can follow the "?".
+    const address = href.slice(7).split(/[?,]/)[0].trim().toLowerCase();
+    trackContactClick({ method: 'email', target: lookUp(CONTACT_TARGETS, address) ?? 'other', placement });
+    return true;
+  }
+  if (scheme !== 'http' && scheme !== 'https') return false;
+
+  let host: string;
+  let path: string;
+  try {
+    const url = new URL(href);
+    host = url.hostname.toLowerCase().replace(/^www\./, '');
+    path = url.pathname;
+  } catch {
+    return false;
+  }
+  if (isMapsLink(host, path)) {
+    trackDirections({ placement });
+    return true;
+  }
+  const network = lookUp(SOCIAL_HOSTS, host);
+  if (network) {
+    trackSocialClick({ network, placement });
+    return true;
+  }
+  return false;
+}
+
+function onClick(event: MouseEvent) {
+  try {
+    if (onStaffPage()) return;
+    const target = event.target;
+    if (!(target instanceof Element) || target.closest('[data-track-off]')) return;
+    // One click is one event. A link we recognise wins over a marked element around it.
+    const link = target.closest('a[href]');
+    if (link && reportLink(link)) return;
+    const marked = target.closest('[data-track]');
+    if (marked) trackCta({ cta: marked.getAttribute('data-track') ?? '', placement: placementOf(marked) });
+  } catch {
+    /* counting a click must never get in the way of the click */
+  }
+}
+
+// One start and one full watch per video, however often it is replayed.
+const started = new WeakSet<Element>();
+const completed = new WeakSet<Element>();
+
+function onVideo(event: Event) {
+  try {
+    if (onStaffPage()) return;
+    const video = event.target;
+    if (!(video instanceof HTMLVideoElement)) return;
+    const id = video.getAttribute('data-video-id');
+    if (!id || video.closest('[data-track-off]')) return;
+    // A silent clip that starts or repeats by itself is decoration. Nobody chose to watch it.
+    if (video.muted && (video.autoplay || video.loop)) return;
+    const finished = event.type === 'ended';
+    const seen = finished ? completed : started;
+    if (seen.has(video)) return;
+    seen.add(video);
+    trackVideo(finished ? 'complete' : 'start', { video_id: id, placement: placementOf(video) });
+  } catch {
+    /* counting must never get in the way of the video */
+  }
+}
+
 export default function SiteTracker() {
+  const pathname = usePathname();
+  // Only the browser knows the flag, so the server always renders nothing here.
+  const debug = useSyncExternalStore(subscribeDebug, debugOn, () => false);
+
   useEffect(() => {
-    ensureArrival();
+    if (!onStaffPage()) {
+      ensureArrival();
+      refreshOptOut();
+    }
+    // One listener for the whole site, on the way down to the element (so a
+    // page that stops the click still gets counted) and never able to hold it up.
+    const watching = { capture: true, passive: true };
+    document.addEventListener('click', onClick, watching);
+    // Video events do not travel up the page, but they can be caught on the way down.
+    document.addEventListener('play', onVideo, watching);
+    document.addEventListener('ended', onVideo, watching);
+    return () => {
+      document.removeEventListener('click', onClick, { capture: true });
+      document.removeEventListener('play', onVideo, { capture: true });
+      document.removeEventListener('ended', onVideo, { capture: true });
+    };
   }, []);
-  return null;
+
+  if (!debug || pathname === '/admin' || pathname?.startsWith('/admin/')) return null;
+  return <TrackingDebug />;
 }

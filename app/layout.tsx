@@ -9,10 +9,8 @@ import { CartProvider } from "@/contexts/CartContext";
 import CartDrawer from "@/components/cart/CartDrawer";
 import ScrollToTop from "@/components/layout/ScrollToTop";
 import { Analytics } from "@vercel/analytics/next";
-import AttributionCapture from "@/components/analytics/AttributionCapture";
-
-// Meta Pixel for the "Busby Website" dataset (My Busby business in Events Manager).
-const META_PIXEL_ID = "1824635118812873";
+import SiteTracker from "@/components/analytics/SiteTracker";
+import { headSnippet } from "@/lib/head-snippet";
 
 const lato = Lato({
   variable: "--font-lato",
@@ -99,49 +97,11 @@ export default function RootLayout({
   return (
     <html lang="en">
       <head>
-        {/* Google tag (gtag.js) */}
-        <script async src="https://www.googletagmanager.com/gtag/js?id=G-QTPQJDTM2Z"></script>
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `
-              window.dataLayer = window.dataLayer || [];
-              function gtag(){dataLayer.push(arguments);}
-              gtag('js', new Date());
-              // Back from Stripe's payment page: keep the original source, not "stripe.com".
-              gtag('config', 'G-QTPQJDTM2Z', /^https:\\/\\/([a-z0-9-]+\\.)*stripe\\.com(\\/|$)/.test(document.referrer) ? { ignore_referrer: 'true' } : {});
-              gtag('config', 'AW-18309122302');
-            `,
-          }}
-        />
-        {/* Meta Pixel: "Busby Website" dataset in Meta Events Manager */}
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `
-              !function(f,b,e,v,n,t,s)
-              {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
-              n.callMethod.apply(n,arguments):n.queue.push(arguments)};
-              if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
-              n.queue=[];t=b.createElement(e);t.async=!0;
-              t.src=v;s=b.getElementsByTagName(e)[0];
-              s.parentNode.insertBefore(t,s)}(window, document,'script',
-              'https://connect.facebook.net/en_US/fbevents.js');
-              fbq('init', '${META_PIXEL_ID}');
-              fbq('track', 'PageView');
-            `,
-          }}
-        />
+        {/* Works out who may be tracked, then loads the Google and Meta tags
+            only for them. Plain script text, so every page stays static. */}
+        <script dangerouslySetInnerHTML={{ __html: headSnippet() }} />
       </head>
       <body className={`${lato.variable} ${josefinSans.variable} ${playfairDisplay.variable} antialiased`}>
-        <noscript>
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            height="1"
-            width="1"
-            style={{ display: 'none' }}
-            alt=""
-            src={`https://www.facebook.com/tr?id=${META_PIXEL_ID}&ev=PageView&noscript=1`}
-          />
-        </noscript>
         <a
           href="#main"
           className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[100] focus:rounded-full focus:bg-navy focus:px-5 focus:py-3 focus:font-semibold focus:text-white focus:shadow-lg"
@@ -154,6 +114,9 @@ export default function RootLayout({
         />
         {/* Quilted wave pattern overlay */}
         <div className="quilted-wave-overlay" aria-hidden="true" />
+        {/* Before the pages: it records where the visitor came from, and a page's
+            own first event must find that already done. */}
+        <SiteTracker />
         <CartProvider>
           <ScrollToTop />
           <Header />
@@ -163,7 +126,6 @@ export default function RootLayout({
           <CartDrawer />
         </CartProvider>
         <Analytics />
-        <AttributionCapture />
       </body>
     </html>
   );
