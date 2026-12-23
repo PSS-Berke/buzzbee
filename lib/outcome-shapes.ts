@@ -8,13 +8,16 @@
 // - what staff may type (the amount, the sale date)
 // - when a sale happened, as a moment in time (showroom clocks, Chicago)
 // - which reports go out for one booking, and which must not
+// - which bookings the nightly job reports again after a platform refused them
 // - what the screen says about where sales are being reported
 //
 // lib/outcome-queries.ts holds the SQL, lib/outcome-steps.ts the steps of one
 // report, and lib/outcomes.ts hands both the live database and the real senders.
 
 import { sanitizeTouch, type Touch } from './attribution';
+import { CHANNEL_GROUPS } from './channels';
 import type { TrackingContextRow } from './marketing-db';
+import { STAFF, UNKNOWN, groupLabel } from './marketing-report-math';
 import type { MetaVisitor } from './meta-server';
 import { metaContact } from './order-events';
 import type { Platform } from './send-once';
@@ -454,6 +457,84 @@ export function planReport(f: ReportFacts): ReportPlan {
   return plan;
 }
 
+// ── Trying a refused report again ───────────────────────────────────────────
+// A report Google or Meta refused (a password that ran out, a bad hour at the
+// platform) is tried again when staff press that booking's button again. Nobody
+// presses a finished booking twice, so the nightly job (lib/marketing-jobs.ts)
+// does it for them. This part decides which bookings it tries.
+
+/** At most this many bookings are tried again in one night. The rest wait for the next. */
+export const SWEEP_MAX_BOOKINGS = 20;
+
+/** One report a platform refused, with what its booking says now (lib/outcome-queries.ts `failedReports`). */
+export interface FailedReport {
+  reservation_id: number;
+  /** "ga4" or "meta", as the log of sends names them. */
+  platform: string;
+  /** qualify_lead, close_convert_lead or store_purchase. */
+  event: string;
+  /** How often it has been tried. */
+  attempts: number;
+  /** When it was last tried. */
+  failed_at: Date;
+  outcome: string;
+  paid_via: string | null;
+  /** When the booking's first outcome was recorded. The window for reporting is counted from it. */
+  outcome_at: Date;
+}
+
+export interface SweepFacts extends Pick<ReportFacts, 'switchOn' | 'production' | 'gaReady' | 'metaReady'> {
+  /** The refused reports the log of sends holds. */
+  failed: readonly FailedReport[];
+  now: Date;
+}
+
+/**
+ * Which bookings the nightly job reports again, in the order it tries them.
+ *
+ * A refused report counts only when a new run would really send it, by the
+ * rules of `planReport`:
+ * - Nothing unless the owner switched showroom reporting on, on the live site.
+ * - Only inside the reporting window, counted from the booking's first outcome.
+ * - Only to a platform whose password is still set.
+ * - "Showed" (qualify_lead) only while the booking says showed or bought, and
+ *   a sale (close_convert_lead, store_purchase) only while it says bought in
+ *   the showroom. A booking staff have since changed to a no-show, or to a
+ *   sale paid on the website, has nothing left to send.
+ *
+ * Each booking is listed once, however many of its reports were refused. The
+ * one tried least comes first, then the one that has waited longest, so a
+ * report that is refused night after night cannot keep the others out. At most
+ * SWEEP_MAX_BOOKINGS in all.
+ *
+ * This only picks who is tried. What is sent, and whether the visitor may be
+ * reported at all, is decided afresh by `planReport` when each booking is run.
+ */
+export function sweepList(f: SweepFacts): number[] {
+  if (!f.switchOn || !f.production) return [];
+  const nowMs = f.now.getTime();
+  const worth = f.failed.filter((r) => {
+    if (!Number.isSafeInteger(r.reservation_id) || r.reservation_id <= 0) return false;
+    // Written so that a date that cannot be read counts as outside the window.
+    if (!(nowMs - r.outcome_at.getTime() <= REPORT_WINDOW_DAYS * DAY_MS)) return false;
+    const showed = r.outcome === 'showed' || r.outcome === 'sold';
+    const showroomSale = r.outcome === 'sold' && r.paid_via === 'showroom';
+    if (r.platform === 'ga4' && r.event === 'qualify_lead') return f.gaReady && showed;
+    if (r.platform === 'ga4' && r.event === 'close_convert_lead') return f.gaReady && showroomSale;
+    if (r.platform === 'meta' && r.event === 'store_purchase') return f.metaReady && showroomSale;
+    return false;
+  });
+  const inOrder = [...worth].sort(
+    (a, b) => a.attempts - b.attempts || a.failed_at.getTime() - b.failed_at.getTime() || a.reservation_id - b.reservation_id
+  );
+  const ids: number[] = [];
+  for (const r of inOrder) {
+    if (ids.length >= SWEEP_MAX_BOOKINGS) break;
+    if (!ids.includes(r.reservation_id)) ids.push(r.reservation_id);
+  }
+  return ids;
+}
+
 // ── What the screen says ────────────────────────────────────────────────────
 
 /** Where showroom sales are being reported right now. */
@@ -480,6 +561,30 @@ export const REPORTING_LABELS: Readonly<Record<ReportingState, string>> = {
   meta: 'Meta only',
   both: 'On',
 };
+
+/**
+ * The two lines under "Came from" on the bookings screen: the channel, under
+ * the plain name the overview gives it (lib/marketing-report-math.ts
+ * `groupLabel`), and below it the name of the visit itself where that adds
+ * something ("Google ad" under "Paid Search").
+ *
+ * The channel is whatever was saved with the booking. A bucket we know is
+ * spelled out the way the overview spells it. Anything else is shown as it
+ * stands and never looked up, so an odd value cannot put odd words on screen.
+ */
+export function cameFrom(row: { internal: boolean | null; channel_group: string | null; channel: string | null }): {
+  group: string;
+  detail: string | null;
+} {
+  if (row.internal) return { group: STAFF, detail: null };
+  const bucket = CHANNEL_GROUPS.find((g) => g === row.channel_group);
+  const group = bucket ? groupLabel(bucket) : row.channel_group || UNKNOWN;
+  const detail = row.channel?.trim() || null;
+  // "Email" under "Email" says nothing twice over, and so does "Direct visit,
+  // typed the address or a bookmark" under "Typed the address or a bookmark".
+  const repeats = detail !== null && (detail === row.channel_group || detail.toLowerCase().includes(group.toLowerCase()));
+  return { group, detail: repeats ? null : detail };
+}
 
 /**
  * The arrivals saved with a booking, oldest first, cleaned the same way they

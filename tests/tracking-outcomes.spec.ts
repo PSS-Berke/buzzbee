@@ -1,8 +1,8 @@
-import AxeBuilder from '@axe-core/playwright';
 import type { APIRequestContext, Page } from '@playwright/test';
-import { channelLabel } from '../lib/channels';
+import { CHANNEL_GROUPS, channelLabel } from '../lib/channels';
 import type { TrackingContextInput } from '../lib/marketing-db';
 import { insertContext, selectContext } from '../lib/marketing-queries';
+import { groupLabel } from '../lib/marketing-report-math';
 import {
   DATA_MANAGER_HEADERS,
   DEFAULT_CONVERSION_NAME,
@@ -15,6 +15,7 @@ import {
 } from '../lib/offline-conversions';
 import {
   countBookings,
+  failedReports,
   getBooking,
   linkedOrders,
   listBookings,
@@ -29,6 +30,8 @@ import { sampleBookings, sampleSold } from '../lib/outcome-sample';
 import {
   REPORTING_LABELS,
   REPORT_WINDOW_DAYS,
+  SWEEP_MAX_BOOKINGS,
+  cameFrom,
   chicagoDay,
   chicagoStamp,
   chicagoTime,
@@ -40,19 +43,21 @@ import {
   saleTime,
   soldOnAllowed,
   storedPath,
+  sweepList,
+  type FailedReport,
   type ReportBooking,
   type ReportContext,
   type ReportFacts,
   type ReportOutcome,
 } from '../lib/outcome-shapes';
-import { reportSteps, saveSteps, type ReportResult, type ReportTools } from '../lib/outcome-steps';
+import { reportSteps, saveSteps, sweepSteps, type ReportResult, type ReportTools, type SweepTools } from '../lib/outcome-steps';
 import type { SendResult } from '../lib/send-once';
 import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
 import { gaEventBody, metaEventBody } from '../lib/server-event-shapes';
 import { addDays } from '../lib/slots';
 import type { Q } from '../lib/sql-types';
 import { RETENTION } from '../lib/tracking-config';
-import { ADMIN, LOCAL, expect, hydrated, test } from './helpers';
+import { ADMIN, LOCAL, expect, expectNoSevereViolations, hydrated, pressAndWait, test } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
 
 /**
@@ -596,6 +601,119 @@ test.describe('what is reported to Google and Meta for one booking', () => {
     expect(close.ga.at?.toISOString()).toBe('2026-12-17T20:30:00.000Z');
     expect(qualify.ga.at).toEqual(close.ga.at);
   });
+
+  // ── Which bookings the nightly job reports again (`sweepList`) ────────────
+
+  const DAY = 24 * 60 * 60 * 1000;
+  /** One report a platform refused: Meta turned down a showroom sale recorded two days ago. */
+  const refused = (over: Partial<FailedReport> = {}): FailedReport => ({
+    reservation_id: 812,
+    platform: 'meta',
+    event: 'store_purchase',
+    attempts: 1,
+    failed_at: new Date(now.getTime() - 3 * 60 * 60 * 1000),
+    outcome: 'sold',
+    paid_via: 'showroom',
+    outcome_at: new Date(now.getTime() - 2 * DAY),
+    ...over,
+  });
+  const swept = (failed: FailedReport[], over: Partial<Parameters<typeof sweepList>[0]> = {}) =>
+    sweepList({ switchOn: true, production: true, gaReady: true, metaReady: true, failed, now, ...over });
+  const THREE = [
+    ['ga4', 'qualify_lead'],
+    ['ga4', 'close_convert_lead'],
+    ['meta', 'store_purchase'],
+  ] as const;
+
+  test('a showroom sale a platform refused is picked up by the nightly job, whichever of its three reports it was', () => {
+    for (const [platform, event] of THREE) expect(swept([refused({ platform, event })]), event).toEqual([812]);
+    // All three refused is still one booking to run.
+    expect(swept(THREE.map(([platform, event]) => refused({ platform, event })))).toEqual([812]);
+    expect(swept([])).toEqual([]);
+  });
+
+  test('with the switch off, or off the live site, the nightly job picks nobody', () => {
+    const failed = [refused()];
+    expect(swept(failed, { switchOn: false })).toEqual([]);
+    expect(swept(failed, { production: false })).toEqual([]);
+    expect(swept(failed, { switchOn: false, production: false })).toEqual([]);
+  });
+
+  test('the nightly job picks a refused report exactly when a new run would send it', () => {
+    // The two rules are written apart (who is tried, what is sent). Every
+    // outcome a booking can show, with and without each password: they agree.
+    const outcomes: ReportOutcome[] = [
+      soldInShowroom,
+      { ...soldInShowroom, paid_via: 'website' },
+      showed,
+      { ...showed, outcome: 'no_show' },
+      { ...showed, outcome: 'cancelled' },
+    ];
+    for (const outcome of outcomes) {
+      for (const gaReady of [true, false]) {
+        for (const metaReady of [true, false]) {
+          const sent = names(planReport(facts({ outcome, gaReady, metaReady })));
+          for (const [platform, event] of THREE) {
+            const failed = [refused({ platform, event, outcome: outcome.outcome, paid_via: outcome.paid_via, outcome_at: outcome.outcome_at })];
+            const picked = swept(failed, { gaReady, metaReady }).length === 1;
+            expect(picked, JSON.stringify({ outcome: outcome.outcome, paid: outcome.paid_via, gaReady, metaReady, event })).toBe(
+              sent.includes(`${platform} ${event}`)
+            );
+          }
+        }
+      }
+    }
+  });
+
+  test('the nightly job stops with the reporting window, to the minute', () => {
+    const minute = 60 * 1000;
+    const firstRecorded = (ms: number) => refused({ outcome_at: new Date(now.getTime() - ms) });
+    expect(swept([firstRecorded(REPORT_WINDOW_DAYS * DAY - minute)])).toEqual([812]);
+    expect(swept([firstRecorded(REPORT_WINDOW_DAYS * DAY + minute)])).toEqual([]);
+    // The same edge a press of the button has.
+    const outcome_at = new Date(now.getTime() - REPORT_WINDOW_DAYS * DAY - minute);
+    expect(planReport(facts({ outcome: { ...soldInShowroom, outcome_at } })).stopped).toBe('too_late');
+    // A date that cannot be read is not "inside the window".
+    expect(swept([refused({ outcome_at: new Date('not a date') })])).toEqual([]);
+  });
+
+  test('only the three outcome reports count, and only for a real booking id', () => {
+    const others = [
+      ['meta', 'Schedule'],
+      ['ga4', 'generate_lead'],
+      ['meta', 'Purchase'],
+      ['ga4', 'store_purchase'],
+      ['meta', 'qualify_lead'],
+      ['google', 'close_convert_lead'],
+    ] as const;
+    for (const [platform, event] of others) expect(swept([refused({ platform, event })]), `${platform} ${event}`).toEqual([]);
+    for (const reservation_id of [0, -5, 1.5, Number.NaN, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(swept([refused({ reservation_id })]), String(reservation_id)).toEqual([]);
+    }
+  });
+
+  test('at most twenty bookings a night: the least tried first, then the one that has waited longest', () => {
+    expect(SWEEP_MAX_BOOKINGS).toBe(20);
+    const hoursAgo = (h: number) => new Date(now.getTime() - h * 60 * 60 * 1000);
+    const failed = [
+      refused({ reservation_id: 1, attempts: 9, failed_at: hoursAgo(90) }),
+      refused({ reservation_id: 2, attempts: 1, failed_at: hoursAgo(2) }),
+      refused({ reservation_id: 3, attempts: 1, failed_at: hoursAgo(30) }),
+      refused({ reservation_id: 4, attempts: 2, failed_at: hoursAgo(50) }),
+      // A second refused report of booking 4, tried less often: the booking moves up, and is listed once.
+      refused({ reservation_id: 4, platform: 'ga4', event: 'close_convert_lead', attempts: 1, failed_at: hoursAgo(1) }),
+    ];
+    expect(swept(failed)).toEqual([3, 2, 4, 1]);
+    // The answer does not hang on the order the rows came in.
+    expect(swept([...failed].reverse())).toEqual([3, 2, 4, 1]);
+
+    // Thirty waiting: twenty are run. A report refused night after night is the
+    // one left out, not the ones that have had no second try yet.
+    const many = Array.from({ length: 30 }, (_, i) => refused({ reservation_id: 100 + i, attempts: i < 5 ? 40 : 1, failed_at: hoursAgo(100 - i) }));
+    const picked = swept(many);
+    expect(picked).toHaveLength(20);
+    expect(picked).toEqual(Array.from({ length: 20 }, (_, i) => 105 + i));
+  });
 });
 
 // ── What the screen says ────────────────────────────────────────────────────
@@ -641,6 +759,40 @@ test.describe('what the screen says, from plain values', () => {
           }
         }
       }
+    }
+  });
+
+  test('"Came from" names a channel the way the overview does, and adds a second line only when it says more', () => {
+    const from = (channel_group: string | null, channel: string | null = null, internal: boolean | null = false) =>
+      cameFrom({ internal, channel_group, channel });
+
+    // The six buckets whose short names tell a shop owner nothing are spelled out.
+    expect(from('Direct').group).toBe('Typed the address or a bookmark');
+    expect(from('Referral').group).toBe('Link on another site');
+    expect(from('Display').group).toBe('Banner ads');
+    expect(from('Paid Other').group).toBe('Other ads');
+    expect(from('Offline').group).toBe('QR codes, mailers, TV');
+    expect(from('Own').group).toBe('Our own emails and print');
+    // Every bucket reads here exactly as it does on the overview.
+    for (const group of CHANNEL_GROUPS) expect(from(group).group, group).toBe(groupLabel(group));
+
+    // The name of the visit itself goes underneath when it adds something...
+    expect(from('Paid Search', 'Google ad')).toEqual({ group: 'Paid Search', detail: 'Google ad' });
+    expect(from('Offline', 'QR code')).toEqual({ group: 'QR codes, mailers, TV', detail: 'QR code' });
+    expect(from('Referral', 'Link on yelp.com')).toEqual({ group: 'Link on another site', detail: 'Link on yelp.com' });
+    // ...and not when it would say the same thing twice.
+    expect(from('Email', 'Email')).toEqual({ group: 'Email', detail: null });
+    expect(from('Direct', 'Direct visit, typed the address or a bookmark')).toEqual({ group: 'Typed the address or a bookmark', detail: null });
+    expect(from('Direct', channelLabel({}))).toEqual({ group: 'Typed the address or a bookmark', detail: null });
+    expect(from('Paid Search', '  ')).toEqual({ group: 'Paid Search', detail: null });
+
+    // A staff booking is a staff booking, wherever the browser came from.
+    expect(from('Paid Search', 'Google ad', true)).toEqual({ group: 'Entered by staff', detail: null });
+    // Nothing saved, or a word that is not one of our buckets: shown as it stands, never looked up.
+    expect(from(null).group).toBe('Unknown');
+    expect(from('').group).toBe('Unknown');
+    for (const odd of ['Affiliates', 'constructor', '__proto__', 'toString', '<b>x</b>']) {
+      expect(from(odd), odd).toEqual({ group: odd, detail: null });
     }
   });
 
@@ -1846,19 +1998,270 @@ test.describe('one report to Google and Meta, start to finish', () => {
     expect((await run(id, { read: blind })).result).toEqual({ stopped: 'error', sends: {}, reported: true });
     expect(sent).toEqual([]);
   });
+
+  // ── The nightly retry ─────────────────────────────────────────────────────
+  // The last tests of the group, in order: each builds on the rows of the one
+  // before. The retry itself (lib/outcome-steps.ts `sweepSteps`) and the run it
+  // starts for each booking are the real ones; only the platforms are made up.
+
+  type Platforms = ReturnType<typeof platforms>;
+  const sweep = (p: Platforms, other: Partial<SweepTools> = {}) =>
+    quietly(() =>
+      sweepSteps({
+        read: db.q,
+        report: (id) => reportSteps(p.tools, id),
+        switchOn: true,
+        production: true,
+        gaReady: true,
+        metaReady: true,
+        budgetMs: 60_000,
+        ...other,
+      })
+    );
+  const NOTHING_FOUND = { found: 0, tried: 0, delivered: 0, errors: 0, leftForLater: 0 };
+  const firstOutcomeDaysAgo = (id: number, days: number) =>
+    db.q`update booking_outcomes set outcome_at = now() - make_interval(days => ${days}::int) where reservation_id = ${id}`;
+
+  let refusedSale = 0;
+  let refusedVisit = 0;
+  let nearlyClosed = 0;
+  let closed = 0;
+  let changedSince = 0;
+
+  test('the refused reports are read from the log of sends: the three outcome reports only, inside the reporting window', async () => {
+    // The tests above left lines of their own.
+    await db.q`delete from tracking_sends`;
+    const p = platforms();
+
+    // Meta's password has run out: it refuses the sale, Google takes it.
+    p.answers.meta = () => REFUSED;
+    refusedSale = await booked();
+    await sale(refusedSale);
+    await p.run(refusedSale);
+    // The same for a sale whose window is about to close, one whose window has
+    // closed, and one that staff have since changed to a no-show.
+    nearlyClosed = await booked();
+    closed = await booked();
+    changedSince = await booked();
+    for (const id of [nearlyClosed, closed, changedSince]) {
+      await sale(id);
+      await p.run(id);
+    }
+    await firstOutcomeDaysAgo(nearlyClosed, REPORT_WINDOW_DAYS - 1);
+    await firstOutcomeDaysAgo(closed, REPORT_WINDOW_DAYS + 1);
+    await visit(changedSince, 'no_show');
+    p.answers.meta = () => ACCEPTED;
+
+    // Google refused "showed" for another guest, on the first press and on the second.
+    p.answers.google = () => ({ ok: false, status: 500 });
+    refusedVisit = await booked();
+    await visit(refusedVisit, 'showed');
+    await p.run(refusedVisit);
+    await p.run(refusedVisit);
+    p.answers.google = () => ACCEPTED;
+
+    // Not refused: a sale that went through whole, and one Meta gave no answer for.
+    const whole = await booked();
+    await sale(whole);
+    await p.run(whole);
+    p.answers.meta = () => TIMED_OUT;
+    const noAnswer = await booked();
+    await sale(noAnswer);
+    await p.run(noAnswer);
+    // Not ours: a refused report of the booking itself, of a signup, and a line that belongs to no booking.
+    await db.q`
+      insert into tracking_sends (platform, event, ref, state)
+      values ('meta', 'Schedule', ${String(whole)}, 'failed'), ('meta', 'Lead', 'signup-7', 'failed'),
+             ('meta', 'store_purchase', '999999', 'failed'), ('ga4', 'qualify_lead', 'sale-1', 'failed')
+    `;
+
+    const rows = await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, limit: 50 });
+    const line = (r: FailedReport) => `${r.reservation_id} ${r.platform} ${r.event} x${r.attempts} ${r.outcome} ${String(r.paid_via)}`;
+    // Tried once before tried twice, and among those the one that has waited longest first.
+    expect(rows.map(line)).toEqual([
+      `${refusedSale} meta store_purchase x1 sold showroom`,
+      `${nearlyClosed} meta store_purchase x1 sold showroom`,
+      `${changedSince} meta store_purchase x1 no_show null`,
+      `${refusedVisit} ga4 qualify_lead x2 showed null`,
+    ]);
+    // As the driver hands them over: numbers as numbers, moments as dates.
+    for (const r of rows) {
+      expect(typeof r.reservation_id).toBe('number');
+      expect(typeof r.attempts).toBe('number');
+      expect(r.failed_at).toBeInstanceOf(Date);
+      expect(r.outcome_at).toBeInstanceOf(Date);
+    }
+    expect(Date.now() - rows[1].outcome_at.getTime()).toBeGreaterThan((REPORT_WINDOW_DAYS - 2) * DAY_MS);
+
+    // The window and the number of rows are the caller's to set.
+    expect((await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS + 5, limit: 50 })).map((r) => r.reservation_id)).toContain(closed);
+    expect((await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, limit: 2 })).map((r) => r.reservation_id)).toEqual([refusedSale, nearlyClosed]);
+    expect(await failedReports(db.q, { windowDays: 0, limit: 50 })).toEqual([]);
+  });
+
+  test('the nightly job sends a refused sale again without anyone pressing, and only what was refused', async () => {
+    // Meta's password has been renewed, and Google is well again.
+    const p = platforms();
+    const first = await sweep(p);
+    // Three bookings are worth a try. The no-show has nothing left to send, and the closed window stays closed.
+    expect(first.result).toEqual({ found: 3, tried: 3, delivered: 3, errors: 0, leftForLater: 0 });
+    expect(first.errors).toEqual([]);
+    expect([...p.sent].sort()).toEqual(['google qualify_lead', 'meta Purchase 2149', 'meta Purchase 2149']);
+    expect(await ledger(refusedSale)).toEqual(['ga4 close_convert_lead ok x1', 'ga4 qualify_lead ok x1', 'meta store_purchase ok x2']);
+    expect(await ledger(nearlyClosed)).toContain('meta store_purchase ok x2');
+    expect(await ledger(refusedVisit)).toEqual(['ga4 qualify_lead ok x3']);
+    // Left exactly as they were.
+    expect(await ledger(closed)).toContain('meta store_purchase failed OAuthException_190 x1');
+    expect(await ledger(changedSince)).toContain('meta store_purchase failed OAuthException_190 x1');
+    expect(await saved(refusedSale)).toMatchObject({ sale_cents: 214900, reported_cents: 214900 });
+
+    // The next night there is nothing to do, and nothing is sent.
+    p.sent.length = 0;
+    expect((await sweep(p)).result).toEqual(NOTHING_FOUND);
+    expect(p.sent).toEqual([]);
+  });
+
+  test('a report that is refused again waits for the next night, and a platform with no password is not asked', async () => {
+    const p = platforms();
+    p.answers.meta = () => REFUSED;
+    const id = await booked();
+    await sale(id);
+    await p.run(id);
+    p.sent.length = 0;
+
+    // Still refused: tried, not delivered, and still in the log as refused.
+    expect((await sweep(p)).result).toEqual({ found: 1, tried: 1, delivered: 0, errors: 0, leftForLater: 0 });
+    expect(p.sent).toEqual(['meta Purchase 2149']);
+    expect(await ledger(id)).toContain('meta store_purchase failed OAuthException_190 x2');
+
+    // Meta's password was taken out altogether: nobody to send to, so nobody is tried.
+    p.sent.length = 0;
+    expect((await sweep(p, { metaReady: false })).result).toEqual(NOTHING_FOUND);
+    expect(p.sent).toEqual([]);
+
+    // Renewed: the third night delivers it, for the amount Google was told.
+    await sale(id, 189900);
+    p.answers.meta = () => ACCEPTED;
+    expect((await sweep(p)).result).toEqual({ found: 1, tried: 1, delivered: 1, errors: 0, leftForLater: 0 });
+    expect(p.sent).toEqual(['meta Purchase 2149']);
+    expect(await ledger(id)).toContain('meta store_purchase ok x3');
+  });
+
+  test('with the switch off, or off the live site, the nightly job does not even ask the database', async () => {
+    const p = platforms();
+    p.answers.meta = () => REFUSED;
+    const id = await booked();
+    await sale(id);
+    await p.run(id);
+    p.answers.meta = () => ACCEPTED;
+    p.sent.length = 0;
+
+    // `down` fails on any question. Not asked means no error, and nothing in the log.
+    const off = await sweep(p, { switchOn: false, read: down });
+    expect(off.result).toEqual({ ...NOTHING_FOUND, stopped: 'switch_off' });
+    expect(off.errors).toEqual([]);
+    const preview = await sweep(p, { production: false, read: down });
+    expect(preview.result).toEqual({ ...NOTHING_FOUND, stopped: 'not_live' });
+    expect(preview.errors).toEqual([]);
+    expect(p.sent).toEqual([]);
+    expect(await ledger(id)).toContain('meta store_purchase failed OAuthException_190 x1');
+
+    // Switched on, with a database that is down: it says so once and sends nothing.
+    const dark = await sweep(p, { read: down });
+    expect(dark.result).toEqual({ ...NOTHING_FOUND, stopped: 'error' });
+    expect(dark.errors).toHaveLength(1);
+    expect(dark.errors[0]).toContain('nightly retry: the refused reports could not be read');
+    // Before the first booking after the release the tables are not there: nothing to do, and nothing to complain about.
+    const noTables: Q = async () => {
+      throw Object.assign(new Error('relation "tracking_sends" does not exist'), { code: '42P01' });
+    };
+    const fresh = await sweep(p, { read: noTables });
+    expect(fresh.result).toEqual(NOTHING_FOUND);
+    expect(fresh.errors).toEqual([]);
+    expect(p.sent).toEqual([]);
+  });
+
+  test('one booking that fails does not stop the ones after it, and the time cap leaves the rest for the next night', async () => {
+    // The one refused sale of the test above, and two more.
+    const p = platforms();
+    p.answers.meta = () => REFUSED;
+    for (let i = 0; i < 2; i++) {
+      const id = await booked();
+      await sale(id);
+      await p.run(id);
+    }
+
+    // The first run breaks off, and its message names a customer.
+    const tried: number[] = [];
+    const broken = await sweep(p, {
+      report: async (id): Promise<ReportResult> => {
+        tried.push(id);
+        if (tried.length === 1) throw new Error('fetch failed: for dana.smith@example.com');
+        if (tried.length === 2) return { stopped: 'error', sends: {}, reported: false };
+        return { sends: { 'ga4 qualify_lead': 'duplicate', 'meta store_purchase': 'ok' }, reported: true };
+      },
+    });
+    expect(broken.result).toEqual({ found: 3, tried: 3, delivered: 1, errors: 2, leftForLater: 0 });
+    expect(new Set(tried).size).toBe(3);
+    expect(broken.errors).toHaveLength(1);
+    expect(broken.errors[0]).toContain(`booking ${tried[0]}: nightly retry broke off fetch failed`);
+    expect(broken.errors[0]).not.toContain('dana');
+
+    // Each booking takes four seconds here and the cap is ten: two are started, the third waits.
+    let clock = 0;
+    const started: number[] = [];
+    const capped = await sweep(p, {
+      budgetMs: 10_000,
+      clock: () => (clock += 4000),
+      report: async (id) => {
+        started.push(id);
+        return { sends: {}, reported: false };
+      },
+    });
+    expect(capped.result).toEqual({ found: 3, tried: 2, delivered: 0, errors: 0, leftForLater: 1 });
+    expect(started).toEqual(tried.slice(0, 2));
+    // No time at all: nothing is started.
+    expect((await sweep(p, { budgetMs: 0, report: async () => ({ sends: {}, reported: false }) })).result).toEqual({
+      found: 3,
+      tried: 0,
+      delivered: 0,
+      errors: 0,
+      leftForLater: 3,
+    });
+  });
+
+  test('however many are waiting, one night runs twenty', async () => {
+    // Twenty-five more refused sales, written straight into the tables.
+    await db.q`
+      insert into booking_outcomes (reservation_id, outcome, sale_cents, sold_on, paid_via)
+      select g, 'sold', 100000, current_date, 'showroom' from generate_series(900001, 900025) g
+    `;
+    await db.q`
+      insert into tracking_sends (platform, event, ref, state)
+      select 'meta', 'store_purchase', g::text, 'failed' from generate_series(900001, 900025) g
+    `;
+    const p = platforms();
+    const ran: number[] = [];
+    const night = await sweep(p, {
+      report: async (id) => {
+        ran.push(id);
+        return { sends: {}, reported: false };
+      },
+    });
+    expect(night.result).toEqual({ found: SWEEP_MAX_BOOKINGS, tried: SWEEP_MAX_BOOKINGS, delivered: 0, errors: 0, leftForLater: 0 });
+    expect(ran).toHaveLength(20);
+    expect(new Set(ran).size).toBe(20);
+  });
 });
 
 // ── The screen ──────────────────────────────────────────────────────────────
 
 const SCREEN = '/admin/marketing/bookings';
 const FILES = '/api/admin/marketing/offline-conversions';
+const BOOKINGS_TITLE = 'Bookings · Admin · Busby';
 
-async function severeViolations(page: Page) {
-  const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
-  return results.violations
-    .filter((v) => v.impact === 'critical' || v.impact === 'serious')
-    .map((v) => ({ id: v.id, help: v.help, nodes: v.nodes.slice(0, 5).map((n) => n.html) }));
-}
+// Every scan and every press of an outcome button goes through tests/helpers.ts
+// (`expectNoSevereViolations`, `pressAndWait`), which says why.
 
 test.describe('the bookings screen', () => {
   test.use({ httpCredentials: ADMIN });
@@ -1887,6 +2290,15 @@ test.describe('the bookings screen', () => {
     await expect(row(page, 407)).toContainText('Entered by staff');
     await expect(row(page, 406).locator('td').nth(3)).toHaveText(/Unknown/);
     await expect(row(page, 405)).toContainText('Opted out');
+    // A channel is named the way the overview names it, never by the bucket's
+    // short name, and a second line is there only when it adds something.
+    const from = (id: number) => row(page, id).locator('td').nth(3).locator('> div');
+    await expect(from(408)).toHaveText(['Typed the address or a bookmark']);
+    await expect(from(404).nth(0)).toHaveText('QR codes, mailers, TV');
+    await expect(from(404).nth(1)).toHaveText('QR code');
+    await expect(from(409).nth(0)).toHaveText('Email');
+    await expect(from(409).nth(1)).not.toHaveText('Email');
+    await expect(page.locator('tbody td:nth-child(4) > div').filter({ hasText: /^(Direct|Own|Offline|Referral|Display|Paid Other)$/ })).toHaveCount(0);
 
     // What staff recorded: the button for it is lit.
     await expect(row(page, 410).getByRole('button', { name: 'Showed' })).toHaveAttribute('aria-pressed', 'true');
@@ -1981,7 +2393,7 @@ test.describe('the bookings screen', () => {
   test('pressing an outcome off the live site saves nothing and says so, next to the booking', async ({ page }) => {
     await page.goto(`${SCREEN}?demo=1`);
     await hydrated(page);
-    await row(page, 411).getByRole('button', { name: 'Showed' }).click();
+    await pressAndWait(page, row(page, 411).getByRole('button', { name: 'Showed' }));
     await expect(page).toHaveURL(/[?&]status=not_live&row=411#booking-411$/);
     await expect(page).toHaveURL(/[?&]demo=1/);
     await expect(row(page, 411).getByRole('alert')).toHaveText('Not saved: this is not the live site');
@@ -1989,6 +2401,8 @@ test.describe('the bookings screen', () => {
     await expect(row(page, 411).getByRole('button', { name: 'Showed' })).toHaveAttribute('aria-pressed', 'false');
     await expect(page.locator('tbody').getByText('Not saved')).toHaveCount(1);
     await expect(page.getByText('Sample data', { exact: true })).toBeVisible();
+    // The page as the press left it is as readable as the page as it opened.
+    await expectNoSevereViolations(page, BOOKINGS_TITLE);
   });
 
   test('the server checks a sale itself: a wrong amount or a date in the future is refused even when the browser lets it through', async ({ page }) => {
@@ -2009,7 +2423,7 @@ test.describe('the bookings screen', () => {
       });
       await r.getByLabel('Amount ($)').fill(amount);
       await r.getByLabel('Sale date').fill(date);
-      await r.getByRole('button', { name: 'Save sale' }).click();
+      await pressAndWait(page, r.getByRole('button', { name: 'Save sale' }));
     };
 
     await sale('99999999', today());
@@ -2034,13 +2448,13 @@ test.describe('the bookings screen', () => {
       await page.goto(`${LOCAL}${SCREEN}?demo=1&view=waiting`);
       // "Needs an outcome": only yesterday's visit with nothing recorded.
       await expect(page.locator('tbody tr')).toHaveCount(1);
-      await row(page, 411).getByRole('button', { name: 'No-show' }).click();
+      await pressAndWait(page, row(page, 411).getByRole('button', { name: 'No-show' }));
       await expect(page).toHaveURL(/view=waiting&demo=1&status=not_live&row=411#booking-411$/);
       await expect(row(page, 411).getByRole('alert')).toHaveText('Not saved: this is not the live site');
 
       await row(page, 411).locator('summary', { hasText: 'Bought' }).click();
       await row(page, 411).getByLabel('Amount ($)').fill('1499');
-      await row(page, 411).getByRole('button', { name: 'Save sale' }).click();
+      await pressAndWait(page, row(page, 411).getByRole('button', { name: 'Save sale' }));
       // The page came back fresh: the sale form is closed again, and the answer is the same.
       await expect(row(page, 411).getByLabel('Amount ($)')).toBeHidden();
       await expect(page).toHaveURL(/status=not_live&row=411/);
@@ -2086,14 +2500,14 @@ test.describe('the bookings screen', () => {
       await page.setViewportSize({ width, height: 900 });
       await page.goto(`${SCREEN}?demo=1&status=not_live&row=411`);
       await expect(page.locator('tbody tr')).toHaveCount(sampleBookings(new Date()).length);
-      expect(await severeViolations(page)).toEqual([]);
+      await expectNoSevereViolations(page, BOOKINGS_TITLE);
 
       // Every disclosure open: the sale forms and the paths.
       await page.evaluate(() => {
         for (const d of document.querySelectorAll('details')) d.open = true;
       });
       await expect(row(page, 412).getByLabel('Amount ($)')).toBeVisible();
-      expect(await severeViolations(page)).toEqual([]);
+      await expectNoSevereViolations(page, BOOKINGS_TITLE);
 
       // Nothing runs off the side of the page.
       const overflow = await page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
@@ -2104,7 +2518,7 @@ test.describe('the bookings screen', () => {
   test('axe: the screen with nothing to show', async ({ page }) => {
     await page.goto(SCREEN);
     await expect(page.getByText('Bookings could not be loaded. Try again in a minute.')).toBeVisible();
-    expect(await severeViolations(page)).toEqual([]);
+    await expectNoSevereViolations(page, BOOKINGS_TITLE);
   });
 });
 

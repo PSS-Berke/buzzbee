@@ -1,8 +1,7 @@
 import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
-import AxeBuilder from '@axe-core/playwright';
-import type { Page } from '@playwright/test';
 import {
   SAMPLE_ORDER,
   SAMPLE_PICKUP_ORDER,
@@ -53,6 +52,7 @@ import {
   scrubNotesClickIds,
   type SendRef,
 } from '../lib/marketing-queries';
+import { sampleMode } from '../lib/sample-mode';
 import {
   CLICK_ID_KEYS,
   COOKIES,
@@ -64,7 +64,7 @@ import {
   STORAGE,
   TOUCH_MAX_AGE_DAYS,
 } from '../lib/tracking-config';
-import { ADMIN, LIVE, expect, hydrated, test, withGpc } from './helpers';
+import { ADMIN, LIVE, LOCAL, expect, expectNoSevereViolations, hydrated, test, withGpc } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
 
 /**
@@ -83,16 +83,6 @@ import { makeTestDb, type TestDb } from './pg';
 // One database for the file, and the tests in order: the database tests clear
 // the tables they use before they start.
 test.describe.configure({ mode: 'default' });
-
-const SEVERE = new Set(['critical', 'serious']);
-
-/** The same scan as tests/a11y.spec.ts: fails on critical and serious findings. */
-async function severeViolations(page: Page) {
-  const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
-  return results.violations
-    .filter((v) => SEVERE.has(v.impact ?? ''))
-    .map((v) => ({ id: v.id, help: v.help, nodes: v.nodes.slice(0, 5).map((n) => n.html) }));
-}
 
 // ── The privacy policy ──────────────────────────────────────────────────────
 
@@ -895,6 +885,17 @@ test.describe('tracking health: the page’s own sums', () => {
     }
   });
 
+  test('the owner is asked whether Meta’s pixel stays on the page for guests 65 and older', () => {
+    // The site keeps that page apart from customers' details in what it sends,
+    // but the pixel itself still loads there. Keeping it or not is the owner's call.
+    const meta = OWNER_CHECKLIST.find((g) => g.account === 'Meta')!;
+    const asked = meta.items.filter((item) => item.check.includes('/senior-booking'));
+    expect(asked).toHaveLength(1);
+    // One short line, like the rest of the list: what is so, and the choice.
+    expect(asked[0].check).toBe('Pixel still runs on /senior-booking (guests 65 and older): keep or remove');
+    expect(asked[0].where).toMatch(/^Events Manager › Busby Website › /);
+  });
+
   test('the checklist names every word of ours that Google Analytics must be told about', () => {
     // Each parameter the site's events carry besides Google's own: the ones in
     // lib/events.ts, `lead_source` on a booking and `sent_from` on what the
@@ -912,6 +913,9 @@ test.describe('tracking health: the page’s own sums', () => {
 });
 
 // ── Tracking health and the admin home, in a browser ────────────────────────
+
+// Every scan goes through tests/helpers.ts `expectNoSevereViolations`, which says why.
+const HEALTH_TITLE = 'Tracking health · Admin · Busby';
 
 test.describe('the admin screens', () => {
   test.use({ httpCredentials: ADMIN });
@@ -962,8 +966,9 @@ test.describe('the admin screens', () => {
       await expect(page.getByRole('heading', { level: 3, name: account, exact: true })).toBeVisible();
     }
     await expect(page.getByText('Automatic advanced matching: off')).toBeVisible();
+    await expect(page.getByText(/^Pixel still runs on \/senior-booking/)).toBeVisible();
 
-    expect(await severeViolations(page)).toEqual([]);
+    await expectNoSevereViolations(page, HEALTH_TITLE);
   });
 
   test('tracking health opens without a database, and says what it could not load', async ({ page }) => {
@@ -983,7 +988,7 @@ test.describe('the admin screens', () => {
     await expect(page.getByText('Could not be loaded', { exact: true })).toHaveCount(2);
     await expect(page.getByRole('region', { name: 'Bookings we could match' })).toContainText('This could not be loaded. Try again in a minute.');
 
-    expect(await severeViolations(page)).toEqual([]);
+    await expectNoSevereViolations(page, HEALTH_TITLE);
   });
 
   test('the sample cannot be asked for by any other spelling', async ({ page }) => {
@@ -999,10 +1004,97 @@ test.describe('the admin screens', () => {
     expect(response?.status()).toBe(200);
     await expect(page.getByRole('heading', { level: 1, name: 'Admin' })).toBeVisible();
     await expect(page.getByRole('heading', { level: 2, name: 'Step counts (events, not visitors)' })).toBeVisible();
+    // The two halves of that table are not counted alike, and the caption says so:
+    // a step is saved only for a shopper who may be counted, an order always.
+    await expect(
+      page.getByText('Steps leave out staff and shoppers who opted out. Orders count every order, so a row can show more orders than checkouts.')
+    ).toBeVisible();
     await expect(page.getByRole('region', { name: 'Step counts table' })).toContainText('This could not be loaded. Try again in a minute.');
     await expect(page.getByRole('region', { name: 'Online orders table' })).toContainText('Orders could not be loaded. Try again in a minute.');
     await expect(page.getByRole('region', { name: 'Subscribes table' })).toContainText('Signups could not be loaded. Try again in a minute.');
     await expect(page.getByRole('region', { name: 'Reservations table' })).toContainText('Reservations could not be loaded. Try again in a minute.');
+  });
+});
+
+// ── Sample data: one switch for every admin screen ──────────────────────────
+
+test.describe('sample data on the admin screens', () => {
+  test.use({ httpCredentials: ADMIN });
+
+  /** Each screen that can show a sample, with its heading. */
+  const SCREENS = [
+    ['/admin/marketing', 'Marketing overview'],
+    ['/admin/marketing/bookings', 'Bookings'],
+    ['/admin/marketing/links', 'Links and QR'],
+    ['/admin/marketing/spend', 'Ad spend'],
+    ['/admin/marketing/health', 'Tracking health'],
+  ] as const;
+  const FILES = '/api/admin/marketing/offline-conversions?format=google-ads';
+
+  test('the one switch: "demo=1", given once, and never on the live site', () => {
+    const ASKED = ['1', true, ['1']] as const;
+    const NOT_ASKED = [undefined, null, false, '', '0', 'true', 'yes', 'on', '01', '1 ', ' 1', [], ['1', '1'], ['0', '1'], ['true']] as const;
+
+    // Anywhere but the live site: a preview, a laptop, a machine with nothing set.
+    for (const env of [{}, { VERCEL_ENV: 'preview' }, { VERCEL_ENV: 'development' }, { VERCEL_ENV: '' }]) {
+      for (const asked of ASKED) expect(sampleMode(asked, env), JSON.stringify({ asked, env })).toBe(true);
+      for (const asked of NOT_ASKED) expect(sampleMode(asked, env), JSON.stringify({ asked, env })).toBe(false);
+    }
+    // The live site: only real numbers, whatever the address says.
+    for (const env of [{ VERCEL_ENV: 'production' }, { VERCEL_ENV: ' production\n' }]) {
+      for (const asked of [...ASKED, ...NOT_ASKED]) expect(sampleMode(asked, env), JSON.stringify({ asked, env })).toBe(false);
+    }
+    // With no settings handed over it reads the server's own. This test run is not the live site.
+    expect(sampleMode('1')).toBe(true);
+    expect(sampleMode('true')).toBe(false);
+  });
+
+  test('every screen and the download ask that one switch, and none keeps a rule of its own', () => {
+    const askers = [
+      'app/admin/marketing/page.tsx',
+      'app/admin/marketing/bookings/page.tsx',
+      'app/admin/marketing/links/page.tsx',
+      'app/admin/marketing/spend/page.tsx',
+      'app/admin/marketing/health/page.tsx',
+      'app/api/admin/marketing/offline-conversions/route.ts',
+      'lib/marketing-reports.ts',
+    ];
+    for (const file of askers) {
+      const text = readFileSync(path.join(__dirname, '..', file), 'utf8');
+      expect(text, file).toMatch(/import \{ sampleMode \} from '(@\/lib|\.)\/sample-mode';/);
+      expect(text, file).toMatch(/\bsampleMode\(/);
+      // No reading of its own of what the address says about the sample.
+      expect(text, file).not.toMatch(/demo['"]?\)?\s*===\s*['"]1['"]/);
+    }
+    // The copy that used to sit with the made-up links is gone.
+    expect(readFileSync(path.join(__dirname, '..', 'lib/link-samples.ts'), 'utf8')).not.toMatch(/VERCEL_ENV|function sampleMode/);
+  });
+
+  test('every screen shows its sample for "?demo=1" and for no other spelling', async ({ page }) => {
+    for (const [screen, heading] of SCREENS) {
+      const h1 = page.getByRole('heading', { level: 1, name: new RegExp(`^${heading}`) });
+      const badge = page.getByText('Sample data', { exact: true });
+      await page.goto(`${screen}?demo=1`);
+      await expect(h1).toBeVisible();
+      await expect(badge, screen).toBeVisible();
+      for (const query of ['', '?demo=true', '?Demo=1', '?demo=1&demo=1']) {
+        await page.goto(`${screen}${query}`);
+        await expect(h1).toBeVisible();
+        await expect(badge, `${screen}${query}`).toHaveCount(0);
+      }
+    }
+  });
+
+  test('the download of showroom sales offers its made-up file by the same rule', async ({ request }) => {
+    const sample = await request.get(`${LOCAL}${FILES}&demo=1`, { maxRedirects: 0 });
+    expect(sample.status()).toBe(200);
+    expect(await sample.text()).toContain('SAMPLE-gclid-1');
+    // The test server has showroom reporting off, so without the sample there is no file at all.
+    for (const query of ['', '&demo=true', '&Demo=1', '&demo=1&demo=1', '&demo=0&demo=1']) {
+      const res = await request.get(`${LOCAL}${FILES}${query}`, { maxRedirects: 0 });
+      expect(res.status(), query).toBe(403);
+      expect(await res.text(), query).not.toContain('SAMPLE');
+    }
   });
 });
 

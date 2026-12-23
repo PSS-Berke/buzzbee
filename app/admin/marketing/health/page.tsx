@@ -14,6 +14,7 @@ import {
   type HealthData,
   type SendCounts,
 } from '@/lib/health-shapes';
+import { sampleMode } from '@/lib/sample-mode';
 import { REPORT_TZ, RETENTION } from '@/lib/tracking-config';
 
 // Staff only, and it reads the database on every visit: never built ahead of time.
@@ -132,11 +133,11 @@ function CoverageList({ coverage }: { coverage: IdentifierCoverage }) {
 export default async function MarketingHealthPage({
   searchParams,
 }: {
-  searchParams: Promise<{ demo?: string }>;
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
   const live = process.env.VERCEL_ENV === 'production';
   // The sample can never show on the live site, whatever the address says.
-  const demo = !live && (await searchParams).demo === '1';
+  const demo = sampleMode((await searchParams).demo);
   const data = demo ? HEALTH_SAMPLE : await load();
 
   const sends = data.week && data.month ? sendTable(data.week, data.month) : null;

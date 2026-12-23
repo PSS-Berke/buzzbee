@@ -15,6 +15,7 @@ import {
   type LinkField,
   type LinkSaveState,
 } from '@/lib/link-shapes';
+import { groupLabel } from '@/lib/marketing-report-math';
 import { UTM_VOCAB } from '@/lib/tracking-config';
 import CopyButton from './CopyButton';
 
@@ -309,7 +310,8 @@ export default function LinkBuilder({
           <dd className="mt-1 text-navy" data-testid="counts-as">
             {channel ? (
               <>
-                <span className="font-semibold">{channel.group}</span>
+                {/* The same plain name the overview and the list below give this channel. */}
+                <span className="font-semibold">{groupLabel(channel.group)}</span>
                 <span className="block text-xs text-gray-600 mt-0.5">{channel.name}</span>
                 {channel.group === 'Own' && (
                   <span className="block text-xs text-gray-600 mt-0.5">Credit stays with the ad that came first</span>

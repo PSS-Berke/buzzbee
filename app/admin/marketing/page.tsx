@@ -18,6 +18,7 @@ import {
   type Tile,
 } from '@/lib/marketing-report-math';
 import { loadOverview } from '@/lib/marketing-reports';
+import { sampleMode } from '@/lib/sample-mode';
 
 // The marketing overview: what came in over a period (bookings, showroom
 // sales, online orders, signups), what the ads cost, and which channel,
@@ -185,7 +186,10 @@ export default async function MarketingOverviewPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
-  const asked = parseReportParams(await searchParams);
+  const address = await searchParams;
+  // Whether the sample is asked for is read the way every other admin screen
+  // reads it (lib/sample-mode.ts): "demo=1", given once, and never on the live site.
+  const asked: ReportParams = { ...parseReportParams(address), demo: sampleMode(address.demo) };
   const { overview, sample } = await loadOverview(asked);
   // The links below only carry "sample" along when the sample is what is on screen.
   const params: ReportParams = { ...asked, demo: sample };

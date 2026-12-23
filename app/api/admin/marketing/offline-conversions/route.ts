@@ -4,6 +4,7 @@ import { csvResponse } from '@/lib/csv';
 import { dataManagerFile, googleAdsFile } from '@/lib/offline-conversions';
 import { sampleSold } from '@/lib/outcome-sample';
 import { soldForExport, storeSalesOn } from '@/lib/outcomes';
+import { sampleMode } from '@/lib/sample-mode';
 import { addDays, showroomToday } from '@/lib/slots';
 
 export const runtime = 'nodejs';
@@ -48,8 +49,9 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Pass ?format=google-ads or ?format=data-manager.' }, { status: 400 });
   }
 
-  // Made-up sales for checking the screen's links without a database. Never on the live site.
-  const demo = process.env.VERCEL_ENV !== 'production' && params.get('demo') === '1';
+  // Made-up sales for checking the screen's links without a database. Never on
+  // the live site: the same switch as the screens, read the same way.
+  const demo = sampleMode(params.getAll('demo'));
   if (!demo && !storeSalesOn()) {
     return new NextResponse('Showroom sales are switched off, so there is no file to download.', {
       status: 403,

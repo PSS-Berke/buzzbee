@@ -1,7 +1,9 @@
 // The steps of saving what staff recorded for a booking, and of telling Google
 // and Meta about it: read the booking, decide what goes out
 // (lib/outcome-shapes.ts `planReport`), send each report through the log of
-// sends, and write the reported amount on the booking.
+// sends, and write the reported amount on the booking. Last come the steps of
+// the nightly retry, which runs a report again for the bookings a platform
+// refused.
 //
 // lib/outcomes.ts is the door the admin screen uses; it hands these steps the
 // live database and the real senders. They live here, with both passed in, so
@@ -11,14 +13,24 @@
 // right after a sale went through.
 
 import {
+  failedReports,
   getBooking,
+  isMissingTable,
   markReported,
   markReportedFromLog,
   saleAcceptedAt,
   setOutcome,
   type SetOutcomeInput,
 } from './outcome-queries';
-import { planReport, type PlannedSend, type ReportContext, type StopReason } from './outcome-shapes';
+import {
+  REPORT_WINDOW_DAYS,
+  SWEEP_MAX_BOOKINGS,
+  planReport,
+  sweepList,
+  type PlannedSend,
+  type ReportContext,
+  type StopReason,
+} from './outcome-shapes';
 // Types only, so nothing from the server-only modules is loaded here.
 import type { BookingOutcomeRow } from './marketing-db';
 import type { SendKey, SendOutcome, SendResult } from './send-once';
@@ -219,4 +231,111 @@ export async function reportSteps(tools: ReportTools, reservationId: number): Pr
     console.error(`${TAG} booking ${reservationId}: report stopped`, why(err));
     return { ...result, stopped: 'error' };
   }
+}
+
+// ── The nightly retry ───────────────────────────────────────────────────────
+
+/**
+ * How many refused reports are read at most. A booking has up to three, and
+ * some have nothing left to send (lib/outcome-shapes.ts `sweepList` drops
+ * them), so this is well above the number of bookings tried in a night.
+ */
+const SWEEP_READ_LIMIT = SWEEP_MAX_BOOKINGS * 10;
+
+/** Everything the nightly retry reaches outside itself for. */
+export interface SweepTools {
+  /** The database, for reading. */
+  read: Q;
+  /** Report one booking again: `reportSteps` with the live tools (lib/outcomes.ts `reportOutcome`). */
+  report: (reservationId: number) => Promise<ReportResult>;
+  /** TRACK_STORE_SALES is "on". */
+  switchOn: boolean;
+  /** This is the live site. */
+  production: boolean;
+  /** The password for reporting to Google Analytics is set. */
+  gaReady: boolean;
+  /** The password for reporting to Meta is set. */
+  metaReady: boolean;
+  /** No booking is started once this long has passed. One that is under way is not cut short. */
+  budgetMs: number;
+  /** The time in milliseconds, for tests that fix the clock. */
+  clock?: () => number;
+}
+
+export interface SweepResult {
+  /** Why nothing was looked at, when nothing was. */
+  stopped?: 'switch_off' | 'not_live' | 'error';
+  /** Bookings with a refused report worth another try. */
+  found: number;
+  /** Bookings reported again in this run. */
+  tried: number;
+  /** Of those, the ones where a platform took a report this time. */
+  delivered: number;
+  /** Of those, the ones whose run broke off. */
+  errors: number;
+  /** Bookings not started because the time ran out. The next night finds them again. */
+  leftForLater: number;
+}
+
+/**
+ * Report again the bookings that have a report Google or Meta refused, so a
+ * showroom sale is not lost because nobody pressed its button a second time.
+ * Run once a night by lib/marketing-jobs.ts.
+ *
+ * It sends nothing itself. Each booking goes through `tools.report`, the same
+ * run a press of its button starts: planned afresh from the saved row, sent
+ * through the log of sends, closed after the reporting window. So what a
+ * platform already took is not sent twice, and a visitor who may not be
+ * reported is still not reported.
+ *
+ * One booking at a time, so a platform that is having a bad night is not
+ * handed twenty requests at once. Never throws, and one booking that fails
+ * does not stop the ones after it.
+ */
+export async function sweepSteps(tools: SweepTools): Promise<SweepResult> {
+  const result: SweepResult = { found: 0, tried: 0, delivered: 0, errors: 0, leftForLater: 0 };
+  // Checked before anything is read: with the switch off this does no work at all.
+  if (!tools.switchOn) return { ...result, stopped: 'switch_off' };
+  if (!tools.production) return { ...result, stopped: 'not_live' };
+
+  const clock = tools.clock ?? Date.now;
+  const started = clock();
+  let ids: number[];
+  try {
+    const failed = await failedReports(tools.read, { windowDays: REPORT_WINDOW_DAYS, limit: SWEEP_READ_LIMIT });
+    ids = sweepList({
+      switchOn: tools.switchOn,
+      production: tools.production,
+      gaReady: tools.gaReady,
+      metaReady: tools.metaReady,
+      failed,
+      now: new Date(started),
+    });
+  } catch (err) {
+    // The tables are made with the first booking after this release. Until
+    // then nothing can have been refused.
+    if (isMissingTable(err)) return result;
+    console.error(`${TAG} nightly retry: the refused reports could not be read`, why(err));
+    return { ...result, stopped: 'error' };
+  }
+  result.found = ids.length;
+
+  for (const id of ids) {
+    if (clock() - started >= tools.budgetMs) break;
+    result.tried += 1;
+    try {
+      const report = await tools.report(id);
+      if (report.stopped === 'error') result.errors += 1;
+      // Everything a platform already had comes back as "duplicate", so an
+      // "ok" here is a report that was refused before and has now arrived.
+      else if (Object.values(report.sends).includes('ok')) result.delivered += 1;
+    } catch (err) {
+      // `reportSteps` does not throw. Should a run ever do so, the bookings after it are still tried.
+      result.errors += 1;
+      console.error(`${TAG} booking ${id}: nightly retry broke off`, why(err));
+    }
+  }
+  result.leftForLater = result.found - result.tried;
+  if (result.found) console.log(`${TAG} nightly retry`, JSON.stringify(result));
+  return result;
 }

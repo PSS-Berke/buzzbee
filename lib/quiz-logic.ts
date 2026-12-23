@@ -363,49 +363,66 @@ function getFirmnessReason(firmness: 'Soft' | 'Medium' | 'Firm'): string {
   return reasons[firmness];
 }
 
+/**
+ * The line each result screen shows above the bed's name. The one copy: the
+ * "your match" email reads it from here too (lib/lead-shapes.ts `quizMatch`),
+ * so what arrives in the inbox says what the screen said. It is a record of
+ * every bed the quiz can recommend, so a bed added without its line stops the
+ * build.
+ */
+export const QUIZ_HEADLINES: Readonly<Record<RecommendedProduct, string>> = {
+  nod: 'Simple Comfort, Exceptional Value',
+  slumber: 'Relief and Recovery While You Sleep',
+  dream: 'Cool, Comfortable Sleep Awaits',
+  'studio-10': 'Clean Design, Smart Value',
+  'studio-12': 'Undisturbed Sleep by Design',
+  'studio-hybrid': 'Balanced Hybrid Comfort',
+  'studio-hybrid-firm': 'Firm Support, Hybrid Performance',
+};
+
 function getResultMessaging(
   product: RecommendedProduct,
   scores: ProductScores
 ): { headline: string; reason: string } {
   const messages: Record<RecommendedProduct, { headline: string; reason: string }> = {
     nod: {
-      headline: 'Simple Comfort, Exceptional Value',
+      headline: QUIZ_HEADLINES.nod,
       reason:
         scores.nod > 10
           ? "You know what you want — quality sleep without overpaying. The Busby Nod delivers exactly that: essential comfort, solid support, and American craftsmanship."
           : "Based on your sleep profile, you don't need the bells and whistles. The Busby Nod gives you everything essential for great sleep — comfort, support, and durability.",
     },
     slumber: {
-      headline: 'Relief and Recovery While You Sleep',
+      headline: QUIZ_HEADLINES.slumber,
       reason:
         scores.slumber > 12
           ? "Your body deserves extra care. The Busby Slumber's natural latex and plush foam layers were designed for sleepers like you — contouring to pressure points and helping you wake up refreshed and pain-free."
           : "The Busby Slumber is your match. Its pressure-relieving comfort layers and motion isolation will help you get the restorative sleep your body needs.",
     },
     dream: {
-      headline: 'Cool, Comfortable Sleep Awaits',
+      headline: QUIZ_HEADLINES.dream,
       reason:
         scores.dream > 12
           ? "Temperature regulation is clearly key to your best sleep. The Busby Dream combines Joma® Wool-infused CoolGel quilting with natural latex to actively dissipate heat — you'll notice the difference from night one."
           : "The Busby Dream is perfect for you. With premium cooling materials and seven precision-engineered layers, it delivers the temperature-regulated, luxurious sleep experience you're looking for.",
     },
     'studio-10': {
-      headline: 'Clean Design, Smart Value',
+      headline: QUIZ_HEADLINES['studio-10'],
       reason:
         "You want quality sleep without the extras — and you like the Studio approach. The Studio 10's three-layer foam build delivers essential comfort and honest support.",
     },
     'studio-12': {
-      headline: 'Undisturbed Sleep by Design',
+      headline: QUIZ_HEADLINES['studio-12'],
       reason:
         "The Studio 12 is your match. Its motion-isolating core and contouring comfort layer absorb pressure and movement, so you get the restorative, undisturbed sleep your body needs.",
     },
     'studio-hybrid': {
-      headline: 'Balanced Hybrid Comfort',
+      headline: QUIZ_HEADLINES['studio-hybrid'],
       reason:
         'The Studio Hybrid is built for you. Seven precision-engineered layers pair premium foams with a pocketed-coil core for a balanced medium feel, zero motion transfer, and cool, pressure-relieving sleep.',
     },
     'studio-hybrid-firm': {
-      headline: 'Firm Support, Hybrid Performance',
+      headline: QUIZ_HEADLINES['studio-hybrid-firm'],
       reason:
         'The Studio Hybrid Firm is built for you. It shares the same seven-layer pocketed-coil build as the Studio Hybrid, topped with a firmer comfort layer for the flatter, more supportive surface your sleep style calls for.',
     },

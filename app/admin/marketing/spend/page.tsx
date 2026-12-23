@@ -1,10 +1,6 @@
-import {
-  SAMPLE_SPEND_COVERAGE,
-  SAMPLE_SPEND_MONTHS,
-  SAMPLE_UNMATCHED_SPEND,
-  sampleMode,
-} from '@/lib/link-samples';
+import { SAMPLE_SPEND_COVERAGE, SAMPLE_SPEND_MONTHS, SAMPLE_UNMATCHED_SPEND } from '@/lib/link-samples';
 import { reportDay } from '@/lib/link-shapes';
+import { sampleMode } from '@/lib/sample-mode';
 import { readSpendByMonth, readSpendCoverage, readUnmatchedSpend } from '@/lib/spend';
 import type { SpendCoverageRow } from '@/lib/spend-queries';
 import { importSpendAction } from './actions';

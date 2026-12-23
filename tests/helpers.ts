@@ -1,3 +1,5 @@
+import AxeBuilder from '@axe-core/playwright';
+import type { Locator } from '@playwright/test';
 import { test as base, expect, type BrowserContext, type Page } from '@playwright/test';
 
 /**
@@ -198,4 +200,60 @@ export async function withGpc(context: BrowserContext): Promise<void> {
     Object.defineProperty(Navigator.prototype, 'globalPrivacyControl', { get: () => true, configurable: true });
   });
   await context.setExtraHTTPHeaders({ 'Sec-GPC': '1' });
+}
+
+// ── Admin screens: scans and button presses ─────────────────────────────────
+
+const SEVERE = new Set(['critical', 'serious']);
+
+/**
+ * The accessibility scan of tests/a11y.spec.ts, for a page that is already
+ * open: fails on any critical or serious finding. Give the page's title and
+ * that is checked as well.
+ *
+ * Use this for every scan of an admin screen, not a scan of your own. After a
+ * button that runs on the server (a Server Action), Next fetches the page again
+ * and draws it from the answer: whenever the press saved something or led to
+ * another address, and today after every press, because proxy.ts renews the
+ * staff cookie on the press itself and Next reads a cookie set there as
+ * "something changed". The title is the last part of that answer to arrive.
+ * If the page is drawn before it does, the old <title> is already out and the
+ * new one is held back for about a third of a second, and for that long the
+ * page has no <title> at all. A scan that lands in the gap reports
+ * "document-title" for a page no visitor ever sees.
+ *
+ * So the scan waits for the title first, and when a missing title is the ONLY
+ * thing it found, it looks again. Anything else it finds fails at once, and a
+ * title that stays away fails too.
+ */
+export async function expectNoSevereViolations(page: Page, title?: string | RegExp): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    await expect(page).toHaveTitle(title ?? /\S/);
+    const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+    const severe = results.violations.filter((v) => SEVERE.has(v.impact ?? ''));
+    const titleBlinked = severe.length > 0 && severe.every((v) => v.id === 'document-title');
+    if (titleBlinked && attempt < 5) continue;
+    const report = severe.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.slice(0, 5).map((n) => n.html) }));
+    expect(severe, JSON.stringify(report, null, 2)).toEqual([]);
+    return;
+  }
+}
+
+/**
+ * Press a button that runs on the server (a Server Action), and come back once
+ * the server's whole answer has arrived. What the test looks at next is then
+ * the answer, not the moment before it.
+ *
+ * Use this for every such press on an admin screen. It knows the press by its
+ * post: sent by the page's own code it names the action in a header, and sent
+ * as a plain form, with scripts switched off, it is the page's own way to the
+ * next address.
+ */
+export async function pressAndWait(page: Page, button: Locator): Promise<void> {
+  const answer = page.waitForResponse((r) => {
+    const request = r.request();
+    return request.method() === 'POST' && (request.headers()['next-action'] !== undefined || request.isNavigationRequest());
+  });
+  await button.click();
+  await (await answer).finished();
 }

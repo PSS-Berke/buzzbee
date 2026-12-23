@@ -34,6 +34,10 @@ import type { Q } from './sql-types';
 // cleared. The amount of a sale is written on the booking the moment a platform
 // takes it, and is what any later report of that sale carries.
 //
+// A report a platform refused is tried again: by the next press of that
+// booking's button, and every night without anyone pressing (the retry in
+// lib/marketing-jobs.ts), until the platform takes it or the window closes.
+//
 // The rules are in lib/outcome-shapes.ts, the SQL in lib/outcome-queries.ts and
 // the steps of one report in lib/outcome-steps.ts, all tested. This file hands
 // them the live database and the real senders.

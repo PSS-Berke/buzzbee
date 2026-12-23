@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import type { Locator, Page } from '@playwright/test';
 import { getProductBySlug } from '../data/products';
 import {
@@ -14,7 +16,7 @@ import {
 } from '../lib/lead-shapes';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import { sha256 } from '../lib/order-events';
-import { calculateResult, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
+import { QUIZ_HEADLINES, calculateResult, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
 import { contextFrom, contextRowFrom, type RequestFacts } from '../lib/request-shapes';
 import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
 import { metaEventBody, type MetaEventInput } from '../lib/server-event-shapes';
@@ -696,6 +698,21 @@ test.describe('the quiz result a signup names', () => {
     expect([...new Set(differs)]).toEqual([]);
     // Every bed the quiz can recommend came up, so every line was compared.
     expect([...bedsSeen].sort()).toEqual([...QUIZ_BEDS].sort());
+  });
+
+  test('there is one copy of those lines: the quiz holds them, and the email reads them from there', () => {
+    // A line for each bed the quiz can recommend, no more and no fewer.
+    expect(Object.keys(QUIZ_HEADLINES).sort()).toEqual([...QUIZ_BEDS].sort());
+    for (const [productSlug, line] of Object.entries(QUIZ_HEADLINES)) {
+      expect(quizMatch({ productSlug, firmness: 'Medium' })!.headline, productSlug).toBe(line);
+    }
+    // The file that reads a signup holds none of the lines itself, and the quiz's file holds each once.
+    const reader = readFileSync(path.join(__dirname, '..', 'lib/lead-shapes.ts'), 'utf8');
+    const quiz = readFileSync(path.join(__dirname, '..', 'lib/quiz-logic.ts'), 'utf8');
+    for (const line of Object.values(QUIZ_HEADLINES)) {
+      expect(reader, line).not.toContain(line);
+      expect(quiz.split(line), line).toHaveLength(2);
+    }
   });
 
   test('wording sent with the request is never used', () => {
