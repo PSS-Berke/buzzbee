@@ -1,15 +1,17 @@
 import type { Touch } from './attribution';
-import { isDirect, isOwned } from './channels';
+import { standsBack } from './channels';
 
 /**
  * How the credit for one booking or order is shared between the visits that led
  * to it. A report can show "the last ad or link", "the first visit", or an equal
  * share for each.
  *
- * Two kinds of visit stand back whenever anything else is in the path: a direct
- * visit (typed the address, a bookmark) and a link in our own emails or printed
- * pieces. Without that rule the ad that found a customer would lose the sale to
- * the bookmark they came back through, or to our own reminder email.
+ * Three kinds of visit stand back whenever anything else is in the path: a
+ * direct visit (typed the address, a bookmark), a link in our own emails or
+ * printed pieces, and a return from a payment page (lib/channels.ts
+ * `standsBack`). Without that rule the ad that found a customer would lose the
+ * sale to the bookmark they came back through, to our own reminder email, or to
+ * the payment company they paid with.
  */
 
 export type AttributionModel = 'first' | 'last' | 'linear';
@@ -23,9 +25,9 @@ export function creditPath(path: Touch[], model: AttributionModel): Array<{ inde
 
   const earned: number[] = [];
   path.forEach((touch, index) => {
-    if (!isDirect(touch) && !isOwned(touch)) earned.push(index);
+    if (!standsBack(touch)) earned.push(index);
   });
-  // Nothing but direct visits and our own links: then they are all there is to credit.
+  // Nothing but visits that stand back: then they are all there is to credit.
   const eligible = earned.length ? earned : path.map((_, index) => index);
 
   if (model === 'first') return [{ index: eligible[0], weight: 1 }];

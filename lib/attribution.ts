@@ -19,10 +19,11 @@
  * click, so it can point at one person. Click ids stay on the device and are
  * sent to our server only with a booking, an order or a signup. While a visitor
  * is opted out (our switch, Global Privacy Control, or a visit from Europe) no
- * new click id is stored, and pressing the switch also forgets the ones stored
- * before (`stripClickIds`). The tags and the referring site are still kept, so
- * we still know which ad or link it was, only not which click. Nothing the
- * visitor typed is kept here.
+ * click id is stored, and the ones stored before are removed: at once when the
+ * switch is pressed, and otherwise on the next page the opted-out browser opens
+ * (`stripClickIds`, run by lib/privacy.ts `forgetAdIdentifiers`). The tags and
+ * the referring site are still kept, so we still know which ad or link it was,
+ * only not which click. Nothing the visitor typed is kept here.
  */
 
 import { channelLabel, isDirect, isPaymentReferrer } from './channels';
@@ -450,10 +451,11 @@ function withoutClickIds(t: Touch): Touch {
 }
 
 /**
- * Forget the ad click ids this browser has stored. Run when a visitor presses
- * the opt-out switch: a click id is what lets an ad platform tie a later booking
- * to one person's click. While the opt-out stands, `captureArrival` stores no
- * new one.
+ * Forget the ad click ids this browser has stored: a click id is what lets an
+ * ad platform tie a later booking to one person's click. Run for an opted-out
+ * visitor by lib/privacy.ts `forgetAdIdentifiers`, when the opt-out switch is
+ * pressed and on every page load after that. While the opt-out stands,
+ * `captureArrival` stores no new one.
  */
 export function stripClickIds(): void {
   if (typeof window === 'undefined') return;

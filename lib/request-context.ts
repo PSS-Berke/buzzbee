@@ -25,8 +25,8 @@ import { contextFrom, contextRowFrom } from './request-shapes';
 //   or Meta from the server unless this is true.
 //
 // For an opted-out visitor the Google and Meta browser ids, the ad click ids
-// and the IP address are left out of the answer altogether, so no later step
-// can store or send them by mistake.
+// (the ones inside the arrivals too) and the IP address are left out of the
+// answer altogether, so no later step can store or send them by mistake.
 //
 // The reading itself is done by lib/request-shapes.ts, which needs no server
 // and so can be tested with plain values. This file only collects the request's
@@ -62,15 +62,23 @@ export interface RequestContext {
   /** The same page as origin + path, with no query string. */
   pageUrl: string;
   /**
-   * What the form sent, cleaned. The arrivals in here still hold their ad click
-   * ids, opted out or not, because the plain name of a visit ("Google ad") is
-   * read from them. For anything stored or sent, take the ids from `clickIds`.
+   * What the form sent, cleaned. For an opted-out visitor every ad click id has
+   * been taken out of these arrivals; the tags, the referring site and the
+   * landing page are still there. So do not work out the plain name of a visit
+   * from here: without its click id an ad can read as "not an ad". Use `channel`
+   * and `channelGroup`, which were read before the ids were removed. For
+   * anything stored or sent, take the ids from `clickIds`.
    */
   attribution?: Attribution;
-  /** The arrival this conversion is credited to: the latest that was not direct and not our own link. */
+  /**
+   * The arrival this conversion is credited to: the latest that was not direct,
+   * not our own link and not a return from a payment page. For an opted-out
+   * visitor it holds no ad click id either.
+   */
   credited?: Touch;
-  /** Plain name of that arrival, e.g. "Instagram ad". */
+  /** Plain name of that arrival, e.g. "Instagram ad". Right for an opted-out visitor too. */
   channel?: string;
+  /** The broad bucket of that arrival, e.g. "Paid Social". Right for an opted-out visitor too. */
   channelGroup: ChannelGroup;
   /** The latest ad click id per platform. Empty when opted out. */
   clickIds: Record<string, string>;

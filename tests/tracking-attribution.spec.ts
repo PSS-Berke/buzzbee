@@ -193,6 +193,18 @@ test('a tagged link on our own pages fills in an arrival that only half says whe
   expect(after.path).toEqual([filled]);
 });
 
+test('a tagged link on our own pages does not rename a Google ad that an opted-out browser kept without its click id', async ({ page, context }) => {
+  await withGpc(context);
+  // Google's own tagging and nothing of ours, from an app that sends no referrer.
+  // The click id is not kept, so the two marks Google Ads adds are all that says "an ad".
+  const ad = await arrive(page, '/terms?gad_source=1&gad_campaignid=2233&gclid=GoogleClick1');
+  expect(ad.last).toEqual({ gad_source: '1', gad_campaignid: '2233', landing: '/terms', at: expect.any(String) });
+  expect(ad.path).toEqual([ad.last]);
+
+  const after = await arrive(page, '/appointment?utm_source=instagram&utm_medium=social&utm_campaign=bio', LOCAL + '/linkinbio');
+  expect(after).toEqual(ad);
+});
+
 test('our own emails and printed pieces join the path but never take the credit', async ({ page }) => {
   const before = await arrive(page, PAID);
   const { first, last, path } = await arrive(page, '/appointment?utm_source=busby&utm_medium=email&utm_campaign=booking-reminder');
