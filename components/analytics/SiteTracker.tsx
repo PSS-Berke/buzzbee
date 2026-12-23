@@ -4,7 +4,7 @@ import dynamic from 'next/dynamic';
 import { usePathname } from 'next/navigation';
 import { useEffect, useSyncExternalStore } from 'react';
 import { trackContactClick, trackCta, trackDirections, trackSocialClick, trackVideo } from '@/lib/events';
-import { refreshOptOut } from '@/lib/privacy';
+import { forgetAdIdentifiers, isOptedOut, refreshOptOut } from '@/lib/privacy';
 import { debugOn, ensureArrival, isLiveSite, label, subscribeDebug } from '@/lib/tracker';
 import { CONTACT_TARGETS, SOCIAL_HOSTS } from '@/lib/tracking-config';
 
@@ -15,8 +15,9 @@ import { CONTACT_TARGETS, SOCIAL_HOSTS } from '@/lib/tracking-config';
  * counting anywhere on the site (phone, text and email links, directions, social
  * links, marked buttons, videos) and reports each through lib/events.ts. Most of
  * those links sit in pages that have no code of their own, and this way they
- * need none. It also renews the opt-out cookie once a day and shows the on-page
- * event list when that is switched on.
+ * need none. It also renews the opt-out cookie once a day, clears the ad
+ * identifiers an opted-out browser still holds from earlier visits, and shows
+ * the on-page event list when that is switched on.
  *
  * What it looks at is deliberately narrow. It reads where a link goes, never
  * what it says: not the text, not a label, not a tooltip, not a form field, not
@@ -171,6 +172,13 @@ export default function SiteTracker() {
   const debug = useSyncExternalStore(subscribeDebug, debugOn, () => false);
 
   useEffect(() => {
+    // An opted-out browser keeps no ad identifiers: not the click ids the site
+    // remembered, not the cookies the Google and Meta tags set on a visit
+    // before the opt-out (or before Global Privacy Control was turned on).
+    // Once per page load, and on staff pages like anywhere else: this is about
+    // the browser, not the page. A staff browser is "internal", which is not
+    // opted out, so nothing of its is cleared unless it is opted out as well.
+    if (isOptedOut()) forgetAdIdentifiers();
     if (!onStaffPage()) {
       ensureArrival();
       refreshOptOut();

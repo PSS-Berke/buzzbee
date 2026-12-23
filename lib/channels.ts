@@ -13,12 +13,20 @@ import { CLICK_ID_KEYS, PAYMENT_HOSTS, UTM_VOCAB } from './tracking-config';
  * Google's order, so our numbers can be laid next to Google's. Where we know
  * more than a tagged link says, we use it:
  * - an ad platform's click id proves an ad, whatever the tags say
+ * - so do the two marks Google Ads adds to every ad's landing address
+ *   (gad_source, gad_campaignid), which are all an opted-out browser keeps of
+ *   an ad click
  * - our own emails and printed pieces get a bucket of their own ("Own")
  * - QR codes, mailers, TV and the like are "Offline"
  * - a medium that names its channel outright (email, text message, social ad)
  *   is believed before the site it names
  * - AI assistants are found by their address, because they rarely tag links
+ * - a search engine's mail, documents, chat, sign-in and help pages are not its
+ *   search page
  * - coming back from a payment page is not a visit from another site
+ * And one of Google's rules is left out: a campaign with "shop" in its name is
+ * not a shopping ad here. This business runs none, and the name alone would put
+ * the same campaign in two buckets, with and without its click id.
  *
  * This file must not load lib/attribution.ts (that file loads this one). It
  * takes the type from there and every list from lib/tracking-config.ts.
@@ -46,8 +54,10 @@ export const CHANNEL_GROUPS = [
 
 export type ChannelGroup = (typeof CHANNEL_GROUPS)[number];
 
-// Google's own patterns for a tagged link's medium and campaign, word for word
+// Google's own patterns for a tagged link's medium, word for word
 // (support.google.com/analytics/answer/9756891). Matched on lower-cased text.
+// Google also reads a campaign's name with the shopping pattern. We read only
+// the medium with it (see the top of this file).
 const PAID_MEDIUM_RE = /^(.*cp.*|ppc|retargeting|paid.*)$/;
 const SHOP_RE = /^(.*(([^a-df-z]|^)shop|shopping).*)$/;
 const VIDEO_MEDIUM_RE = /^(.*video.*)$/;
@@ -134,13 +144,50 @@ function knownSources(): Map<string, SourceKind> {
 const TWO_PART_ENDINGS = new Set(['co', 'com', 'net', 'org', 'ne', 'or', 'ac', 'gov', 'edu']);
 
 /**
+ * The parts of a search engine's site that are not its search page: mail,
+ * documents, chat, notes, photos, the sign-in and account pages, the help pages
+ * and the like, by the first part of their address ("mail" in
+ * "mail.google.com"). A link opened from one of those was passed on by
+ * somebody; nobody searched for it.
+ *
+ * News, maps, images, scholar and the camera search are left off on purpose:
+ * people do search there.
+ */
+const NOT_SEARCH_PARTS = new Set([
+  'mail',
+  'docs',
+  'drive',
+  'sites',
+  'classroom',
+  'business',
+  'accounts',
+  'calendar',
+  'meet',
+  'chat',
+  'keep',
+  'forms',
+  'photos',
+  'contacts',
+  'myaccount',
+  'support',
+]);
+
+/** A search engine found by its name inside a longer address, unless the address is one of its other services. */
+function unlessOtherService(kind: SourceKind | undefined, partsInFront: string[]): SourceKind | undefined {
+  return kind === 'search' && partsInFront.some((part) => NOT_SEARCH_PARTS.has(part)) ? undefined : kind;
+}
+
+/**
  * What kind of site a name is. `value` is a lower-cased utm_source ("google",
  * "l.instagram.com") or the address a visit came from ("www.google.co.uk").
  *
  * Google's lists name some addresses in full and most sites only by their bare
  * name, so an address is tried three ways: as it is, then as part of a listed
  * site ("uk.pinterest.com" under "pinterest.com"), then by the site's own name
- * ("google" in "google.co.uk").
+ * ("google" in "google.co.uk"). The last two would also take Gmail for Google
+ * search and Yahoo Mail for Yahoo search, so a search engine's other services
+ * are left out there. An address Google's lists name in full keeps the kind
+ * Google gave it.
  */
 function sourceKind(value: string | undefined): SourceKind | undefined {
   if (!value) return undefined;
@@ -152,13 +199,14 @@ function sourceKind(value: string | undefined): SourceKind | undefined {
   const parts = name.split('.');
   for (let i = 1; i < parts.length - 1; i++) {
     const parent = known.get(parts.slice(i).join('.'));
-    if (parent) return parent;
+    if (parent) return unlessOtherService(parent, parts.slice(0, i));
   }
   const n = parts.length;
-  const own = n >= 3 && parts[n - 1].length === 2 && TWO_PART_ENDINGS.has(parts[n - 2]) ? parts[n - 3] : parts[n - 2];
+  const at = n >= 3 && parts[n - 1].length === 2 && TWO_PART_ENDINGS.has(parts[n - 2]) ? n - 3 : n - 2;
+  const own = parts[at];
   // Short names are left out here: "ig" is Instagram in a tagged link, but
   // "ig.com" is somebody else's site.
-  return own.length >= 4 ? known.get(own) : undefined;
+  return own.length >= 4 ? unlessOtherService(known.get(own), parts.slice(0, at)) : undefined;
 }
 
 function hostOf(url: string | undefined): string | undefined {
@@ -185,15 +233,15 @@ export function channelGroup(t?: Touch): ChannelGroup {
 
   const source = t.utm_source?.trim().toLowerCase() ?? '';
   const medium = t.utm_medium?.trim().toLowerCase() ?? '';
-  const campaign = t.utm_campaign?.trim().toLowerCase() ?? '';
   // "ads" and "ad" are not in Google's pattern, but `channelLabel` has always read them as paid.
   const paid = PAID_MEDIUM_RE.test(medium) || medium === 'ads' || medium === 'ad';
   const display = DISPLAY_MEDIUMS.has(medium);
 
   // 1. An ad platform's click id. Only an ad click carries one, so it outranks
   //    any tag. Google's and Microsoft's are search ads unless the link itself
-  //    says shopping or banner.
-  if (t.gclid || t.gbraid || t.wbraid || t.msclkid) {
+  //    says shopping or banner. A Google ad known only by Google's marks (the
+  //    browser kept no click id) is read the same way.
+  if (t.gclid || t.gbraid || t.wbraid || t.msclkid || isGoogleAdByMark(t)) {
     if (display) return 'Display';
     if (SHOP_RE.test(medium)) return 'Paid Shopping';
     return 'Paid Search';
@@ -218,7 +266,9 @@ export function channelGroup(t?: Touch): ChannelGroup {
   if (source || medium) {
     const ai = AI_ASSISTANTS.has(source.replace(/^www\./, ''));
     const kind = ai ? undefined : sourceKind(source);
-    const shopping = kind === 'shopping' || SHOP_RE.test(campaign);
+    // By the site alone. Google would also go by a campaign's name; we do not
+    // (see the top of this file).
+    const shopping = kind === 'shopping';
     if (paid) {
       if (shopping) return 'Paid Shopping';
       // "microsoft" is how some tag Bing ads. Not in Google's list, and not
@@ -303,7 +353,8 @@ function taggedName(source: string | undefined, medium: string | undefined): str
  * These names are saved with every order and booking, so a touch that had a
  * name before must keep it: change one and the same source shows up as two rows
  * in every report. New names are only given where the old answer was the raw
- * tags, "Link on <site>", or nothing.
+ * tags, "Link on <site>", or nothing. The one exception is Gemini, which used
+ * to read as a Google search because its address ends in google.com.
  */
 export function channelLabel(t: Touch): string {
   const source = t.utm_source?.toLowerCase();
@@ -312,7 +363,7 @@ export function channelLabel(t: Touch): string {
   const ref = hostOf(t.referrer);
   const metaName = source ? META_SOURCES.get(source) : undefined;
 
-  if (t.gclid || t.gbraid || t.wbraid || (source === 'google' && paid)) return 'Google ad';
+  if (t.gclid || t.gbraid || t.wbraid || (source === 'google' && paid) || isGoogleAdByMark(t)) return 'Google ad';
   if (metaName) return paid || t.fbclid ? `${metaName} ad` : `${metaName} (not an ad)`;
   if (t.fbclid) {
     if (ref?.includes('instagram')) return 'Instagram ad';
@@ -331,17 +382,25 @@ export function channelLabel(t: Touch): string {
   const named = taggedName(source, medium);
   if (source) return named ?? `${t.utm_source}${t.utm_medium ? ` / ${t.utm_medium}` : ''}`;
   if (ref) {
+    // Before the search engines: Gemini lives at gemini.google.com, and the
+    // next line would take it for a Google search.
+    const assistant = AI_ASSISTANTS.get(ref);
+    if (assistant) return `${assistant} (AI assistant)`;
     if (/(^|\.)google\./.test(ref)) return 'Google search (not an ad)';
     if (ref.includes('bing.com')) return 'Bing search (not an ad)';
     if (ref.includes('duckduckgo') || ref.includes('yahoo.')) return 'Web search (not an ad)';
     if (ref.includes('instagram.com')) return 'Instagram (not an ad)';
     if (ref.includes('facebook.com')) return 'Facebook (not an ad)';
     if (ref.includes('yelp.')) return 'Yelp';
-    const assistant = AI_ASSISTANTS.get(ref);
-    if (assistant) return `${assistant} (AI assistant)`;
     return named ?? `Link on ${ref}`;
   }
-  return named ?? 'Direct visit, typed the address or a bookmark';
+  if (named) return named;
+  // Known by nothing but a Google id that the rules above have no name for:
+  // its display ads' click id, or the id on its free product listings. Without
+  // these two lines such a visit would be called direct.
+  if (t.dclid) return 'Google display ad';
+  if (t.srsltid) return 'Google free listing';
+  return 'Direct visit, typed the address or a bookmark';
 }
 
 // ── Small checks ────────────────────────────────────────────────────────────
@@ -352,15 +411,55 @@ export function isPaymentReferrer(host: string): boolean {
   return PAYMENT_HOSTS.some((p) => h === p || h.endsWith(`.${p}`));
 }
 
-/** A visit that came from nowhere we can name: no ad tag, no click id, no referring site. */
+function hasClickId(t: Touch): boolean {
+  return CLICK_ID_KEYS.some((k) => t[k]);
+}
+
+/**
+ * A Google ad known only by the marks Google Ads adds to the landing address of
+ * every ad (gad_source, gad_campaignid), with no click id beside them. That is
+ * what an opted-out browser keeps of an ad click (lib/attribution.ts), so
+ * without this the ad would be taken for a direct visit or an ordinary search.
+ * Next to any click id, the click id decides as it always has.
+ */
+function isGoogleAdByMark(t: Touch): boolean {
+  return Boolean(t.gad_source || t.gad_campaignid) && !hasClickId(t);
+}
+
+/** A visit that came from nowhere we can name: no ad tag, no click id, no mark of a Google ad, no referring site. */
 export function isDirect(t: Touch | undefined): boolean {
   if (!t) return true;
   if (t.utm_source || t.utm_medium || t.referrer) return false;
-  // Any click id means an ad brought this visitor.
-  return !CLICK_ID_KEYS.some((k) => t[k]);
+  // Any click id means an ad brought this visitor. So do Google's own marks.
+  return !hasClickId(t) && !t.gad_source && !t.gad_campaignid;
 }
 
 /** A link in our own emails or printed pieces. Kept in the path, never given the credit. */
 export function isOwned(t: Touch | undefined): boolean {
   return Boolean(t && (t.owned || t.utm_source?.toLowerCase() === UTM_VOCAB.ownedSource));
+}
+
+/** Coming back from a payment page and nothing more: no tag, no click id, only that page as the referring site. */
+function isPaymentReturn(t: Touch): boolean {
+  if (t.utm_source || t.utm_medium || hasClickId(t) || t.gad_source || t.gad_campaignid) return false;
+  const host = hostOf(t.referrer);
+  return Boolean(host && isPaymentReferrer(host));
+}
+
+/**
+ * True for an arrival that stands back when the credit for a booking or an
+ * order is shared: a direct visit, one of our own links, or a return from a
+ * payment page. Such an arrival gets credit only when nothing else is in the
+ * path. The saved credit (lib/request-shapes.ts) and the reports
+ * (lib/attribution-models.ts) both ask here, so they cannot disagree.
+ *
+ * The browser no longer stores a return from a payment page as an arrival, but
+ * one stored before it learned that (Klarna, Afterpay, PayPal) can still come
+ * in with a booking. It is caught here and not in `isDirect`, because the
+ * browser asks `isDirect` before it lets a tagged link on our own pages name
+ * the latest arrival. Named that way, the return would take the credit from the
+ * ad after all.
+ */
+export function standsBack(t: Touch | undefined): boolean {
+  return !t || isDirect(t) || isOwned(t) || isPaymentReturn(t);
 }

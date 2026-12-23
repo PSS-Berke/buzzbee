@@ -431,6 +431,28 @@ function contextRow(over: Partial<TrackingContextInput>): TrackingContextInput {
   };
 }
 
+/**
+ * The database as a request sees it when another request is saving the same
+ * event id at that very moment: it looks, finds the id free, and by the time it
+ * writes, the other row is there. Two requests cannot be made to overlap inside
+ * this test's Postgres (it has one connection), so the look of the first
+ * statement is made to find nothing. The write then meets the real row and the
+ * real refusal. Every later statement runs exactly as written.
+ */
+function lookedTooEarly(q: Q): { q: Q; statements: () => number } {
+  let statements = 0;
+  const early: Q = <T = Record<string, unknown>>(strings: TemplateStringsArray, ...values: unknown[]) => {
+    statements += 1;
+    if (statements > 1) return q<T>(strings, ...values);
+    const seen = 'from tracking_context taken';
+    const text = strings.map((part) => part.replace(seen, 'from (select * from tracking_context where false) taken'));
+    // If the statement is ever reworded, this must fail, not quietly stop testing the race.
+    if (text.join('') === strings.join('')) throw new Error(`lookedTooEarly: the statement no longer reads "${seen}"`);
+    return q<T>(Object.assign(text, { raw: text }) as unknown as TemplateStringsArray, ...values);
+  };
+  return { q: early, statements: () => statements };
+}
+
 test.describe('where a conversion came from', () => {
   test('is saved once, and read back as it was written', async () => {
     const row = contextRow({ ref: '4101', event_id: 'booking-0b0c7d0e-1111-4222-8333-444455556666' });
@@ -465,6 +487,64 @@ test.describe('where a conversion came from', () => {
     expect((await selectContext(db.q, 'booking', '5001'))?.event_id).toBe(eventId);
     expect((await selectContext(db.q, 'booking', '5002'))?.event_id).toBeNull();
     expect((await selectContext(db.q, 'booking', '5002'))?.channel).toBe('Instagram ad');
+  });
+
+  test('is still saved when another conversion takes its event id at the same moment', async () => {
+    const eventId = 'booking-bbbbbbbb-1111-4222-8333-444455556666';
+    expect(await insertContext(db.q, contextRow({ ref: '5101', event_id: eventId }))).toBe(true);
+
+    // The second request looked while the first was still writing, and found
+    // the id free. The database then refuses its row: no two rows may share an id.
+    const early = lookedTooEarly(db.q);
+    expect(await insertContext(early.q, contextRow({ ref: '5102', event_id: eventId, channel: 'Google ad' }))).toBe(true);
+    // Refused once, saved on the second go.
+    expect(early.statements()).toBe(2);
+
+    expect((await selectContext(db.q, 'booking', '5101'))?.event_id).toBe(eventId);
+    const second = await selectContext(db.q, 'booking', '5102');
+    expect(second).toMatchObject({ event_id: null, channel: 'Google ad', touches: TOUCHES, value_cents: 15000 });
+    expect(await db.q`select 1 from tracking_context where event_id = ${eventId}`).toHaveLength(1);
+
+    // The same conversion, sent again in the same way, is still saved only once.
+    const again = lookedTooEarly(db.q);
+    expect(await insertContext(again.q, contextRow({ ref: '5102', event_id: eventId, channel: 'Something else' }))).toBe(false);
+    expect((await selectContext(db.q, 'booking', '5102'))?.channel).toBe('Google ad');
+  });
+
+  test('tries again only for a taken event id, and only once', async () => {
+    const eventId = 'booking-cccccccc-1111-4222-8333-444455556666';
+    const taken = () => Object.assign(new Error('duplicate key value violates unique constraint "tracking_context_event_idx"'), { code: '23505' });
+
+    // What the database says when it refuses a second row with the same id.
+    const refusal = await db.q`insert into tracking_context (kind, ref, event_id) values ('booking', '5201', ${eventId}), ('booking', '5202', ${eventId})`.catch((err) => err);
+    expect(refusal).toBeInstanceOf(Error);
+    expect((refusal as { code?: string }).code).toBe(taken().code);
+
+    // Refused both times (it cannot happen, the second go carries no id): the error is passed on, not tried for ever.
+    let goes = 0;
+    const always: Q = async () => {
+      goes += 1;
+      throw taken();
+    };
+    await expect(insertContext(always, contextRow({ ref: '5203', event_id: eventId }))).rejects.toMatchObject({ code: '23505' });
+    expect(goes).toBe(2);
+
+    // A row that carries no event id has nothing to give up, so it is not tried again.
+    goes = 0;
+    await expect(insertContext(always, contextRow({ ref: '5204', event_id: null }))).rejects.toMatchObject({ code: '23505' });
+    expect(goes).toBe(1);
+
+    // Any other failure is passed on at once: the database is down, or the table is missing.
+    for (const failure of [new Error('fetch failed'), Object.assign(new Error('relation "tracking_context" does not exist'), { code: '42P01' })]) {
+      goes = 0;
+      const failing: Q = async () => {
+        goes += 1;
+        throw failure;
+      };
+      await expect(insertContext(failing, contextRow({ ref: '5205', event_id: eventId }))).rejects.toBe(failure);
+      expect(goes).toBe(1);
+    }
+    expect(await db.q`select 1 from tracking_context where ref in ('5201', '5202', '5203', '5204', '5205')`).toEqual([]);
   });
 
   test('takes text that looks like SQL or JSON as plain text', async () => {

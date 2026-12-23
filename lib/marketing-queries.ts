@@ -101,6 +101,14 @@ export async function insertSkip(q: Q, key: SendRef, reason: string | null): Pro
 
 // ── Where a conversion came from ────────────────────────────────────────────
 
+/** "Another row already holds this value", Postgres' answer when a unique index refuses a row. */
+const DUPLICATE_KEY = '23505';
+
+function errorCode(err: unknown): string | undefined {
+  if (!err || typeof err !== 'object' || !('code' in err)) return undefined;
+  return typeof err.code === 'string' ? err.code : undefined;
+}
+
 /**
  * Save where one booking, checkout or signup came from. The first save for a
  * (kind, ref) wins and a repeat changes nothing, so a retried request cannot
@@ -109,8 +117,25 @@ export async function insertSkip(q: Q, key: SendRef, reason: string | null): Pro
  * `event_id` must be unique in the table. If another conversion already holds
  * this one (one form sent twice for two bookings), the row is still saved, with
  * no event id: losing where a real booking came from would be the worse outcome.
+ *
+ * The statement looks for the id before it writes, but two requests arriving at
+ * the same moment can both look before either has written. The database then
+ * refuses the second row. That row is saved on a second go, without the id. Any
+ * other failure is passed on, and so is a refusal of the second go.
  */
 export async function insertContext(q: Q, row: TrackingContextInput): Promise<boolean> {
+  try {
+    return await writeContext(q, row, row.event_id);
+  } catch (err) {
+    // The only unique value a row can lose is its event id. A repeat of
+    // (kind, ref) is not an error: the statement itself steps aside for it.
+    if (row.event_id === null || errorCode(err) !== DUPLICATE_KEY) throw err;
+    return writeContext(q, row, null);
+  }
+}
+
+/** One go at saving `row`, under the event id given (null for none). */
+async function writeContext(q: Q, row: TrackingContextInput, eventId: string | null): Promise<boolean> {
   const rows = await q`
     insert into tracking_context (
       kind, ref, event_id, opted_out, internal,
@@ -121,8 +146,8 @@ export async function insertContext(q: Q, row: TrackingContextInput): Promise<bo
       touches, page, device, region, value_cents
     ) values (
       ${row.kind}, ${row.ref},
-      case when exists (select 1 from tracking_context taken where taken.event_id = ${row.event_id}::text)
-           then null else ${row.event_id}::text end,
+      case when exists (select 1 from tracking_context taken where taken.event_id = ${eventId}::text)
+           then null else ${eventId}::text end,
       ${row.opted_out}, ${row.internal},
       ${row.ga_client_id}, ${row.ga_session_id}, ${row.fbp}, ${row.fbc}, ${JSON.stringify(row.click_ids)}::jsonb,
       ${row.channel_group}, ${row.channel},

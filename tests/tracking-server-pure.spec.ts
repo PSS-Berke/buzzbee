@@ -7,6 +7,7 @@ import {
   isDirect,
   isOwned,
   isPaymentReferrer,
+  standsBack,
   type ChannelGroup,
 } from '../lib/channels';
 import {
@@ -402,8 +403,20 @@ test.describe('the visitor behind a request', () => {
       expect(ctx.meta).toEqual({ optedOut: true });
       expect(ctx.clickIds).toEqual({});
       // Our own reading of where they came from stays: it names an ad, not a person.
+      // It is read before the click ids are taken out, or this would say "(not an ad)".
       expect(ctx.channel).toBe('Instagram ad');
       expect(ctx.channelGroup).toBe('Paid Social');
+
+      // The arrivals handed on to the routes hold no click id either, so nothing
+      // a route does with them later can store or send one.
+      const googleAd = { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', utm_term: 'mattress store', gad_campaignid: '2201', landing: '/sale-booking', at: '2026-12-01T10:00:00.000Z' };
+      const metaAd = { campaign_id: '120212345', adset_id: '120298765', ad_id: '120255555', referrer: 'https://l.instagram.com/', landing: '/', at: '2026-12-10T10:00:00.000Z' };
+      expect(ctx.credited).toEqual(metaAd);
+      expect(ctx.attribution).toEqual({ first: googleAd, last: metaAd, path: [googleAd, metaAd, DIRECT, OWN_EMAIL] });
+      const handedOn = JSON.stringify(ctx);
+      for (const secret of ['Cj0-first_click', 'IwAR-Mixed_Case', 'Cj0-from_tag', '1234567890.1733400000', '1116446470', IP, 'iPhone']) {
+        expect(handedOn, secret).not.toContain(secret);
+      }
 
       const row = contextRowFrom('booking', '4101', ctx, { eventId: 'booking-1', valueCents: 15000 });
       expect(row).toMatchObject({ opted_out: true, ga_client_id: null, ga_session_id: null, fbp: null, fbc: null, click_ids: {} });
@@ -424,17 +437,154 @@ test.describe('the visitor behind a request', () => {
   test('the credited arrival is the latest that was not direct and not our own', () => {
     expect(creditedArrival(JOURNEY)).toEqual(META_AD);
     expect(creditedArrival({ first: GOOGLE_AD, last: GOOGLE_AD, path: [GOOGLE_AD, DIRECT, OWN_EMAIL, DIRECT] })).toEqual(GOOGLE_AD);
-    // Nothing but direct visits and our own links: the plain rule decides (latest, else first).
-    expect(creditedArrival({ first: DIRECT, path: [DIRECT, OWN_EMAIL] })).toEqual(DIRECT);
-    expect(creditedArrival({ first: DIRECT, last: OWN_EMAIL, path: [DIRECT] })).toEqual(OWN_EMAIL);
-    // An older browser page that sends no list.
+    // Nothing but direct visits and our own links: the last of them, which is
+    // also where a report by "the last ad or link" puts the credit.
+    expect(creditedArrival({ first: DIRECT, path: [DIRECT, OWN_EMAIL] })).toEqual(OWN_EMAIL);
+    expect(creditedArrival({ path: [OWN_EMAIL, DIRECT] })).toEqual(DIRECT);
+    expect(creditedArrival({ path: [DIRECT, OWN_EMAIL] })).toEqual(OWN_EMAIL);
+    // The list is believed before the two arrivals sent beside it.
+    expect(creditedArrival({ first: DIRECT, last: OWN_EMAIL, path: [DIRECT] })).toEqual(DIRECT);
+    // A page opened before the list was kept sends only the first and the
+    // latest arrival. The same rule, over those two.
     expect(creditedArrival({ first: GOOGLE_AD, last: META_AD })).toEqual(META_AD);
     expect(creditedArrival({ first: GOOGLE_AD })).toEqual(GOOGLE_AD);
+    expect(creditedArrival({ first: GOOGLE_AD, last: DIRECT })).toEqual(GOOGLE_AD);
+    expect(creditedArrival({ first: GOOGLE_AD, last: OWN_EMAIL })).toEqual(GOOGLE_AD);
+    expect(creditedArrival({ first: DIRECT, last: META_AD })).toEqual(META_AD);
+    expect(creditedArrival({ first: DIRECT, last: OWN_EMAIL })).toEqual(OWN_EMAIL);
+    expect(creditedArrival({ first: OWN_EMAIL, last: DIRECT })).toEqual(DIRECT);
+    expect(creditedArrival({ last: DIRECT })).toEqual(DIRECT);
     expect(creditedArrival(undefined)).toBeUndefined();
     expect(creditedArrival({})).toBeUndefined();
 
     const ctx = contextFrom(facts({ attribution: { first: DIRECT, path: [DIRECT] } }));
     expect(ctx).toMatchObject({ credited: DIRECT, channel: 'Direct visit, typed the address or a bookmark', channelGroup: 'Direct', clickIds: {} });
+  });
+
+  test('the saved credit and the report by "the last ad or link" name the same arrival', () => {
+    const search: Touch = { referrer: 'https://www.google.com/', landing: '/', at: '2026-12-05T10:00:00.000Z' };
+    const paypal: Touch = { referrer: 'https://www.paypal.com/checkoutnow', landing: '/checkout/success', at: '2026-12-17T10:00:00.000Z' };
+    const adNoClickId: Touch = { gad_source: '1', gad_campaignid: '2201', landing: '/sale-booking', at: '2026-12-18T10:00:00.000Z' };
+    const paths: Touch[][] = [
+      [DIRECT, OWN_EMAIL],
+      [OWN_EMAIL, DIRECT],
+      [DIRECT],
+      [OWN_EMAIL],
+      [GOOGLE_AD, DIRECT, OWN_EMAIL],
+      [DIRECT, GOOGLE_AD, META_AD, OWN_EMAIL, DIRECT],
+      [GOOGLE_AD, paypal],
+      [paypal, DIRECT],
+      [OWN_EMAIL, paypal],
+      [search, adNoClickId],
+      [adNoClickId, DIRECT, OWN_EMAIL],
+    ];
+    for (const path of paths) {
+      const [share] = creditPath(path, 'last');
+      const name = JSON.stringify(path.map((t) => channelLabel(t)));
+      // With the list alone, and with the first and latest arrival a browser sends beside it.
+      expect(creditedArrival({ path }), name).toBe(path[share.index]);
+      expect(creditedArrival({ first: path[0], path }), name).toBe(path[share.index]);
+      expect(creditedArrival({ first: path[0], last: path[path.length - 1], path }), name).toBe(path[share.index]);
+    }
+
+    // The same with no list, as a page opened before the list was kept sends
+    // it. The row then saves the first and the latest arrival, and a report
+    // made from that row must find the credit where the row put it.
+    const pairs: Array<[Touch | undefined, Touch | undefined]> = [
+      [GOOGLE_AD, paypal],
+      [GOOGLE_AD, DIRECT],
+      [GOOGLE_AD, OWN_EMAIL],
+      [GOOGLE_AD, META_AD],
+      [GOOGLE_AD, GOOGLE_AD],
+      [DIRECT, paypal],
+      [paypal, DIRECT],
+      [DIRECT, OWN_EMAIL],
+      [search, adNoClickId],
+      [adNoClickId, paypal],
+      [GOOGLE_AD, undefined],
+      [undefined, paypal],
+    ];
+    for (const [first, last] of pairs) {
+      const ctx = contextFrom(facts({ attribution: { first, last } }));
+      const row = contextRowFrom('checkout', 'BB-2', ctx);
+      const name = JSON.stringify(row.touches.map((t) => channelLabel(t)));
+      const [share] = creditPath(row.touches, 'last');
+      const reported = row.touches[share.index];
+      expect(ctx.credited, name).toEqual(reported);
+      expect(row.channel, name).toBe(channelLabel(reported));
+      expect(row.channel_group, name).toBe(channelGroup(reported));
+      expect(row.landing, name).toBe(reported.landing);
+    }
+  });
+
+  test('coming back from a payment page never takes the credit from the ad before it', () => {
+    // A browser that was here before this release can have stored such a return
+    // as an arrival. Today the browser no longer does (lib/attribution.ts).
+    const back = (host: string): Touch => ({ referrer: `https://${host}/checkoutnow`, landing: '/checkout/success', at: '2026-12-02T10:00:00.000Z' });
+    const paypal = back('www.paypal.com');
+    const journey: Attribution = { first: GOOGLE_AD, last: paypal, path: [GOOGLE_AD, paypal] };
+
+    expect(creditedArrival(journey)).toEqual(GOOGLE_AD);
+    expect(creditPath(journey.path!, 'last')).toEqual([{ index: 0, weight: 1 }]);
+    expect(creditPath(journey.path!, 'linear')).toEqual([{ index: 0, weight: 1 }]);
+    expect(contextFrom(facts({ attribution: journey }))).toMatchObject({ credited: GOOGLE_AD, channel: 'Google ad', channelGroup: 'Paid Search' });
+
+    for (const host of PAYMENT_HOSTS) {
+      for (const from of [back(host), back(`pay.${host}`), back(`WWW.${host.toUpperCase()}`)]) {
+        expect(standsBack(from), from.referrer).toBe(true);
+        expect(creditPath([GOOGLE_AD, from, DIRECT], 'last'), from.referrer).toEqual([{ index: 0, weight: 1 }]);
+        expect(creditPath([GOOGLE_AD, from], 'first'), from.referrer).toEqual([{ index: 0, weight: 1 }]);
+        expect(creditedArrival({ first: GOOGLE_AD, last: from, path: [GOOGLE_AD, from] }), from.referrer).toEqual(GOOGLE_AD);
+        // A page opened before this release sends no list, only the two arrivals.
+        expect(creditedArrival({ first: GOOGLE_AD, last: from }), from.referrer).toEqual(GOOGLE_AD);
+      }
+    }
+    // With nothing else in the path it is all there is to credit, and it reads as a direct visit.
+    expect(creditedArrival({ last: paypal, path: [paypal] })).toEqual(paypal);
+    expect(contextFrom(facts({ attribution: { last: paypal, path: [paypal] } })).channelGroup).toBe('Direct');
+
+    // The same buyer on a page opened before this release: no list, only the
+    // first and the latest arrival. The ad keeps the credit in the saved row,
+    // and a report made from that row says the same.
+    const noList = contextFrom(facts({ attribution: { first: GOOGLE_AD, last: paypal } }));
+    expect(noList).toMatchObject({ credited: GOOGLE_AD, channel: 'Google ad', channelGroup: 'Paid Search' });
+    const row = contextRowFrom('checkout', 'BB-3', noList);
+    expect(row).toMatchObject({ channel: 'Google ad', channel_group: 'Paid Search', utm_campaign: 'sale', touches: [GOOGLE_AD, paypal] });
+    expect(creditPath(row.touches, 'last')).toEqual([{ index: 0, weight: 1 }]);
+    // A return that is all the browser remembers is still all there is to credit.
+    expect(creditedArrival({ last: paypal })).toEqual(paypal);
+    expect(creditedArrival({ first: paypal, last: paypal })).toEqual(paypal);
+    expect(contextFrom(facts({ attribution: { first: paypal } })).channelGroup).toBe('Direct');
+
+    // Only a bare return stands back. Anything else that says where the visit came from makes it an arrival.
+    expect(standsBack({ ...paypal, utm_source: 'paypal', utm_medium: 'referral' })).toBe(false);
+    expect(standsBack({ ...paypal, utm_medium: 'email' })).toBe(false);
+    expect(standsBack({ ...paypal, fbclid: 'x' })).toBe(false);
+    expect(standsBack({ ...paypal, gad_source: '1' })).toBe(false);
+    // A look-alike name is another site, and so is an address that cannot be read.
+    expect(standsBack({ referrer: 'https://notpaypal.com/checkoutnow' })).toBe(false);
+    expect(standsBack({ referrer: 'https://paypal.com.evil.example/' })).toBe(false);
+    expect(standsBack({ referrer: 'not a url' })).toBe(false);
+    expect(creditPath([GOOGLE_AD, { referrer: 'https://notpaypal.com/' }], 'last')).toEqual([{ index: 1, weight: 1 }]);
+
+    // The browser's own question is left as it was. It asks `isDirect` before it
+    // lets a tagged link on our own pages name the latest arrival, and a return
+    // from a payment page must not be renamed that way: the renamed arrival
+    // would then take the credit from the ad after all.
+    expect(isDirect(paypal)).toBe(false);
+  });
+
+  test('a Google ad keeps its name and its credit when the browser kept no click id', () => {
+    // What an opted-out browser stores of an ad click whose address had no tags
+    // of ours: only the two marks Google Ads adds to every ad's landing address.
+    const ad: Touch = { gad_source: '1', gad_campaignid: '2201', landing: '/sale-booking', at: '2026-12-18T10:00:00.000Z' };
+    const search: Touch = { referrer: 'https://www.google.com/', landing: '/', at: '2026-12-05T10:00:00.000Z' };
+    for (const mark of [{ gad_source: '1' }, { gad_campaignid: '2201' }] as Touch[]) expect(isDirect(mark), JSON.stringify(mark)).toBe(false);
+
+    const ctx = contextFrom(facts({ secGpc: '1', attribution: { first: search, last: ad, path: [search, ad, DIRECT] } }));
+    expect(ctx).toMatchObject({ optedOut: true, credited: ad, channel: 'Google ad', channelGroup: 'Paid Search', clickIds: {} });
+    expect(creditPath([search, ad, DIRECT], 'last')).toEqual([{ index: 1, weight: 1 }]);
+    expect(contextRowFrom('booking', '4102', ctx)).toMatchObject({ channel: 'Google ad', channel_group: 'Paid Search', click_ids: {}, landing: '/sale-booking' });
   });
 
   test("Google's cookie fills in a click id only when the site saw none", () => {
@@ -634,6 +784,20 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ["Google's free product listing", { srsltid: 'x', referrer: 'https://www.google.com/' }, 'Organic Shopping'],
   ['a free listing id next to an ad click id', { srsltid: 'x', gclid: 'y' }, 'Paid Search'],
 
+  // Google Ads adds two marks of its own to every ad's landing address. With no
+  // click id (an opted-out browser keeps none) they still prove a Google ad, and
+  // the medium is read as it is for a Google click id.
+  ['Google ad mark, no click id', { gad_source: '1' }, 'Paid Search'],
+  ['Google campaign mark, no click id', { gad_campaignid: '2201', landing: '/' }, 'Paid Search'],
+  ['Google ad mark, from a results page', { gad_source: '1', referrer: 'https://www.google.com/' }, 'Paid Search'],
+  ['Google ad mark outranks an email tag', { gad_source: '1', utm_source: 'newsletter', utm_medium: 'email' }, 'Paid Search'],
+  ['Google ad mark on a tagged search ad', { gad_source: '1', gad_campaignid: '2201', utm_source: 'google', utm_medium: 'cpc' }, 'Paid Search'],
+  ['Google ad mark on a banner', { gad_source: '2', utm_source: 'google', utm_medium: 'display' }, 'Display'],
+  ['Google ad mark on a shopping ad', { gad_campaignid: '2201', utm_medium: 'shopping' }, 'Paid Shopping'],
+  // Next to another platform's click id, the click id decides.
+  ['Google ad mark next to a TikTok click id', { gad_source: '1', ttclid: 'x' }, 'Paid Social'],
+  ['Google ad mark on our own email', { gad_source: '1', utm_source: 'busby', utm_medium: 'email' }, 'Own'],
+
   // Tagged links: Google's rules, in Google's order.
   ['google / cpc', { utm_source: 'google', utm_medium: 'cpc' }, 'Paid Search'],
   ['Google / CPC, any case', { utm_source: 'Google', utm_medium: 'CPC' }, 'Paid Search'],
@@ -652,8 +816,13 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['youtube / cpc', { utm_source: 'youtube', utm_medium: 'cpc' }, 'Paid Social'],
   ['nextdoor / cpc (not in Google\'s list)', { utm_source: 'nextdoor', utm_medium: 'cpc' }, 'Paid Social'],
   ['amazon / cpc', { utm_source: 'amazon', utm_medium: 'cpc' }, 'Paid Shopping'],
-  ['a campaign named for shopping', { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'spring-shopping' }, 'Paid Shopping'],
-  ['"workshop" is not shopping', { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sleep-workshop' }, 'Paid Search'],
+  // Ours: a campaign's name never decides the bucket. Google would call these
+  // shopping ads for the word "shop"; this business runs none. And the same
+  // campaign lands in the same bucket with or without its click id.
+  ['a campaign named for shopping', { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'spring-shopping' }, 'Paid Search'],
+  ['the same campaign, with its click id', { gclid: 'x', utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'spring-shopping' }, 'Paid Search'],
+  ['a "shop" campaign on Facebook', { utm_source: 'facebook', utm_medium: 'cpc', utm_campaign: 'shop-the-sale' }, 'Paid Social'],
+  ['a "shop" campaign on some other site', { utm_source: 'partner', utm_medium: 'cpc', utm_campaign: 'shop-the-sale' }, 'Paid Other'],
   ['partner / cpc', { utm_source: 'partner', utm_medium: 'cpc' }, 'Paid Other'],
   ['medium retargeting, no source', { utm_medium: 'retargeting' }, 'Paid Other'],
   ['an AI assistant, tagged as paid', { utm_source: 'chatgpt.com', utm_medium: 'cpc' }, 'Paid Other'],
@@ -663,7 +832,8 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['google / paid_social', { utm_source: 'google', utm_medium: 'paid_social' }, 'Paid Social'],
   ['partner / paid-social', { utm_source: 'partner', utm_medium: 'paid-social' }, 'Paid Social'],
   ['etsy / referral', { utm_source: 'etsy', utm_medium: 'referral' }, 'Organic Shopping'],
-  ['a shopping campaign that is not paid', { utm_source: 'google', utm_medium: 'organic', utm_campaign: 'shop-local' }, 'Organic Shopping'],
+  ['a "shop" campaign that is not paid', { utm_source: 'google', utm_medium: 'organic', utm_campaign: 'shop-local' }, 'Organic Search'],
+  ['a "shop" campaign on a partner\'s site', { utm_source: 'partner', utm_medium: 'referral', utm_campaign: 'shop-local' }, 'Referral'],
   ['facebook / social', { utm_source: 'facebook', utm_medium: 'social' }, 'Organic Social'],
   ['ig, no medium', { utm_source: 'ig' }, 'Organic Social'],
   ['partner / social', { utm_source: 'partner', utm_medium: 'social' }, 'Organic Social'],
@@ -729,6 +899,40 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['came from DuckDuckGo', { referrer: 'https://duckduckgo.com/' }, 'Organic Search'],
   ['came from Yahoo search', { referrer: 'https://search.yahoo.com/search' }, 'Organic Search'],
   ['came from Brave search (not in Google\'s list)', { referrer: 'https://search.brave.com/search' }, 'Organic Search'],
+  ['came from Google Images', { referrer: 'https://images.google.com/' }, 'Organic Search'],
+  ['came from Google Images in Germany', { referrer: 'https://images.google.de/' }, 'Organic Search'],
+  ['came from Yahoo search in the UK', { referrer: 'https://uk.search.yahoo.com/search' }, 'Organic Search'],
+  // A search engine's mail, documents and sign-in pages are not its search
+  // page. A link in an email or a shared document is a link somebody passed on.
+  ['came from Gmail', { referrer: 'https://mail.google.com/mail/u/0/' }, 'Referral'],
+  ['came from Yahoo Mail', { referrer: 'https://mail.yahoo.com/d/folders/1' }, 'Referral'],
+  ['came from Yahoo Mail, by a longer address', { referrer: 'https://mg.mail.yahoo.com/neo/launch' }, 'Referral'],
+  ['came from Google Docs', { referrer: 'https://docs.google.com/document/d/1' }, 'Referral'],
+  ['came from Google Drive', { referrer: 'https://drive.google.com/file/d/1' }, 'Referral'],
+  ['came from Google Classroom', { referrer: 'https://classroom.google.com/c/1' }, 'Referral'],
+  ['came from a Google Business Profile', { referrer: 'https://business.google.com/' }, 'Referral'],
+  ['came from the Google sign-in page', { referrer: 'https://accounts.google.com/' }, 'Referral'],
+  ['came from the Google sign-in page in the UK', { referrer: 'https://accounts.google.co.uk/' }, 'Referral'],
+  ['came from Google Calendar', { referrer: 'https://calendar.google.com/calendar/u/0/r' }, 'Referral'],
+  ['came from Google Meet', { referrer: 'https://meet.google.com/abc-defg-hij' }, 'Referral'],
+  ['came from Google Chat', { referrer: 'https://chat.google.com/room/AAAA' }, 'Referral'],
+  ['came from Google Keep', { referrer: 'https://keep.google.com/' }, 'Referral'],
+  ['came from a Google Form', { referrer: 'https://forms.google.com/' }, 'Referral'],
+  ['came from a shared Google Photos album', { referrer: 'https://photos.google.com/share/1' }, 'Referral'],
+  ['came from Google Contacts', { referrer: 'https://contacts.google.com/' }, 'Referral'],
+  ['came from the Google account page', { referrer: 'https://myaccount.google.com/' }, 'Referral'],
+  ["came from Google's help pages", { referrer: 'https://support.google.com/business/answer/1' }, 'Referral'],
+  ['came from Yahoo Calendar', { referrer: 'https://calendar.yahoo.com/' }, 'Referral'],
+  ['Gmail written into a link by hand', { utm_source: 'mail.google.com' }, 'Referral'],
+  // Where people do search stays search. Google's own list names its news,
+  // camera search and app store pages; maps and scholar go by Google's name.
+  ['came from Google News', { referrer: 'https://news.google.com/' }, 'Organic Search'],
+  ['came from Google Maps', { referrer: 'https://maps.google.com/maps' }, 'Organic Search'],
+  ['came from Google Scholar', { referrer: 'https://scholar.google.com/' }, 'Organic Search'],
+  ['came from Google Lens', { referrer: 'https://lens.google.com/' }, 'Organic Search'],
+  ['came from the Google Play store', { referrer: 'https://play.google.com/store' }, 'Organic Search'],
+  // Google's own list files Google Sites, by its full address, under social.
+  ['came from a Google Sites page', { referrer: 'https://sites.google.com/view/sleep-tips' }, 'Organic Social'],
   ['came from Instagram', { referrer: 'https://l.instagram.com/' }, 'Organic Social'],
   ['came from Facebook', { referrer: 'https://m.facebook.com/' }, 'Organic Social'],
   ['came from X by its short link', { referrer: 'https://t.co/abc' }, 'Organic Social'],
@@ -867,6 +1071,14 @@ test.describe('the bucket a visit belongs in', () => {
     for (const t of [undefined, {}, { utm_source: 'busbyfans' }, { utm_campaign: 'busby' }, { referrer: 'https://www.mybusby.com/' }] as Array<Touch | undefined>) {
       expect(isOwned(t), JSON.stringify(t)).toBe(false);
     }
+
+    // What stands back when the credit is shared: a direct visit, our own link, a return from a payment page.
+    for (const t of [undefined, {}, { landing: '/' }, { utm_source: 'busby', utm_medium: 'email' }, { owned: true, gclid: 'x' }, { referrer: 'https://checkout.stripe.com/c/pay' }] as Array<Touch | undefined>) {
+      expect(standsBack(t), JSON.stringify(t)).toBe(true);
+    }
+    for (const t of [{ gclid: 'x' }, { utm_source: 'google' }, { utm_medium: 'email' }, { referrer: 'https://example.org/' }, { gad_source: '1' }] as Touch[]) {
+      expect(standsBack(t), JSON.stringify(t)).toBe(false);
+    }
   });
 });
 
@@ -875,6 +1087,7 @@ test.describe('the bucket a visit belongs in', () => {
  * the site stored then. Taken by running the old function (lib/attribution.ts
  * at commit a1223b3) on each touch. These names are saved with every order and
  * booking; if one changed, the same source would show as two rows in a report.
+ * One was changed all the same, and its row says so: Gemini.
  */
 const OLD_LABELS: Array<[Touch, string]> = [
   [{ gclid: 'abc' }, 'Google ad'],
@@ -916,9 +1129,11 @@ const OLD_LABELS: Array<[Touch, string]> = [
   [{ referrer: 'https://www.google.com/' }, 'Google search (not an ad)'],
   [{ referrer: 'https://www.google.co.uk/search' }, 'Google search (not an ad)'],
   [{ referrer: 'https://mail.google.com/mail/u/0/' }, 'Google search (not an ad)'],
-  // Gemini's address had this name before anyone sorted AI assistants out, and
-  // keeps it for that reason. The bucket (above) is "AI Assistant".
-  [{ referrer: 'https://gemini.google.com/app' }, 'Google search (not an ad)'],
+  // The one name in this table that was changed on purpose. Gemini's address
+  // used to read "Google search (not an ad)", only because it ends in
+  // google.com. It is an AI assistant, as its bucket (above) always said, and
+  // too few bookings carry the old name for two rows in a report to matter.
+  [{ referrer: 'https://gemini.google.com/app' }, 'Gemini (AI assistant)'],
   [{ referrer: 'https://www.bing.com/search' }, 'Bing search (not an ad)'],
   [{ referrer: 'https://duckduckgo.com/' }, 'Web search (not an ad)'],
   [{ referrer: 'https://search.yahoo.com/search' }, 'Web search (not an ad)'],
@@ -956,6 +1171,23 @@ const NEW_LABELS: Array<[Touch, string]> = [
   // A Google or Meta click id still comes first, as before.
   [{ gclid: 'x', msclkid: 'y' }, 'Google ad'],
   [{ fbclid: 'x', ttclid: 'y' }, 'Facebook or Instagram ad'],
+  // The marks Google Ads adds to every ad's landing address, with no click id
+  // beside them: all an opted-out browser keeps of an ad click.
+  [{ gad_source: '1' }, 'Google ad'],
+  [{ gad_campaignid: '2201', landing: '/sale-booking' }, 'Google ad'],
+  [{ gad_source: '1', gad_campaignid: '2201', referrer: 'https://www.google.com/' }, 'Google ad'],
+  [{ gad_source: '1', utm_source: 'newsletter', utm_medium: 'email' }, 'Google ad'],
+  [{ gad_source: '1', ttclid: 'x' }, 'TikTok ad'],
+  [{ gad_source: '1', fbclid: 'x' }, 'Facebook or Instagram ad'],
+  // Known by nothing but Google's display click id, or its free-listing id.
+  // Both used to read "Direct visit, typed the address or a bookmark".
+  [{ dclid: 'x' }, 'Google display ad'],
+  [{ dclid: 'x', landing: '/', at: '2026-06-01T12:00:00.000Z' }, 'Google display ad'],
+  [{ srsltid: 'x' }, 'Google free listing'],
+  [{ srsltid: 'x', utm_campaign: 'spring' }, 'Google free listing'],
+  // Tags, or the site the visit came from, still name it first.
+  [{ dclid: 'x', utm_source: 'partner', utm_medium: 'banner' }, 'partner / banner'],
+  [{ srsltid: 'x', referrer: 'https://www.google.com/' }, 'Google search (not an ad)'],
   [{ utm_source: 'chatgpt.com' }, 'ChatGPT (AI assistant)'],
   [{ utm_source: 'chatgpt.com', utm_medium: 'referral' }, 'ChatGPT (AI assistant)'],
   [{ referrer: 'https://chatgpt.com/' }, 'ChatGPT (AI assistant)'],

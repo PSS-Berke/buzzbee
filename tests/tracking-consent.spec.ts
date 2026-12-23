@@ -1,9 +1,9 @@
-import type { Page } from '@playwright/test';
+import type { BrowserContext, Page } from '@playwright/test';
 import { takeBookingHandoff, writeBookingHandoff } from '../lib/handoff';
 import { headSnippet } from '../lib/head-snippet';
-import { bbState, optedOutFromRequest } from '../lib/privacy';
+import { bbState, forgetAdIdentifiers, optedOutFromRequest } from '../lib/privacy';
 import { GA_MEASUREMENT_ID, GOOGLE_ADS_ID, META_PIXEL_ID, OPT_OUT_MAX_AGE_SEC, PAYMENT_HOSTS } from '../lib/tracking-config';
-import { test, expect, watch, names, LIVE, LOCAL, withGpc } from './helpers';
+import { test, expect, watch, names, ADMIN, LIVE, LOCAL, withGpc } from './helpers';
 
 /**
  * Who gets tracked, and who does not.
@@ -517,6 +517,172 @@ test.describe('the switch', () => {
   });
 });
 
+test.describe('what an opted-out browser keeps from earlier visits', () => {
+  /** What the Google and Meta tags left in this browser on visits when they were allowed to load. */
+  const VENDOR = ['_ga', '_ga_QTPQJDTM2Z', '_gid', '_gcl_au', '_gcl_aw', '_fbp', '_fbc'];
+  /** Nobody's ad identifier, though some are named almost like one. Never to be touched. */
+  const OTHERS = ['theme', '__stripe_mid', '_gaming', '_fbpx', 'my_ga'];
+  const DAY = 24 * 60 * 60 * 1000;
+
+  /**
+   * Every cookie above, twice over: one for this exact address, and one for
+   * mybusby.com and everything under it, which is where the tags put theirs.
+   */
+  async function leaveCookies(context: BrowserContext) {
+    const all = [...VENDOR, ...OTHERS];
+    await context.addCookies([
+      ...all.map((name) => ({ name, value: `here-${name}`, url: LIVE })),
+      ...all.map((name) => ({ name, value: `wide-${name}`, domain: '.mybusby.com', path: '/' })),
+    ]);
+  }
+  const both = (cookies: string[]) => cookies.flatMap((name) => [`${name}=here-${name}`, `${name}=wide-${name}`]).sort();
+  const cookiesLeft = async (context: BrowserContext, cookies: string[]) =>
+    (await context.cookies())
+      .filter((c) => cookies.includes(c.name))
+      .map((c) => `${c.name}=${c.value}`)
+      .sort();
+
+  type Stored = Record<string, string>;
+  /** Two ad clicks this browser remembered while it was not opted out. */
+  function earlierVisits(): { first: Stored; last: Stored; path: Stored[] } {
+    const google = { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'spring', gad_source: '1', gad_campaignid: '2233', gclid: 'GoogleClick1', referrer: 'https://www.google.com/', landing: '/sale-booking', at: new Date(Date.now() - 9 * DAY).toISOString() };
+    const meta = { utm_source: 'instagram', utm_medium: 'paid_social', fbclid: 'MetaClick2', ttclid: 'TikTokClick3', landing: '/', at: new Date(Date.now() - 2 * DAY).toISOString() };
+    return { first: google, last: meta, path: [google, meta] };
+  }
+  /** The same arrivals with only the click ids gone: which ad it was stays, which click does not. */
+  function withoutClickIds(visits: ReturnType<typeof earlierVisits>) {
+    const ids = ['gclid', 'fbclid', 'ttclid'];
+    const strip = (touch: Stored) => Object.fromEntries(Object.entries(touch).filter(([key]) => !ids.includes(key)));
+    return { first: strip(visits.first), last: strip(visits.last), path: visits.path.map(strip) };
+  }
+  const store = (visits: ReturnType<typeof earlierVisits>) => {
+    localStorage.setItem('bb_first_touch', JSON.stringify(visits.first));
+    localStorage.setItem('bb_last_touch', JSON.stringify(visits.last));
+    localStorage.setItem('bb_touches', JSON.stringify(visits.path));
+  };
+  const touchesLeft = (page: Page) =>
+    page.evaluate(() => {
+      const read = (key: string) => JSON.parse(localStorage.getItem(key) ?? 'null');
+      return { first: read('bb_first_touch'), last: read('bb_last_touch'), path: read('bb_touches') };
+    });
+
+  /** Open `url` in a browser holding all of the above, and check that only what identifies the visitor is gone. */
+  async function expectForgotten(context: BrowserContext, page: Page, url: string) {
+    const visits = earlierVisits();
+    await leaveCookies(context);
+    // In place before the page's own code runs, as on a real return visit.
+    await page.addInitScript(store, visits);
+    await page.goto(url);
+    expect(await state(page)).toMatchObject({ live: true, optedOut: true, tags: false });
+
+    await expect.poll(() => cookiesLeft(context, VENDOR)).toEqual([]);
+    expect(await cookiesLeft(context, OTHERS)).toEqual(both(OTHERS));
+    await expect.poll(() => touchesLeft(page)).toEqual(withoutClickIds(visits));
+    expect(JSON.stringify(await touchesLeft(page))).not.toMatch(/Click\d/);
+  }
+
+  /** Open `url` the same way in a browser that is not opted out: nothing may be missing afterwards. */
+  async function expectKept(context: BrowserContext, page: Page, url: string) {
+    const visits = earlierVisits();
+    await leaveCookies(context);
+    await page.addInitScript(store, visits);
+    await page.goto(url);
+    await started(page);
+    expect(await state(page)).toMatchObject({ live: true, optedOut: false });
+    await page.waitForTimeout(500);
+    expect(await cookiesLeft(context, VENDOR)).toEqual(both(VENDOR));
+    expect(await cookiesLeft(context, OTHERS)).toEqual(both(OTHERS));
+    expect(await touchesLeft(page)).toEqual(visits);
+  }
+
+  test('a browser with Global Privacy Control ends up with no Google or Meta cookie and no click id', async ({ page, context }) => {
+    await withGpc(context);
+    await expectForgotten(context, page, LIVE + '/terms');
+  });
+
+  test('so does a browser that used the switch on an earlier visit, and its choice stays', async ({ page, context }) => {
+    await context.addCookies([{ name: 'bb_optout', value: '1', url: LIVE }]);
+    await expectForgotten(context, page, LIVE + '/faq');
+    expect(await cookiesLeft(context, ['bb_optout'])).toEqual(['bb_optout=1']);
+  });
+
+  test('so does a browser on European time', async ({ browser }) => {
+    const context = await browser.newContext({ timezoneId: 'Europe/Berlin' });
+    try {
+      await expectForgotten(context, await context.newPage(), LIVE + '/terms');
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('a staff page is no different: an opted-out browser signed in to the admin keeps none either', async ({ browser }) => {
+    test.skip(!ADMIN.username, 'needs ADMIN_USER and ADMIN_PASSWORD');
+    const context = await browser.newContext({ httpCredentials: ADMIN, timezoneId: 'America/Chicago' });
+    try {
+      await withGpc(context);
+      const page = await context.newPage();
+      // An address behind the sign-in that needs no database: the gate lets it through, then there is no such page.
+      await expectForgotten(context, page, LIVE + '/admin/no-such-page');
+      expect(await state(page)).toMatchObject({ internal: true });
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('a browser that is not opted out keeps everything', async ({ page, context }) => {
+    await expectKept(context, page, LIVE + '/terms');
+    expect(await state(page)).toMatchObject({ internal: false, tags: true });
+  });
+
+  test('a staff browser is not counted, but it is not opted out: it keeps everything too', async ({ page, context }) => {
+    await context.addCookies([{ name: 'bb_internal', value: '1', url: LIVE }]);
+    await expectKept(context, page, LIVE + '/terms');
+    expect(await state(page)).toMatchObject({ internal: true, tags: false });
+  });
+
+  test('pressing the switch clears them at once, before the page reloads', async ({ page, context }) => {
+    // The server takes its time, so the page that was open when the switch was pressed is still there to look at.
+    let answer = () => {};
+    const waiting = new Promise<void>((resolve) => (answer = resolve));
+    await page.route('**/api/privacy', async (route) => {
+      await waiting;
+      await route.fulfill({ status: 204 });
+    });
+    const visits = earlierVisits();
+    await leaveCookies(context);
+    await page.goto(LIVE + '/terms');
+    await started(page);
+    await page.evaluate(store, visits);
+    await page.evaluate(() => {
+      (window as unknown as { pageBeforeReload?: boolean }).pageBeforeReload = true;
+    });
+    // Not opted out yet, so nothing has been touched.
+    expect(await cookiesLeft(context, VENDOR)).toEqual(both(VENDOR));
+
+    await page.getByRole('contentinfo').getByRole('button', { name: 'Your privacy choices' }).click();
+    const toggle = page.getByRole('dialog', { name: 'Your privacy choices' }).getByRole('switch', { name: 'Share my activity with Google and Meta' });
+    const reloaded = page.waitForEvent('load');
+    await toggle.click();
+    await expect(toggle).toBeDisabled();
+
+    await expect.poll(() => cookiesLeft(context, VENDOR)).toEqual([]);
+    expect(await cookiesLeft(context, OTHERS)).toEqual(both(OTHERS));
+    expect(await cookiesLeft(context, ['bb_optout'])).toEqual(['bb_optout=1']);
+    expect(await touchesLeft(page)).toEqual(withoutClickIds(visits));
+    // All of that on the page as it was: the reload is still waiting for the server.
+    expect(await page.evaluate(() => 'pageBeforeReload' in window)).toBe(true);
+
+    answer();
+    await reloaded;
+    await started(page);
+    expect(await page.evaluate(() => 'pageBeforeReload' in window)).toBe(false);
+    expect(await state(page)).toMatchObject({ optedOut: true, tags: false });
+    expect(await cookiesLeft(context, VENDOR)).toEqual([]);
+    expect(await cookiesLeft(context, OTHERS)).toEqual(both(OTHERS));
+    expect(await touchesLeft(page)).toEqual(withoutClickIds(visits));
+  });
+});
+
 test.describe('/api/privacy', () => {
   const url = LOCAL + '/api/privacy';
   const ours = { Origin: LOCAL };
@@ -738,6 +904,99 @@ test.describe('the pieces, by themselves', () => {
     expect(optedOutFromRequest({ secGpc: '1' })).toBe(true);
     expect(optedOutFromRequest({ country: 'de' })).toBe(true);
     expect(optedOutFromRequest({ country: 'US' })).toBe(false);
+  });
+
+  test('forgetting ad identifiers ends the Google and Meta cookies wherever they were set, and no other cookie', () => {
+    // A cookie jar with every kind of Google and Meta cookie in it, our own, Stripe's, and a few near misses.
+    const jar =
+      '_ga=GA1.1.1.2; theme=dark; _ga_QTPQJDTM2Z=GS1.1.3; bb_optout=1; _gid=GA1.1.4; _gat_gtag_UA_1_1=1; _gat=1; _gcl_au=1.1.5; ' +
+      '_gcl_aw=GCL.6.click; _gac_UA-1-1=1.7.click; _fbp=fb.1.8.9; _fbc=fb.1.8.click; __stripe_mid=m; bb_internal=1; ' +
+      // The same name twice (set for the address and for the whole site), a name with no value, and a value with no name.
+      '_ga=GA1.2.1.2; _gid; =_fbp; _gaming=1; _gcl=1; _gac=1; _fbpx=1; my_ga=1; ga=1; _GA=1';
+    const AD = ['_ga', '_ga_QTPQJDTM2Z', '_gid', '_gat_gtag_UA_1_1', '_gat', '_gcl_au', '_gcl_aw', '_gac_UA-1-1', '_fbp', '_fbc'];
+    const refuse = () => {
+      throw new Error('blocked');
+    };
+
+    /** Run it as a page on `hostname` would. Answers every cookie it asked the browser to end, and what was left in storage. */
+    function forget(hostname: string, readCookies: () => string, blocked: { cookieWrites?: boolean; storage?: boolean } = {}) {
+      const ended: string[] = [];
+      const malformed: string[] = [];
+      const kept = new Map<string, string>([['bb_last_touch', JSON.stringify({ utm_source: 'google', gclid: 'Click1', landing: '/' })]]);
+      const fakes: Record<string, () => unknown> = {
+        window: () => ({ location: { hostname } }),
+        document: () => ({
+          get cookie() {
+            return readCookies();
+          },
+          set cookie(written: string) {
+            if (blocked.cookieWrites) refuse();
+            const [pair, ...rest] = written.split(';').map((part) => part.trim());
+            const domain = rest.find((part) => /^domain=/i.test(part))?.slice('domain='.length) ?? '';
+            // Ending a cookie means: no value, for every path, with a life of zero.
+            const ends = /^[^=]+=$/.test(pair) && rest.some((part) => /^path=\/$/i.test(part)) && rest.some((part) => /^max-age=0$/i.test(part));
+            (ends ? ended : malformed).push(`${pair.split('=')[0]} ${domain}`.trim());
+          },
+        }),
+        localStorage: () =>
+          blocked.storage
+            ? refuse()
+            : { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) },
+      };
+      // The stand-ins are in place only while it runs, so nothing else in this test process sees a "browser".
+      const real = Object.keys(fakes).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
+      let threw = false;
+      try {
+        for (const [name, get] of Object.entries(fakes)) Object.defineProperty(globalThis, name, { configurable: true, get });
+        forgetAdIdentifiers();
+      } catch {
+        threw = true;
+      } finally {
+        for (const [name, was] of real) {
+          if (was) Object.defineProperty(globalThis, name, was);
+          else Reflect.deleteProperty(globalThis, name);
+        }
+      }
+      return { threw, ended: ended.sort(), malformed, touch: JSON.parse(kept.get('bb_last_touch')!) as Record<string, string> };
+    }
+    /** Each ad cookie, once with no domain (set for this exact address) and once for each domain given. */
+    const each = (domains: string[]) => AD.flatMap((name) => [name, ...domains.map((d) => `${name} ${d}`)]).sort();
+
+    // The tags set theirs on the site's main name, with a dot in front. Every form of that is tried.
+    const www = forget('www.mybusby.com', () => jar);
+    expect(www.threw).toBe(false);
+    expect(www.malformed).toEqual([]);
+    expect(www.ended).toEqual(each(['www.mybusby.com', '.www.mybusby.com', 'mybusby.com', '.mybusby.com']));
+    // The click id this browser remembered goes with them. Which ad it was stays.
+    expect(www.touch).toEqual({ utm_source: 'google', landing: '/' });
+
+    expect(forget('mybusby.com', () => jar).ended).toEqual(each(['mybusby.com', '.mybusby.com']));
+    // Never a name as wide as ".com".
+    expect(forget('shop.eu.mybusby.com', () => jar).ended).toEqual(
+      each(['shop.eu.mybusby.com', '.shop.eu.mybusby.com', 'eu.mybusby.com', '.eu.mybusby.com', 'mybusby.com', '.mybusby.com'])
+    );
+    // A local run: the address has one part, and the cookies set for it are still ended.
+    const local = forget('localhost', () => jar);
+    expect(local.threw).toBe(false);
+    for (const name of AD) expect(local.ended, name).toContain(name);
+    expect(local.ended.filter((entry) => !AD.includes(entry.split(' ')[0]))).toEqual([]);
+
+    // Nothing to forget: nothing is written.
+    expect(forget('www.mybusby.com', () => 'theme=dark; bb_optout=1; __stripe_mid=m').ended).toEqual([]);
+    expect(forget('www.mybusby.com', () => '').ended).toEqual([]);
+
+    // A browser that will not show its cookies, will not take a change to them, or refuses storage: nothing breaks,
+    // and whatever can still be forgotten is.
+    const unreadable = forget('www.mybusby.com', refuse);
+    expect(unreadable).toMatchObject({ threw: false, ended: [], touch: { utm_source: 'google', landing: '/' } });
+    expect(unreadable.touch).not.toHaveProperty('gclid');
+    expect(forget('www.mybusby.com', () => jar, { cookieWrites: true })).toMatchObject({ threw: false, ended: [] });
+    const noStorage = forget('www.mybusby.com', () => jar, { storage: true });
+    expect(noStorage.threw).toBe(false);
+    expect(noStorage.ended).toEqual(www.ended);
+
+    // On the server there is no browser to clean, and it does nothing.
+    expect(() => forgetAdIdentifiers()).not.toThrow();
   });
 
   test('a booking is handed to the confirmation page once, and only while it is fresh', () => {

@@ -7,8 +7,8 @@
 // request, so tests can check every rule with plain values: no server, no
 // network. Pure functions: the same input always gives the same output.
 
-import { clickIds, creditedTouch, sanitizeAttribution, type Attribution, type Touch } from './attribution';
-import { channelGroup, channelLabel, isDirect, isOwned } from './channels';
+import { clickIds, sanitizeAttribution, type Attribution, type Touch } from './attribution';
+import { channelGroup, channelLabel, standsBack } from './channels';
 // Types only, so nothing from the server-only modules is loaded here.
 import type { ContextKind, TrackingContextInput } from './marketing-db';
 import type { MetaVisitor } from './meta-server';
@@ -210,19 +210,46 @@ export interface RequestFacts {
   nowMs?: number;
 }
 
+function sameArrival(a: Touch, b: Touch): boolean {
+  return a.at === b.at && a.landing === b.landing;
+}
+
+/**
+ * The arrivals a conversion came with, oldest first: the full list when the
+ * browser sent one, else the first and the latest it remembers (a page opened
+ * before the list was kept sends only those two). The credit and the saved row
+ * both read this one list, so a report made from the row finds the credit where
+ * it was put.
+ */
+function arrivals(attr: Attribution | undefined): Touch[] {
+  if (attr?.path?.length) return attr.path;
+  const { first, last } = attr ?? {};
+  if (first && last) return sameArrival(first, last) ? [last] : [first, last];
+  return [first, last].filter((t): t is Touch => Boolean(t));
+}
+
 /**
  * The arrival a conversion is credited to: the latest one that came from
- * somewhere other than a bookmark or one of our own emails. A visitor who found
- * us through an ad and came back by typing the address still belongs to the ad.
- * When every arrival was direct or our own, the plain rule of
- * lib/attribution.ts decides.
+ * somewhere other than a bookmark, one of our own emails or a payment page
+ * (lib/channels.ts `standsBack`). A visitor who found us through an ad and came
+ * back by typing the address still belongs to the ad.
+ *
+ * When every arrival stood back, the last of them is credited. That is the
+ * arrival a report by "the last ad or link" picks from the same arrivals
+ * (lib/attribution-models.ts `creditPath`), so the saved row and the report
+ * agree.
+ *
+ * The same rule holds when the browser sent no list, only the first and the
+ * latest arrival: the latest is credited, unless it stood back and the first
+ * did not. A buyer whose latest stored arrival is a return from PayPal still
+ * belongs to the ad that came first.
  */
 export function creditedArrival(attr: Attribution | undefined): Touch | undefined {
-  const path = attr?.path ?? [];
-  for (let i = path.length - 1; i >= 0; i--) {
-    if (!isOwned(path[i]) && !isDirect(path[i])) return path[i];
+  const sent = arrivals(attr);
+  for (let i = sent.length - 1; i >= 0; i--) {
+    if (!standsBack(sent[i])) return sent[i];
   }
-  return creditedTouch(attr);
+  return sent.length ? sent[sent.length - 1] : undefined;
 }
 
 /** The newest arrival that carries a Meta click id, so the stand-in `_fbc` gets that click's own time. */
@@ -244,6 +271,22 @@ function newestMetaClick(attr: Attribution | undefined): Touch | undefined {
   return best;
 }
 
+function withoutClickIds(t: Touch): Touch {
+  const out = { ...t };
+  for (const k of CLICK_ID_KEYS) delete out[k];
+  return out;
+}
+
+/** The first arrival, the latest one and the list between them, each without its ad click ids. */
+function attributionWithoutClickIds(attr: Attribution | undefined): Attribution | undefined {
+  if (!attr) return undefined;
+  return {
+    ...(attr.first ? { first: withoutClickIds(attr.first) } : {}),
+    ...(attr.last ? { last: withoutClickIds(attr.last) } : {}),
+    ...(attr.path ? { path: attr.path.map(withoutClickIds) } : {}),
+  };
+}
+
 /** Everything the server knows about the visitor behind one request. The rules are spelled out in lib/request-context.ts. */
 export function contextFrom(f: RequestFacts): RequestContext {
   const cookies = parseCookies(f.cookie);
@@ -255,11 +298,21 @@ export function contextFrom(f: RequestFacts): RequestContext {
   const optedOut = optedOutFromRequest({ cookie: f.cookie, secGpc: f.secGpc, country: f.country });
   const bot = isBotUserAgent(userAgent);
 
-  const attribution = sanitizeAttribution(f.attribution);
-  const credited = creditedArrival(attribution);
+  const sent = sanitizeAttribution(f.attribution);
+  const creditedAsSent = creditedArrival(sent);
+  // The names are read now, while the arrivals still hold their click ids: a
+  // Meta click id is what tells "Instagram ad" from "Instagram (not an ad)".
+  const channel = creditedAsSent ? channelLabel(creditedAsSent) : undefined;
+  const group = channelGroup(creditedAsSent);
 
   // An opted-out visitor's ids are dropped here, at the door. Whatever a route
   // does with this object later, it has nothing of theirs to store or to send.
+  // That goes for the click ids inside the arrivals too: they are handed on
+  // with the ids taken out. The tags, the referring site and the landing page
+  // stay, because they say which ad it was, not which click.
+  const attribution = optedOut ? attributionWithoutClickIds(sent) : sent;
+  const credited = optedOut && creditedAsSent ? withoutClickIds(creditedAsSent) : creditedAsSent;
+
   const ga: RequestContext['ga'] = {};
   let meta: MetaVisitor = { optedOut: true };
   const ids: Record<string, string> = {};
@@ -267,7 +320,7 @@ export function contextFrom(f: RequestFacts): RequestContext {
     if (f.ga.clientId && /^\d{1,20}\.\d{1,20}$/.test(f.ga.clientId)) ga.clientId = f.ga.clientId;
     if (f.ga.sessionId && /^\d{1,20}$/.test(f.ga.sessionId)) ga.sessionId = f.ga.sessionId;
 
-    const metaClick = newestMetaClick(attribution);
+    const metaClick = newestMetaClick(sent);
     const fbp = looksLikeMetaCookie(cookies._fbp) ? cookies._fbp : undefined;
     const fbc = fbcFrom(cookies._fbc, metaClick?.fbclid, metaClick?.at, f.nowMs);
     meta = {
@@ -277,7 +330,7 @@ export function contextFrom(f: RequestFacts): RequestContext {
       ...(userAgent ? { userAgent: userAgent.slice(0, 1000) } : {}),
     };
 
-    Object.assign(ids, clickIds(attribution));
+    Object.assign(ids, clickIds(sent));
     // The Google tag keeps its own copy of the click id. It fills in when the
     // site's own record has none (storage blocked, or an older visit).
     const fromTag = ids.gclid ? undefined : gclidFromGclAw(cookies._gcl_aw);
@@ -302,8 +355,8 @@ export function contextFrom(f: RequestFacts): RequestContext {
     // Another site's address is never reported as the page: only our own.
     pageUrl: (page ? originAndPath(f.referer) : undefined) ?? f.ownOrigin,
     ...(attribution ? { attribution } : {}),
-    ...(credited ? { credited, channel: channelLabel(credited) } : {}),
-    channelGroup: channelGroup(credited),
+    ...(credited && channel ? { credited, channel } : {}),
+    channelGroup: group,
     clickIds: ids,
   };
 }
@@ -319,29 +372,12 @@ function cut(value: string | null | undefined, max: number): string | null {
   return value ? value.slice(0, max) : null;
 }
 
-function withoutClickIds(t: Touch): Touch {
-  const out = { ...t };
-  for (const k of CLICK_ID_KEYS) delete out[k];
-  return out;
-}
-
-function sameArrival(a: Touch, b: Touch): boolean {
-  return a.at === b.at && a.landing === b.landing;
-}
-
-/** The arrivals to save: the full list when the browser sent one, else the first and latest it remembers. */
-function arrivals(attr: Attribution | undefined): Touch[] {
-  if (attr?.path?.length) return attr.path;
-  const { first, last } = attr ?? {};
-  if (first && last) return sameArrival(first, last) ? [last] : [first, last];
-  return [first, last].filter((t): t is Touch => Boolean(t));
-}
-
 /**
  * The row saved next to a booking, a checkout or a signup. It holds no IP
  * address, no browser name and nothing the visitor typed. For an opted-out
- * visitor it holds no ids at all: `ctx` already carries none, and the ad click
- * ids inside the arrivals are taken out here.
+ * visitor it holds no ids at all: `ctx` already carries none, in its arrivals
+ * or anywhere else. They are taken out of the arrivals once more here all the
+ * same, so the saved row does not depend on who built `ctx`.
  */
 export function contextRowFrom(
   kind: ContextKind,
