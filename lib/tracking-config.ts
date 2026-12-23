@@ -24,8 +24,19 @@ export const LIVE_HOST_RE = /^(www\.)?mybusby\.com$/;
 export const COOKIES = {
   /** "1" = this visitor asked us not to share their activity with Google and Meta. */
   optOut: 'bb_optout',
-  /** "1" = staff browser (signed in to /admin, or the showroom tablet). Never counted. */
+  /**
+   * "1" = staff browser. Set by signing in to /admin (proxy.ts) and by nothing
+   * else: no public page and no link can give it to a customer. Never counted.
+   */
   internal: 'bb_internal',
+  /**
+   * A try-out, not a record. In a browser that shows no cookie at all, the page
+   * writes this one, looks whether it is still there, and deletes it again in
+   * the same breath (lib/head-snippet.ts, lib/privacy.ts). A browser that does
+   * not hand it back keeps no cookies, so it could never remember the switch,
+   * and is treated as having said no. Always "1": it says nothing about anyone.
+   */
+  jarTest: 'bb_cookie_test',
 } as const;
 
 /** 395 days. Browsers cap a cookie's life at about 400 days, so this is refreshed on later visits. */
@@ -33,7 +44,11 @@ export const OPT_OUT_MAX_AGE_SEC = 34_128_000;
 /** One year. */
 export const INTERNAL_MAX_AGE_SEC = 31_536_000;
 
-/** Pages only staff open. A visit to one marks the browser as staff. */
+/**
+ * Pages that are never counted, whoever opens them: the admin screens and the
+ * showroom's video page. Opening one does not mark the browser as staff. The
+ * video page is public, so anyone can be sent a link to it.
+ */
 export const INTERNAL_PATH_PREFIXES = ['/admin', '/showroom/videos'] as const;
 
 // ── Browser storage ─────────────────────────────────────────────────────────

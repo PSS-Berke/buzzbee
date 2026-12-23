@@ -108,6 +108,10 @@ test.describe('the privacy policy', () => {
     const collected = page.locator('#information-we-collect');
     await expect(collected).toContainText(`${COOKIES.optOut}, which remembers a choice not to share your activity for about ${optOutMonths} months`);
     await expect(collected).toContainText(`${COOKIES.internal}, which marks a browser used by our staff for ${staffDays} days`);
+    // Every cookie our own code can set is named, the short-lived try-out included.
+    await expect(collected).toContainText('Our own code sets three cookies');
+    await expect(collected).toContainText(`${COOKIES.jarTest}, which is written and deleted again in the same moment to find out whether your browser keeps cookies at all`);
+    expect(Object.keys(COOKIES)).toHaveLength(3);
 
     // The numbers are the real ones, not a constant that quietly became 0 or NaN.
     expect([MAX_PATH_TOUCHES, TOUCH_MAX_AGE_DAYS, RETENTION.contextIdsDays, RETENTION.sendsDays, optOutDays, optOutMonths, staffDays]).toEqual([
@@ -153,10 +157,23 @@ test.describe('the privacy policy', () => {
   test('says what opting out does, and links to the switch', async ({ page }) => {
     await page.goto('/privacy-policy');
     const ads = page.locator('#advertising-partners');
-    for (const way of ['Global Privacy Control', 'Being in Europe', 'The switch on']) {
+    for (const way of ['Global Privacy Control', 'Being in Europe', 'The switch on', 'A browser that keeps no cookies']) {
       await expect(ads, way).toContainText(way);
     }
+    // A browser that cannot remember the switch is not left looking as if it had.
+    await expect(ads).toContainText('The switch is remembered with a cookie, so such a browser could not hold it. We treat it as having said no.');
     await expect(ads).toContainText('Google Analytics, Google Ads and the Meta Pixel do not load.');
+    // Only what a website can do is promised about cookies: the ones under its
+    // own name. The line used to read "The Google and Meta cookies set on
+    // earlier visits are deleted", which also covered the cookies Google and
+    // Meta keep under their own addresses, and no site can delete those.
+    await expect(ads).toContainText('The Google and Meta cookies stored under mybusby.com on earlier visits are deleted the next time a page loads.');
+    await expect(ads).toContainText('Cookies that Google and Meta keep under their own addresses are not ours to delete: you can clear them in your browser.');
+    await expect(ads).not.toContainText('cookies set on earlier visits are deleted');
+    // True on every page, also one reached by a link inside the site: the
+    // check is "counts from the next page of the site" in tests/tracking-consent.spec.ts.
+    await expect(ads).toContainText('Global Privacy Control and a European time zone are read again on every page.');
+    await expect(ads).toContainText('The choice counts from the moment it is made.');
     await expect(ads).toContainText('Google and Meta are sent none of the records described above for a booking, order, signup or shopping step you make.');
     await expect(ads).toContainText('The choice belongs to the browser it was made in');
 
@@ -191,9 +208,12 @@ test.describe('the privacy policy', () => {
 
   // The policy says, of a browser that has opted out: "No new ad click id is
   // stored, and the ones stored before are deleted" and "The Google and Meta
-  // cookies set on earlier visits are deleted the next time a page loads". Both
-  // are promises about every opted-out page load, whichever of the three ways
-  // the browser opted out. This is their check.
+  // cookies stored under mybusby.com on earlier visits are deleted the next
+  // time a page loads. Cookies that Google and Meta keep under their own
+  // addresses are not ours to delete". The first two are promises about every
+  // opted-out page load, whichever of the three ways the browser opted out.
+  // The last is the limit of what a website can reach. This is the check of
+  // all three.
   //
   // The clean-up itself is lib/privacy.ts `forgetAdIdentifiers`.
   for (const way of ['the switch', 'Global Privacy Control', 'a European time zone'] as const) {
@@ -206,6 +226,14 @@ test.describe('the privacy policy', () => {
         // What Google's and Meta's tags left behind on an earlier visit, on the domain they set them on.
         const left = ['_ga', `_ga_${GA_MEASUREMENT_ID.replace(/^G-/, '')}`, '_gcl_au', '_gcl_aw', '_fbp', '_fbc'];
         await context.addCookies(left.map((name) => ({ name, value: 'earlier.visit.1', domain: '.mybusby.com', path: '/' })));
+        // And what they keep under their own addresses, in a browser that lets them.
+        const theirs = [
+          { name: 'IDE', domain: '.doubleclick.net' },
+          { name: 'fr', domain: '.facebook.com' },
+        ];
+        await context.addCookies(theirs.map((cookie) => ({ ...cookie, value: 'their.own.1', path: '/', secure: true, sameSite: 'None' as const })));
+        const theirsLeft = async () => (await context.cookies(theirs.map((c) => `https://www${c.domain}/`))).map((c) => c.name).sort();
+        expect(await theirsLeft()).toEqual(['IDE', 'fr']);
         // And an arrival from an ad, stored before the visitor opted out. Put
         // there once: a reload must not bring it back.
         await context.addInitScript(
@@ -248,6 +276,8 @@ test.describe('the privacy policy', () => {
         await page.goto(LIVE + '/privacy-policy');
         await hydrated(page);
         await expect.poll(stillThere).toEqual({ cookies: [], clickIds: [] });
+        // Out of the site's reach, as the policy says: only the browser can clear these.
+        expect(await theirsLeft()).toEqual(['IDE', 'fr']);
       } finally {
         await context.close();
       }

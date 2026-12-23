@@ -266,17 +266,33 @@ const sections = [
             connect from, and by what your browser decided whenever a booking,
             checkout or signup is sent from it.
           </Item>
+          {/* The page head tries the cookie jar and counts a browser that
+              hands nothing back as opted out (lib/head-snippet.ts). Without
+              this the switch looked as if it worked there and was forgotten
+              on the next page. */}
+          <Item>
+            A browser that keeps no cookies. The switch is remembered with a
+            cookie, so such a browser could not hold it. We treat it as having
+            said no.
+          </Item>
         </ul>
         <p className="text-gray-600 mb-3">
           In your browser, while one of these applies:
         </p>
         {/* The second and third lines hold only while EVERY opted-out page
             load clears the stored ad click ids and the Google and Meta
-            cookies: under Global Privacy Control and a European time zone
-            too, not only at the moment the switch is pressed. The check is
-            "an opted-out page load cleans up after earlier visits" in
-            tests/tracking-policy.spec.ts. If the site stops doing that,
-            these two lines must change with it. */}
+            cookies stored under mybusby.com: under Global Privacy Control and
+            a European time zone too, not only at the moment the switch is
+            pressed. The check is "an opted-out page load cleans up after
+            earlier visits" in tests/tracking-policy.spec.ts. If the site stops
+            doing that, these two lines must change with it.
+
+            The third line stops at what a website can do. It can end the
+            cookies kept under its own name. The ones Google and Meta keep
+            under their own addresses (doubleclick.net, facebook.com) are out
+            of its reach, so the line must never grow back into "the Google
+            and Meta cookies are deleted". The ad settings links further down
+            do not clear them either, and the line does not say they do. */}
         <ul className="space-y-2 mb-4">
           <Item>
             Google Analytics, Google Ads and the Meta Pixel do not load.
@@ -286,8 +302,10 @@ const sections = [
             deleted.
           </Item>
           <Item>
-            The Google and Meta cookies set on earlier visits are deleted the
-            next time a page loads.
+            The Google and Meta cookies stored under mybusby.com on earlier
+            visits are deleted the next time a page loads. Cookies that Google
+            and Meta keep under their own addresses are not ours to delete: you
+            can clear them in your browser.
           </Item>
         </ul>
         <p className="text-gray-600 mb-3">
@@ -426,12 +444,14 @@ const sections = [
           <a href="#advertising-partners" className={LINK}>
             Advertising and Analytics Partners
           </a>{" "}
-          above. Our own code sets two cookies: {COOKIES.optOut}, which
+          above. Our own code sets three cookies: {COOKIES.optOut}, which
           remembers a choice not to share your activity for about{" "}
-          {OPT_OUT_MONTHS} months, and {COOKIES.internal}, which marks a
-          browser used by our staff for {STAFF_DAYS} days so that its visits
-          are not counted. Google&apos;s and Meta&apos;s tools set their own
-          cookies when they load.
+          {OPT_OUT_MONTHS} months; {COOKIES.internal}, which marks a browser
+          used by our staff for {STAFF_DAYS} days so that its visits are not
+          counted; and {COOKIES.jarTest}, which is written and deleted again
+          in the same moment to find out whether your browser keeps cookies at
+          all, and holds nothing about you. Google&apos;s and Meta&apos;s
+          tools set their own cookies when they load.
         </p>
         <p className="text-gray-600 mb-6">
           This website does not act on the older &ldquo;do not track&rdquo;

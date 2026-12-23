@@ -5,7 +5,6 @@ import {
   GA_MEASUREMENT_ID,
   GOOGLE_ADS_ID,
   HASH_RE,
-  INTERNAL_MAX_AGE_SEC,
   INTERNAL_PATH_PREFIXES,
   LIVE_HOST_RE,
   META_PIXEL_ID,
@@ -29,12 +28,14 @@ import {
  *
  * Nothing in it may break the page: each read that a browser can refuse (cookies,
  * storage, the time zone) is guarded, and if the switches cannot be worked out
- * the tags stay off.
+ * the visitor is treated as having said no: the tags stay off, and the forms
+ * tell the server so (lib/privacy.ts `optOutNote`).
+ *
+ * What it works out is the answer at the moment the page loads. The page asks
+ * again later, before every send and whenever it is shown again
+ * (lib/privacy.ts `recheckChoice`), because the visitor can say no in another
+ * tab while this one stays open.
  */
-
-// The floor tablet has no sign-in, so its own page marks the browser as staff.
-// (/admin is marked by the server once the password is given, proxy.ts.)
-const TABLET_PATH: (typeof INTERNAL_PATH_PREFIXES)[number] = '/showroom/videos';
 
 /** The confirmation page, where the pixel is given the hashed contact details of the booking just made. */
 const CONFIRMED_PATH = '/appointment/confirmed';
@@ -58,9 +59,8 @@ export function headSnippet(): string {
     hash: HASH_RE.source,
     optOut: COOKIES.optOut,
     internal: COOKIES.internal,
-    internalAge: INTERNAL_MAX_AGE_SEC,
+    jar: COOKIES.jarTest,
     staffPaths: INTERNAL_PATH_PREFIXES,
-    tablet: TABLET_PATH,
     confirmed: CONFIRMED_PATH,
     handoffAge: HANDOFF_MAX_AGE_MS,
     tzPrefixes: CONSENT_TZ_PREFIXES,
@@ -84,17 +84,32 @@ export function headSnippet(): string {
     // so an error part-way leaves the tags off.
     'var bb=w.__bb={live:false,internal:false,gpc:false,consentRegion:false,optedOut:false,tags:false};',
     'try{',
-    // A browser that will not show its cookies cannot say whether this visitor
-    // opted out, so for it the tags stay off (`ck` stays null).
-    "var path=L.pathname||'/',ck=null;",
+    // The opt-out is remembered in a cookie. A browser that will not show its
+    // cookies cannot say whether this visitor opted out (`ck` stays null), and
+    // further down that counts as a "no".
+    "var path=L.pathname||'/',ck=null,sec=L.protocol==='https:'?'; Secure':'';",
     "try{ck=d.cookie||''}catch(e){}",
+    // No cookie at all is what a first visit looks like, and also what a
+    // browser that keeps none looks like. In that one the switch would seem to
+    // work and be forgotten on the next page. The browser's own word for it
+    // (navigator.cookieEnabled) says "yes" in some that keep none, so the only
+    // way to know is to try: write one, look for it, and take it away again.
+    // If it did not come back, or the try was refused, `ck` goes back to null.
+    "if(ck===''){",
+    "try{d.cookie=C.jar+'=1; Path=/; Max-Age=60; SameSite=Lax'+sec;if(('; '+d.cookie+';').indexOf('; '+C.jar+'=1;')===-1)ck=null}catch(e){ck=null}",
+    "try{d.cookie=C.jar+'=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax'+sec}catch(e){}",
+    '}',
     "var has=function(n){return ck!==null&&('; '+ck+';').indexOf('; '+n+'=1;')!==-1};",
     "var under=function(p){return path===p||path.indexOf(p+'/')===0};",
     'bb.live=new RegExp(C.live).test(L.hostname);',
+    // Staff means the cookie a browser gets by signing in to /admin (proxy.ts).
+    // The admin screens and the showroom's video page are also never counted,
+    // whoever opens them, but opening one marks nobody: the video page is
+    // public, and a link to it must not turn a customer into "staff" for a
+    // year. So the showroom tablet's visits to other pages are counted like
+    // anyone's.
     'var staff=has(C.internal);',
     'for(i=0;i<C.staffPaths.length;i++)if(under(C.staffPaths[i]))staff=true;',
-    // The tablet marks itself for a year, so its later visits to other pages are not counted either.
-    "if(under(C.tablet)){try{d.cookie=C.internal+'=1; Path=/; Max-Age='+C.internalAge+'; SameSite=Lax'+(L.protocol==='https:'?'; Secure':'')}catch(e){}}",
     'bb.internal=staff;',
     'bb.gpc=w.navigator.globalPrivacyControl===true;',
     // The browser cannot see the visitor's country, only the time zone the device is set to.
@@ -102,15 +117,20 @@ export function headSnippet(): string {
     'var region=C.tzExact.indexOf(tz)!==-1;',
     'for(i=0;i<C.tzPrefixes.length;i++)if(tz.indexOf(C.tzPrefixes[i])===0)region=true;',
     'bb.consentRegion=region;',
-    'bb.optedOut=bb.gpc||region||has(C.optOut);',
-    'bb.tags=bb.live&&!bb.internal&&!bb.optedOut&&ck!==null;',
-    '}catch(e){bb.tags=false}',
+    // A browser with nowhere to keep the choice is treated as having said no.
+    'bb.optedOut=bb.gpc||region||has(C.optOut)||ck===null;',
+    'bb.tags=bb.live&&!bb.internal&&!bb.optedOut;',
+    // Anything that went wrong on the way: the answer is not known, so it is "no".
+    '}catch(e){bb.optedOut=true;bb.tags=false}',
 
     // (c) The on-page event list, switched on with ?bb_debug=1 and off with
-    // ?bb_debug=0. Never for a customer on the live site: there the parameter
-    // does nothing, so a link cannot put a panel on a customer's screen. The
-    // parameter is taken out of the address so it is not copied or reported.
-    'try{if(!bb.live||bb.internal){',
+    // ?bb_debug=0. On the live site only in a browser that already carries the
+    // staff cookie, never because of the page it is on: the showroom's video
+    // page counts as a staff page above, and it is public. For everyone else
+    // the parameter does nothing there, so a link cannot put the list on a
+    // customer's screen. The parameter is taken out of the address so it is
+    // not copied or reported.
+    'try{if(!bb.live||has(C.internal)){',
     "var q=L.search?L.search.slice(1).split('&'):[],keep=[],flag;",
     "for(i=0;i<q.length;i++){if(q[i].split('=')[0]==='bb_debug')flag=q[i].split('=')[1];else keep.push(q[i])}",
     "if(flag==='1'||flag==='0'){",

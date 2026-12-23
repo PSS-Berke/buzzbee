@@ -1,5 +1,6 @@
-import { test, expect, type Page } from '@playwright/test';
+import { test, expect, type BrowserContext, type Page } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
+import { withGpc } from './helpers';
 
 /**
  * Automated WCAG 2.1 A/AA scan (axe-core) over the public routes plus the
@@ -106,18 +107,47 @@ test('axe: cart drawer open', async ({ page }) => {
   expect(violations, report(violations)).toEqual([]);
 });
 
-test('axe: privacy choices dialog open', async ({ page }) => {
-  await page.goto('/');
-  const link = page.getByRole('contentinfo').getByRole('button', { name: 'Your privacy choices' });
-  const dialog = page.getByRole('dialog', { name: 'Your privacy choices' });
-  // Retried because the button only works once the page has hydrated.
-  await expect(async () => {
-    await link.click();
-    await expect(dialog).toBeVisible({ timeout: 1_000 });
-  }).toPass();
-  const violations = await severeViolations(page);
-  expect(violations, report(violations)).toEqual([]);
-});
+// The privacy dialog is not the same for everyone. For a visitor whose sharing
+// is already off for a reason the switch cannot change, the switch is locked
+// and a line under it says why. On a phone the dialog takes most of the screen.
+// Each of those is scanned, not only the one an ordinary visitor sees on a desk.
+const PRIVACY_DIALOG_VISITORS: Array<{ who: string; says: string; prepare?: (context: BrowserContext) => Promise<void> }> = [
+  { who: 'an ordinary visitor', says: '' },
+  { who: 'a visitor with Global Privacy Control', says: "Your browser's Global Privacy Control is on", prepare: withGpc },
+  {
+    who: 'a browser that keeps no cookies',
+    says: 'Off: this browser keeps no cookies',
+    // What "Block all cookies" does to a page: nothing to read, and what is written is dropped.
+    prepare: async (context) => {
+      await context.addInitScript(() => {
+        Object.defineProperty(Document.prototype, 'cookie', { configurable: true, get: () => '', set: () => {} });
+      });
+    },
+  },
+];
+
+for (const { who, says, prepare } of PRIVACY_DIALOG_VISITORS) {
+  for (const screen of ['a desk', 'a phone'] as const) {
+    test(`axe: privacy choices dialog open, ${who}, on ${screen}`, async ({ page, context }) => {
+      await prepare?.(context);
+      if (screen === 'a phone') await page.setViewportSize({ width: 390, height: 844 });
+      await page.goto('/');
+      // With Global Privacy Control the footer line says so after the same first words.
+      const link = page.getByRole('contentinfo').getByRole('button', { name: /^Your privacy choices/ });
+      const dialog = page.getByRole('dialog', { name: 'Your privacy choices' });
+      // Retried because the button only works once the page has hydrated.
+      await expect(async () => {
+        await link.click();
+        await expect(dialog).toBeVisible({ timeout: 1_000 });
+      }).toPass();
+      // The scan must look at the dialog this visitor gets, reason and all.
+      await expect(dialog.getByRole('status')).toHaveText(says);
+      await expect(dialog.getByRole('switch')).toHaveAttribute('aria-checked', says ? 'false' : 'true');
+      const violations = await severeViolations(page);
+      expect(violations, report(violations)).toEqual([]);
+    });
+  }
+}
 
 test('axe: PDP image lightbox open', async ({ page }) => {
   await page.goto('/products/dream');

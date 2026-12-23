@@ -4,7 +4,7 @@ import dynamic from 'next/dynamic';
 import { usePathname } from 'next/navigation';
 import { useEffect, useSyncExternalStore } from 'react';
 import { trackContactClick, trackCta, trackDirections, trackSocialClick, trackVideo } from '@/lib/events';
-import { forgetAdIdentifiers, isOptedOut, refreshOptOut } from '@/lib/privacy';
+import { forgetAdIdentifiers, isOptedOut, recheckChoice, refreshOptOut } from '@/lib/privacy';
 import { debugOn, ensureArrival, isLiveSite, label, subscribeDebug } from '@/lib/tracker';
 import { CONTACT_TARGETS, SOCIAL_HOSTS } from '@/lib/tracking-config';
 
@@ -16,8 +16,9 @@ import { CONTACT_TARGETS, SOCIAL_HOSTS } from '@/lib/tracking-config';
  * links, marked buttons, videos) and reports each through lib/events.ts. Most of
  * those links sit in pages that have no code of their own, and this way they
  * need none. It also renews the opt-out cookie once a day, clears the ad
- * identifiers an opted-out browser still holds from earlier visits, and shows
- * the on-page event list when that is switched on.
+ * identifiers an opted-out browser still holds from earlier visits, asks again
+ * whether the visitor has said no since the page loaded, and shows the on-page
+ * event list when that is switched on.
  *
  * What it looks at is deliberately narrow. It reads where a link goes, never
  * what it says: not the text, not a label, not a tooltip, not a form field, not
@@ -34,7 +35,9 @@ import { CONTACT_TARGETS, SOCIAL_HOSTS } from '@/lib/tracking-config';
  * 64). Anything else is refused: nothing is sent for that button or video.
  */
 
-// Loaded only when someone asks for it with ?bb_debug=1, so customers never download it.
+// Loaded only when someone asks for it with ?bb_debug=1, which the page head
+// takes only off the live site or from a browser signed in to the admin
+// (lib/head-snippet.ts). Customers never download it.
 const TrackingDebug = dynamic(() => import('./TrackingDebug'), { ssr: false });
 
 /**
@@ -190,12 +193,50 @@ export default function SiteTracker() {
     // Video events do not travel up the page, but they can be caught on the way down.
     document.addEventListener('play', onVideo, watching);
     document.addEventListener('ended', onVideo, watching);
+
+    // A page stays open while the visitor says no somewhere else: in another
+    // tab, or after this page was put away and before the Back button brought
+    // it back as it was, tags and all. So the page asks again each time it is
+    // shown: brought back (pageshow), looked at again (visibilitychange), or
+    // told that another tab changed what the site stores (storage), which the
+    // opt-out switch does the moment it is pressed. It also asks at every
+    // click and at the Back button inside the site (popstate): those are how a
+    // visitor moves to another page, and both tags report the new page by
+    // themselves the moment its address appears. Asking once the page has
+    // changed would be one page view too late.
+    //
+    // Our own events ask again before every send anyway (lib/tracker.ts). This
+    // is for the hits Google and Meta send by themselves, and it is heard on
+    // the way down, ahead of the listeners the two tags put on the same events.
+    const askAgain = () => recheckChoice();
+    const whenLookedAt = () => {
+      if (document.visibilityState === 'visible') recheckChoice();
+    };
+    window.addEventListener('pageshow', askAgain, watching);
+    document.addEventListener('visibilitychange', whenLookedAt, watching);
+    window.addEventListener('storage', askAgain, watching);
+    window.addEventListener('click', askAgain, watching);
+    window.addEventListener('popstate', askAgain, watching);
     return () => {
       document.removeEventListener('click', onClick, { capture: true });
       document.removeEventListener('play', onVideo, { capture: true });
       document.removeEventListener('ended', onVideo, { capture: true });
+      window.removeEventListener('pageshow', askAgain, { capture: true });
+      document.removeEventListener('visibilitychange', whenLookedAt, { capture: true });
+      window.removeEventListener('storage', askAgain, { capture: true });
+      window.removeEventListener('click', askAgain, { capture: true });
+      window.removeEventListener('popstate', askAgain, { capture: true });
     };
   }, []);
+
+  // Moving to another page inside the site does not run the page head again,
+  // so the visitor's choice is read again here: the opt-out cookie, the staff
+  // cookie, Global Privacy Control and the time zone. The privacy policy says
+  // the last two are read again on every page, and this is what makes it so:
+  // it also covers a move the site makes by itself, with no click just before.
+  useEffect(() => {
+    recheckChoice();
+  }, [pathname]);
 
   if (!debug || pathname === '/admin' || pathname?.startsWith('/admin/')) return null;
   return <TrackingDebug />;

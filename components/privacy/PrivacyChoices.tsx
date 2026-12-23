@@ -5,7 +5,7 @@ import { useEffect, useId, useRef, useState, useSyncExternalStore } from 'react'
 import { createPortal } from 'react-dom';
 import { X } from 'lucide-react';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
-import { bbState, setOptOut } from '@/lib/privacy';
+import { bbState, offForNoCookies, setOptOut, subscribeChoice } from '@/lib/privacy';
 
 /**
  * The visitor's own switch for sharing their activity with Google and Meta.
@@ -14,12 +14,14 @@ import { bbState, setOptOut } from '@/lib/privacy';
  * small dialog with the one switch. As a `panel` it is the same switch laid out
  * on the /privacy-choices page.
  *
- * The switch shows what is really happening on this page load, as the page head
- * worked it out (lib/head-snippet.ts). When the browser sends Global Privacy
- * Control, or the visitor is in Europe, sharing is already off and cannot be
- * turned on here, and the switch says why. Turning it saves the choice and
- * reloads the page (lib/privacy.ts `setOptOut`), because only a fresh page can
- * start without the tags.
+ * The switch shows what is really happening on this page, as the page head
+ * worked it out (lib/head-snippet.ts) and as the page has found out since
+ * (lib/privacy.ts `recheckChoice`): a "no" given in another tab shows here too.
+ * When the browser sends Global Privacy Control, the visitor is in Europe, or
+ * the browser keeps no cookies and so could not remember the switch, sharing
+ * is already off and cannot be turned on here, and the switch says why.
+ * Turning it saves the choice and reloads the page (lib/privacy.ts
+ * `setOptOut`), because only a fresh page can start without the tags.
  */
 
 /**
@@ -27,31 +29,32 @@ import { bbState, setOptOut } from '@/lib/privacy';
  * switch cannot change? `unknown` is the page as the server sends it, before the
  * browser has said which.
  */
-type Sharing = 'unknown' | 'on' | 'off' | 'gpc' | 'europe';
+type Sharing = 'unknown' | 'on' | 'off' | 'gpc' | 'europe' | 'nocookies';
 
 function readSharing(): Sharing {
   const state = bbState();
   if (state.gpc) return 'gpc';
   if (state.consentRegion) return 'europe';
+  if (offForNoCookies()) return 'nocookies';
   return state.optedOut ? 'off' : 'on';
 }
-
-// Nothing to listen for: the answer only changes when this switch is pressed,
-// and that reloads the page.
-const never = () => () => {};
 
 /**
  * Only the browser knows. The page the server sends is the same for everyone,
  * so it must not say "On" to a visitor who is opted out: it shows the switch
  * with no answer, and the browser fills the real one in as the page starts.
+ * After that the answer changes without this switch only when the page finds
+ * the visitor has said no somewhere else, and it is told when that happens.
  */
 function useSharing(): Sharing {
-  return useSyncExternalStore(never, readSharing, () => 'unknown');
+  return useSyncExternalStore(subscribeChoice, readSharing, () => 'unknown');
 }
 
+/** Why sharing is off and the switch is locked, in the words shown under it. */
 const WHY_OFF: Partial<Record<Sharing, string>> = {
   gpc: "Your browser's Global Privacy Control is on",
   europe: 'Off for visitors in Europe',
+  nocookies: 'Off: this browser keeps no cookies',
 };
 
 function Control({ sharing, onLeave }: { sharing: Sharing; onLeave?: () => void }) {
@@ -60,7 +63,7 @@ function Control({ sharing, onLeave }: { sharing: Sharing; onLeave?: () => void 
   const labelId = useId();
   const statusId = useId();
   const known = sharing !== 'unknown';
-  const locked = sharing === 'gpc' || sharing === 'europe';
+  const locked = sharing in WHY_OFF;
   // Move at once when pressed; the page reloads a moment later with the saved choice.
   const on = picked ?? sharing === 'on';
   // The knob slides only under the visitor's own press. As the page starts it is

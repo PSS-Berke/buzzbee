@@ -1,7 +1,10 @@
 import { stripClickIds } from './attribution';
 import {
   CONSENT_COUNTRIES,
+  CONSENT_TZ_EXACT,
+  CONSENT_TZ_PREFIXES,
   COOKIES,
+  GA_MEASUREMENT_ID,
   OPT_OUT_MAX_AGE_SEC,
   STORAGE,
   type BbState,
@@ -13,8 +16,10 @@ import {
  *
  * Three things mean "no": the browser sends Global Privacy Control, the visitor
  * used the site's own switch (cookie `bb_optout=1`), or they are in Europe,
- * where the law requires a yes first and the site does not ask. When it is "no",
- * no Google or Meta tag loads and the server sends them nothing.
+ * where the law requires a yes first and the site does not ask. A browser that
+ * keeps no cookies has nowhere to remember the switch, so it is treated as a
+ * "no" as well. When it is "no", no Google or Meta tag loads and the server
+ * sends them nothing.
  *
  * The server half answers one question about a request: is this visitor opted
  * out (`optedOutFromRequest`).
@@ -25,13 +30,21 @@ import {
  * (app/api/privacy/route.ts): Safari deletes a cookie written by a page's own
  * script after a week, and a "no" that quietly ends after a week is not a "no".
  *
+ * The page head works the switches out once, when the page loads. A page can
+ * stay open long after that: in another tab while the visitor says no in this
+ * one, or put away by the browser and brought back by the Back button. So the
+ * answer is asked for again (`recheckChoice`) before every send and whenever
+ * the page is shown again, and a page that finds it has become a "no" tells
+ * both tags to stop there and then (`stopTags`).
+ *
  * It also clears out what an opted-out browser must not go on holding
  * (`forgetAdIdentifiers`): the ad click ids the site itself remembered, and the
  * cookies Google's and Meta's tags set on visits when they were still allowed
- * to load. That runs the moment the switch is pressed, and again on every page
- * an opted-out browser opens (components/analytics/SiteTracker.tsx), because a
- * browser can become opted out without the switch: Global Privacy Control is
- * turned on, or the device is now on European time.
+ * to load. That runs the moment the switch is pressed, the moment an open page
+ * finds out, and again on every page an opted-out browser opens
+ * (components/analytics/SiteTracker.tsx), because a browser can become opted
+ * out without the switch: Global Privacy Control is turned on, or the device
+ * is now on European time.
  */
 
 // ── Server side ─────────────────────────────────────────────────────────────
@@ -83,8 +96,12 @@ export function bbState(): BbState {
   return window.__bb ?? NOTHING_ALLOWED;
 }
 
-/** True when nothing about this visitor may go to Google or Meta. */
+/**
+ * True when nothing about this visitor may go to Google or Meta. Asked afresh
+ * (`recheckChoice`), so a "no" given since the page loaded counts.
+ */
 export function isOptedOut(): boolean {
+  recheckChoice();
   return bbState().optedOut;
 }
 
@@ -93,23 +110,221 @@ export function isOptedOut(): boolean {
  * when this page treated the visitor as opted out, and nothing for everybody
  * else. The server's rule for Europe reads the country of the connection, the
  * page's reads the device's time zone, and this is how the server hears of it
- * when only the page could tell (lib/request-context.ts).
+ * when only the page could tell (lib/request-context.ts). The same goes for a
+ * browser that keeps no cookies: the server sees no cookie either way.
  */
 export function optOutNote(): { optedOut?: true } {
   return isOptedOut() ? { optedOut: true } : {};
 }
 
-/** True when the browser sends Global Privacy Control. */
-export function hasGpc(): boolean {
-  return bbState().gpc;
+/** The cookies this page can see. Null when the browser will not show them. */
+function readCookies(): string | null {
+  try {
+    return document.cookie || '';
+  } catch {
+    return null;
+  }
+}
+
+/** Is the cookie `name=1` among them? The page head reads its cookies the same way. */
+function cookieIsSet(cookies: string | null, name: string): boolean {
+  return cookies !== null && `; ${cookies};`.includes(`; ${name}=1;`);
 }
 
 function hasOptOutCookie(): boolean {
+  return cookieIsSet(readCookies(), COOKIES.optOut);
+}
+
+/**
+ * The page's rule for Europe: the time zone the device is set to, read the way
+ * the page head reads it (lib/head-snippet.ts) and from the same two lists.
+ */
+function onEuropeanTime(): boolean {
   try {
-    return `; ${document.cookie};`.includes(`; ${COOKIES.optOut}=1;`);
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone || '';
+    return (CONSENT_TZ_EXACT as readonly string[]).includes(zone) || CONSENT_TZ_PREFIXES.some((prefix) => zone.startsWith(prefix));
   } catch {
     return false;
   }
+}
+
+// ── A choice made after the page loaded ─────────────────────────────────────
+
+const choiceListeners = new Set<() => void>();
+
+/**
+ * Be told when this page's switches change after it loaded (the opt-out switch
+ * on screen shows them). Returns the way to stop.
+ */
+export function subscribeChoice(listener: () => void): () => void {
+  choiceListeners.add(listener);
+  return () => {
+    choiceListeners.delete(listener);
+  };
+}
+
+function choiceChanged() {
+  for (const listener of choiceListeners) {
+    try {
+      listener();
+    } catch {
+      /* a broken listener must not undo the choice */
+    }
+  }
+}
+
+/**
+ * Tell both tags on this page to stop, now. A tag that has loaded cannot be
+ * taken off the page again, so each is told in its own words:
+ *
+ * - Google Analytics: its own off switch, `window['ga-disable-<stream id>']`.
+ *   This is the one thing Google offers against the hits Analytics sends by
+ *   itself (the closing one as the page is left, scrolls, clicks on outside
+ *   links). Refusing consent alone does not stop them: Analytics then sends
+ *   the same hits without its cookie.
+ * - Google, for ads and as a second lock: every kind of storage refused,
+ *   Analytics' own included, and click ids taken out of what is left.
+ * - The Meta pixel: consent revoked, after which it holds every later send.
+ *
+ * What the real tags do with this cannot be watched in the tests, where
+ * neither can load: it rests on Google's and Meta's own description of them.
+ * Google describes its off switch for a page that sets it before the tag
+ * starts. Here the tag is already running, which is why the consent refusal
+ * goes with it, and why the page is loaded afresh after the switch is pressed.
+ *
+ * Our own events are stopped separately, by the switches every sender asks
+ * (lib/tracker.ts). Harmless on a page with no tag: the Google queue is always
+ * there and nothing reads it, and the pixel is simply absent. Never throws.
+ */
+function stopTags(): void {
+  // One guard each: a page open in another tab is not about to be loaded
+  // afresh, so trouble in one tag must not leave the other running.
+  try {
+    (window as unknown as Record<string, unknown>)[`ga-disable-${GA_MEASUREMENT_ID}`] = true;
+    window.gtag?.('consent', 'update', {
+      ad_storage: 'denied',
+      ad_user_data: 'denied',
+      ad_personalization: 'denied',
+      personalization_storage: 'denied',
+      analytics_storage: 'denied',
+    });
+    window.gtag?.('set', 'ads_data_redaction', true);
+    window.gtag?.('set', 'allow_ad_personalization_signals', false);
+  } catch {
+    /* our own events are stopped by the switches whatever happens here */
+  }
+  try {
+    // The pixel holds every later send once this is called.
+    window.fbq?.('consent', 'revoke');
+  } catch {
+    /* the same */
+  }
+}
+
+/** The booking details kept for the confirmation page, which hands them to the pixel. */
+function dropBookingDetails() {
+  try {
+    sessionStorage.removeItem(STORAGE.booked);
+  } catch {
+    /* storage blocked: nothing was kept */
+  }
+}
+
+/**
+ * Ask again whether this page may still share with Google and Meta, and switch
+ * it off on the spot when the answer has become "no".
+ *
+ * The page head answered once, as the page loaded. Since then the visitor may
+ * have used the opt-out switch in another tab, turned on Global Privacy
+ * Control, travelled onto European time, or signed in to the admin. Each of
+ * the four is read again here: the opt-out cookie, the staff cookie, Global
+ * Privacy Control and the time zone. Every sender calls this before it sends
+ * (lib/tracker.ts `tagsAllowed`), and so does the page each time it is shown
+ * again, at every click, and when it moves to another page of the site
+ * (components/analytics/SiteTracker.tsx).
+ *
+ * It only ever switches off. A page that loaded without the tags cannot get
+ * them back without a fresh load, so a "yes" given elsewhere waits for that.
+ *
+ * A browser that turns out to be staff is switched off the same way but is not
+ * opted out: its tags are told to stop and nothing more of its is sent, and
+ * its ad identifiers stay, as they do on any page a staff browser loads.
+ *
+ * Cheap enough to call before every send: three reads and no writing unless
+ * something changed. Never throws.
+ */
+export function recheckChoice(): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const was = window.__bb;
+    // The page head did not run, and then nothing is allowed anyway.
+    if (!was) return;
+    const cookies = readCookies();
+    const gpc = was.gpc || (window.navigator as Navigator & { globalPrivacyControl?: boolean }).globalPrivacyControl === true;
+    const consentRegion = was.consentRegion || onEuropeanTime();
+    // Cookies that can no longer be read count as a "no", as they do in the page head.
+    const optedOut = was.optedOut || gpc || consentRegion || cookies === null || cookieIsSet(cookies, COOKIES.optOut);
+    const internal = was.internal || cookieIsSet(cookies, COOKIES.internal);
+    if (optedOut === was.optedOut && internal === was.internal && gpc === was.gpc && consentRegion === was.consentRegion) return;
+
+    // The switches first: every sender asks them, so nothing more goes out
+    // from here even if a step below fails.
+    window.__bb = { ...was, gpc, consentRegion, optedOut, internal, tags: was.tags && !optedOut && !internal };
+    if (was.tags) stopTags();
+    if (optedOut && !was.optedOut) {
+      dropBookingDetails();
+      forgetAdIdentifiers();
+    }
+    choiceChanged();
+  } catch {
+    /* asking again must never get in the way of the page */
+  }
+}
+
+// ── A browser that keeps no cookies ─────────────────────────────────────────
+
+let cookiesAreKept: boolean | undefined;
+
+/**
+ * Does this browser keep a cookie it is given? Found out the way the page head
+ * does (lib/head-snippet.ts): write one, look for it, take it away again. Tried
+ * at most once per page load.
+ */
+function keepsCookies(): boolean {
+  if (cookiesAreKept !== undefined) return cookiesAreKept;
+  let kept = false;
+  let secure = '';
+  try {
+    secure = window.location.protocol === 'https:' ? '; Secure' : '';
+    document.cookie = `${COOKIES.jarTest}=1; Path=/; Max-Age=60; SameSite=Lax${secure}`;
+    kept = cookieIsSet(readCookies(), COOKIES.jarTest);
+  } catch {
+    kept = false;
+  }
+  try {
+    document.cookie = `${COOKIES.jarTest}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${secure}`;
+  } catch {
+    /* nothing was written, so there is nothing to take away */
+  }
+  cookiesAreKept = kept;
+  return kept;
+}
+
+/**
+ * True when sharing is off for one reason only: this browser keeps no cookies,
+ * so the switch would have nowhere to be remembered. The switch on screen says
+ * so and stays locked (components/privacy/PrivacyChoices.tsx).
+ *
+ * The page head already decided that this browser is opted out. This only
+ * finds the reason, and it tries the cookie jar itself to be sure: a page can
+ * also be opted out with no cookie in sight because the visitor turned sharing
+ * back on in another tab a moment ago, and that browser keeps cookies fine.
+ */
+export function offForNoCookies(): boolean {
+  const state = bbState();
+  if (!state.optedOut || state.gpc || state.consentRegion) return false;
+  if (hasOptOutCookie()) return false;
+  return !keepsCookies();
 }
 
 /** The page's own copy of the cookie, so the choice holds from this moment. The server's copy is the one that lasts. */
@@ -245,9 +460,14 @@ function today(): string {
  *
  * Turning it on also acts on the page as it is, before the reload: the page's
  * own switches are turned off so nothing more is sent from here, both tags are
- * told to stop, the booking details kept for the confirmation page are dropped,
- * and the ad click ids this browser remembered are forgotten, along with the
- * cookies the two tags had set (`forgetAdIdentifiers`).
+ * told to stop (`stopTags`, Google Analytics included, which would otherwise
+ * send one more hit of its own as the page reloads), the booking details kept
+ * for the confirmation page are dropped, and the ad click ids this browser
+ * remembered are forgotten, along with the cookies the two tags had set
+ * (`forgetAdIdentifiers`).
+ *
+ * Other pages of the site that are open in this browser find out by themselves
+ * (`recheckChoice`).
  */
 export async function setOptOut(on: boolean): Promise<void> {
   if (typeof window === 'undefined') return;
@@ -260,29 +480,24 @@ export async function setOptOut(on: boolean): Promise<void> {
     }
     writeOptOutCookie(on);
     if (on) {
-      try {
-        // The pixel holds every later send once this is called.
-        window.fbq?.('consent', 'revoke');
-        window.gtag?.('consent', 'update', {
-          ad_storage: 'denied',
-          ad_user_data: 'denied',
-          ad_personalization: 'denied',
-          personalization_storage: 'denied',
-        });
-        window.gtag?.('set', 'ads_data_redaction', true);
-        window.gtag?.('set', 'allow_ad_personalization_signals', false);
-      } catch {
-        /* a tag that fails here is gone after the reload anyway */
-      }
-      try {
-        sessionStorage.removeItem(STORAGE.booked);
-      } catch {
-        /* storage blocked: nothing was kept */
-      }
+      stopTags();
+      dropBookingDetails();
       // After the tags were told to stop. Should one of them still write a
       // cookie back before the reload, the next page load clears it again
       // (components/analytics/SiteTracker.tsx).
       forgetAdIdentifiers();
+      try {
+        // For the other tabs of the site this browser has open: a change to
+        // this store is the one thing they are told about at once, and they
+        // ask again when they hear it (SiteTracker, the `storage` event). The
+        // cookie above is already there for them to find. The day is true as
+        // well: the page's own copy of the cookie was written a moment ago.
+        localStorage.setItem(STORAGE.optOutRefreshed, today());
+      } catch {
+        /* storage blocked: they find out before their next send, or when they are next shown */
+      }
+      // A second switch on this same page (the footer has one on every page) shows the new answer too.
+      choiceChanged();
     }
     const saved = await tellServer({ optOut: on });
     try {
