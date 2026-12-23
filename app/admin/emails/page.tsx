@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { requireAdminPage } from '@/lib/admin-auth';
 import { EMAIL_TEMPLATES } from './registry';
 
 export const dynamic = 'force-dynamic';
@@ -9,7 +10,8 @@ export const metadata = {
   robots: { index: false, follow: false },
 };
 
-export default function EmailPreviewsIndexPage() {
+export default async function EmailPreviewsIndexPage() {
+  await requireAdminPage();
   const entries = Object.entries(EMAIL_TEMPLATES);
 
   return (

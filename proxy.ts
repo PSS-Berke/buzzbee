@@ -3,7 +3,9 @@ import { isAdminAuthorized } from '@/lib/admin-auth';
 import { COOKIES, INTERNAL_MAX_AGE_SEC } from '@/lib/tracking-config';
 
 // Guards the admin pages and their data routes with the browser's own sign-in
-// box (one shared name and password, checked in lib/admin-auth.ts).
+// box (one shared name and password, checked in lib/admin-auth.ts). Every page,
+// data route and button behind it asks for the password again itself, so a
+// request that finds a way round this file still gets nothing.
 //
 // A browser that signs in is also marked as a staff browser, with a cookie the
 // rest of the site can read. From then on its visits, test bookings and test

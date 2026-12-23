@@ -5,7 +5,7 @@ import {
   listNotificationRecipients,
   removeNotificationRecipient,
 } from '@/lib/db';
-import { requireAdmin } from '@/lib/admin-auth';
+import { requireAdmin, requireAdminPage } from '@/lib/admin-auth';
 import { RECIPIENT_LABEL_MAX, recipientLabel } from '@/lib/recipient-label';
 import { isValidEmail } from '@/lib/submissions';
 import { env } from '@/lib/env';
@@ -70,6 +70,7 @@ export default async function NotificationsPage({
 }: {
   searchParams: Promise<{ error?: string; ok?: string }>;
 }) {
+  await requireAdminPage();
   const { error, ok } = await searchParams;
   const recipients = await listNotificationRecipients();
   const fallback = envFallbackRecipients();

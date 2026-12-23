@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, ChevronsUpDown, FlaskConical, Minus } from 'lucide-react';
 import { BookingTimes, TREND_TITLES, TrendChart, WaitBars } from '@/components/admin/charts';
+import { requireAdminPage } from '@/lib/admin-auth';
 import {
   ALL_ROW_COST,
   CREDITS,
@@ -221,6 +222,7 @@ export default async function MarketingOverviewPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
+  await requireAdminPage();
   const address = await searchParams;
   // Whether the sample is asked for is read the way every other admin screen
   // reads it (lib/sample-mode.ts): "demo=1", given once, and never on the live site.

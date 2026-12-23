@@ -1,4 +1,5 @@
 import { Activity, Check, ExternalLink, Minus, TriangleAlert, type LucideIcon } from 'lucide-react';
+import { requireAdminPage } from '@/lib/admin-auth';
 import { identifierCoverage, lastOkByPlatform, recentProblems, sendStats, skipReasons } from '@/lib/health';
 import type { IdentifierCoverage, SendProblem, SkipReason } from '@/lib/health-queries';
 import {
@@ -247,6 +248,7 @@ export default async function MarketingHealthPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
+  await requireAdminPage();
   const live = process.env.VERCEL_ENV === 'production';
   // The sample can never show on the live site, whatever the address says.
   const demo = sampleMode((await searchParams).demo);

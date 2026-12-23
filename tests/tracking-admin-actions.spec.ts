@@ -1,8 +1,11 @@
-import { readFileSync, readdirSync } from 'node:fs';
+import { spawn } from 'node:child_process';
+import { mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import ts from 'typescript';
 import { RECIPIENT_LABEL_MAX, recipientLabel } from '../lib/recipient-label';
-import { ADMIN, LOCAL, expect, expectNoSevereViolations, test } from './helpers';
+import { ADMIN, LOCAL, PORT, expect, expectNoSevereViolations, test } from './helpers';
 
 /**
  * The locks on the admin surface, each tested apart from the sign-in box.
@@ -14,17 +17,23 @@ import { ADMIN, LOCAL, expect, expectNoSevereViolations, test } from './helpers'
  *   again itself, and that the press came from our own admin page
  *   (lib/admin-auth.ts `requireAdmin`), as its very first step. A signed-in
  *   staff browser sends its password along with any request to our site, also
- *   one a page on somebody else's site made it send, and this version of Next
- *   lets such a request through when it says it comes from nowhere
- *   ("Origin: null"). A button without the check can be pressed that way: the
- *   two that add and remove who gets the booking alerts once could.
+ *   one a page on somebody else's site made it send, and Next has let such a
+ *   request through when it said it came from nowhere ("Origin: null") or did
+ *   not say at all. A button without the check can be pressed that way: the two
+ *   that add and remove who gets the booking alerts once could.
+ * - An admin page asks for the password again itself (`requireAdminPage`), as
+ *   its very first step. Several ways to reach a page without passing a proxy
+ *   have been found in Next, and these pages show every customer's name, email
+ *   and phone.
  * - A data route under /api/admin asks for the password again itself, so it
  *   still does not answer a stranger if the proxy's list of addresses changes.
  * - No admin screen may be shown inside a frame on another site.
  *
- * The first two are read off the source, file by file, so a button or a route
- * added later is held to the same rule without anyone remembering this test.
- * Then the buttons are asked directly, the way another site would ask them.
+ * The first three are read off the source, file by file, so a button, a page or
+ * a route added later is held to the same rule without anyone remembering this
+ * test. Then the buttons are asked directly, the way another site would ask
+ * them, and the pages the ways that once led round a proxy, both with the proxy
+ * in its place and with it taken away.
  *
  * Last, two details that belong to no other file: how long the name next to an
  * alert address may be, and what the admin home says about its Orders column.
@@ -68,18 +77,71 @@ function imports(source: ts.SourceFile, name: string, from: string): boolean {
   );
 }
 
-const isExported = (node: ts.Node) =>
-  ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((modifier) => modifier.kind === ts.SyntaxKind.ExportKeyword);
+const hasWord = (node: ts.Node, word: ts.SyntaxKind) => ts.canHaveModifiers(node) && (ts.getModifiers(node) ?? []).some((modifier) => modifier.kind === word);
+const isExported = (node: ts.Node) => hasWord(node, ts.SyntaxKind.ExportKeyword);
 
 type FunctionLike = ts.FunctionDeclaration | ts.FunctionExpression | ts.ArrowFunction | ts.MethodDeclaration;
 const isFunctionLike = (node: ts.Node | undefined): node is FunctionLike =>
   !!node && (ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node) || ts.isArrowFunction(node) || ts.isMethodDeclaration(node));
 
-/** One button that runs on the server, and how its code begins. */
+/** What a function does first, and whether that is `await <check>();` and nothing else. */
+function firstStep(source: ts.SourceFile, fn: ts.Node | undefined, check: string): { isCheck: boolean; begins: string } {
+  if (!isFunctionLike(fn) || !fn.body || !ts.isBlock(fn.body)) {
+    // Exported from another file, or not written as a function with a body: nothing here to read.
+    return { isCheck: false, begins: fn ? fn.getText(source).slice(0, 80) : 'code that is not in this file' };
+  }
+  const steps = fn.body.statements;
+  const first = steps[directives(steps).length];
+  const isCheck =
+    !!first &&
+    ts.isExpressionStatement(first) &&
+    ts.isAwaitExpression(first.expression) &&
+    ts.isCallExpression(first.expression.expression) &&
+    ts.isIdentifier(first.expression.expression.expression) &&
+    first.expression.expression.expression.text === check &&
+    first.expression.expression.arguments.length === 0;
+  return { isCheck, begins: first ? first.getText(source).slice(0, 80) : 'nothing' };
+}
+
+/** Everything a file exports, by the name others know it by, with the code each name stands for when that is in the file. */
+function exportsOf(source: ts.SourceFile): Array<[string, ts.Node | undefined]> {
+  // What each name declared at the top of the file stands for.
+  const declared = new Map<string, ts.Node | undefined>();
+  for (const statement of source.statements) {
+    if (ts.isFunctionDeclaration(statement) && statement.name) declared.set(statement.name.text, statement);
+    if (ts.isVariableStatement(statement)) {
+      for (const declaration of statement.declarationList.declarations) {
+        if (ts.isIdentifier(declaration.name)) declared.set(declaration.name.text, declaration.initializer);
+      }
+    }
+  }
+  const found: Array<[string, ts.Node | undefined]> = [];
+  for (const statement of source.statements) {
+    if (ts.isFunctionDeclaration(statement) && isExported(statement)) {
+      found.push([hasWord(statement, ts.SyntaxKind.DefaultKeyword) ? 'default' : (statement.name?.text ?? 'default'), statement]);
+    }
+    if (ts.isVariableStatement(statement) && isExported(statement)) {
+      for (const declaration of statement.declarationList.declarations) found.push([declaration.name.getText(source), declaration.initializer]);
+    }
+    // export default something;
+    if (ts.isExportAssignment(statement)) {
+      found.push(['default', ts.isIdentifier(statement.expression) ? declared.get(statement.expression.text) : statement.expression]);
+    }
+    // export { a, b as c };  export { a } from './elsewhere';  export * from './elsewhere';
+    if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
+      const names = statement.exportClause && ts.isNamedExports(statement.exportClause) ? statement.exportClause.elements : undefined;
+      if (!names || statement.moduleSpecifier) found.push([statement.getText(source).slice(0, 60), undefined]);
+      else for (const element of names) if (!element.isTypeOnly) found.push([element.name.text, declared.get((element.propertyName ?? element.name).text)]);
+    }
+  }
+  return found;
+}
+
+/** One button that runs on the server, or one part of an admin page, and how its code begins. */
 interface Action {
   file: string;
   name: string;
-  /** Its first step is `await requireAdmin();`, the one from lib/admin-auth.ts. */
+  /** Its first step is the check it needs (`await requireAdmin();` for a button), the one from lib/admin-auth.ts. */
   guarded: boolean;
   /** The first step as written, for the message when it is not the check. */
   begins: string;
@@ -96,52 +158,11 @@ function actionsIn(file: string, text: string): Action[] {
   const found: Action[] = [];
 
   const add = (name: string, fn: ts.Node | undefined) => {
-    if (!isFunctionLike(fn) || !fn.body || !ts.isBlock(fn.body)) {
-      // Exported from another file, or not written as a function with a body: nothing here to read.
-      found.push({ file, name, guarded: false, begins: fn ? fn.getText(source).slice(0, 80) : 'code that is not in this file' });
-      return;
-    }
-    const steps = fn.body.statements;
-    const first = steps[directives(steps).length];
-    const isCheck =
-      !!first &&
-      ts.isExpressionStatement(first) &&
-      ts.isAwaitExpression(first.expression) &&
-      ts.isCallExpression(first.expression.expression) &&
-      ts.isIdentifier(first.expression.expression.expression) &&
-      first.expression.expression.expression.text === 'requireAdmin' &&
-      first.expression.expression.arguments.length === 0;
-    found.push({ file, name, guarded: hasCheck && isCheck, begins: first ? first.getText(source).slice(0, 80) : 'nothing' });
+    const { isCheck, begins } = firstStep(source, fn, 'requireAdmin');
+    found.push({ file, name, guarded: hasCheck && isCheck, begins });
   };
 
-  if (directives(source.statements).includes('use server')) {
-    // What each name declared at the top of the file stands for.
-    const declared = new Map<string, ts.Node | undefined>();
-    for (const statement of source.statements) {
-      if (ts.isFunctionDeclaration(statement) && statement.name) declared.set(statement.name.text, statement);
-      if (ts.isVariableStatement(statement)) {
-        for (const declaration of statement.declarationList.declarations) {
-          if (ts.isIdentifier(declaration.name)) declared.set(declaration.name.text, declaration.initializer);
-        }
-      }
-    }
-    for (const statement of source.statements) {
-      if (ts.isFunctionDeclaration(statement) && isExported(statement)) add(statement.name?.text ?? 'default', statement);
-      if (ts.isVariableStatement(statement) && isExported(statement)) {
-        for (const declaration of statement.declarationList.declarations) add(declaration.name.getText(source), declaration.initializer);
-      }
-      // export default something;
-      if (ts.isExportAssignment(statement)) {
-        add('default', ts.isIdentifier(statement.expression) ? declared.get(statement.expression.text) : statement.expression);
-      }
-      // export { a, b as c };  export { a } from './elsewhere';  export * from './elsewhere';
-      if (ts.isExportDeclaration(statement) && !statement.isTypeOnly) {
-        const names = statement.exportClause && ts.isNamedExports(statement.exportClause) ? statement.exportClause.elements : undefined;
-        if (!names || statement.moduleSpecifier) add(statement.getText(source).slice(0, 60), undefined);
-        else for (const element of names) if (!element.isTypeOnly) add(element.name.text, declared.get((element.propertyName ?? element.name).text));
-      }
-    }
-  }
+  if (directives(source.statements).includes('use server')) for (const [name, fn] of exportsOf(source)) add(name, fn);
 
   // 'use server' at the top of a function, wherever the function is written.
   const visit = (node: ts.Node) => {
@@ -163,6 +184,24 @@ function allActions(): Action[] {
     .map((file) => ({ file, text: readFileSync(path.join(ROOT, file), 'utf8') }))
     .filter(({ text }) => /(['"])use server\1/.test(text))
     .flatMap(({ file, text }) => actionsIn(file, text));
+}
+
+/**
+ * What Next runs in one page file when the page is asked for: the page itself
+ * (what the file exports as `default`), and the function that writes its title
+ * when it has one. Next starts the two side by side, so each has to ask for
+ * itself. Anything passed on from another file cannot be read here, so it
+ * counts as not asking.
+ */
+function pageParts(file: string, text: string): Action[] {
+  const source = parse(file, text);
+  const hasCheck = imports(source, 'requireAdminPage', '@/lib/admin-auth');
+  return exportsOf(source)
+    .filter(([name, fn]) => /^(default|generateMetadata|generateViewport)$/.test(name) || fn === undefined)
+    .map(([name, fn]) => {
+      const { isCheck, begins } = firstStep(source, fn, 'requireAdminPage');
+      return { file, name, guarded: hasCheck && isCheck, begins };
+    });
 }
 
 const basic = (user: string, password: string) => `Basic ${Buffer.from(`${user}:${password}`, 'utf8').toString('base64')}`;
@@ -274,6 +313,53 @@ test.describe('every button that runs on the server', () => {
   });
 });
 
+// ── The pages, read off the source ──────────────────────────────────────────
+
+test.describe('every admin page', () => {
+  /** The files Next shows as a page: page.tsx, and default.tsx, which stands in for one. */
+  const pageFiles = () => sourceFiles('app/admin').filter((file) => /\/(page|default)\.tsx?$/.test(file));
+
+  test('asks for the admin password itself, before it reads or shows anything', () => {
+    const files = pageFiles();
+    expect(files).toEqual(expect.arrayContaining(['app/admin/page.tsx', 'app/admin/marketing/bookings/page.tsx', 'app/admin/notifications/page.tsx']));
+    const parts = files.flatMap((file) => pageParts(file, readFileSync(path.join(ROOT, file), 'utf8')));
+    // Every file has its page read, and the one title that is looked up is read too.
+    expect(files.filter((file) => !parts.some((p) => p.file === file && p.name === 'default'))).toEqual([]);
+    expect(parts.map((p) => `${p.file}: ${p.name}`)).toContain('app/admin/emails/[template]/page.tsx: generateMetadata');
+    // A new page belongs on this list by being written, with no change here.
+    // To pass, its first line is:  await requireAdminPage();  (import it from '@/lib/admin-auth').
+    expect(parts.filter((p) => !p.guarded).map((p) => `${p.file}: ${p.name} begins with ${p.begins}`)).toEqual([]);
+  });
+
+  test('the reading itself: the check has to be the first step of the page and of its title', () => {
+    const withImport = `import { requireAdminPage } from '@/lib/admin-auth';\n`;
+    const read = (text: string) => pageParts('app/admin/made-up/page.tsx', text).map((p) => `${p.name} ${p.guarded}`);
+    const good = `export default async function Page({ searchParams }: Props) { await requireAdminPage(); const { q } = await searchParams; return <p>{q}</p>; }`;
+
+    expect(read(withImport + good)).toEqual(['default true']);
+    expect(read(`${withImport}export const dynamic = 'force-dynamic';\nexport const metadata = { title: 'Fixed' };\nasync function load() { return 1; }\n${good}`)).toEqual(['default true']);
+    // A title that is looked up has to ask as well.
+    expect(read(`${withImport}export async function generateMetadata() { await requireAdminPage(); return {}; }\n${good}`)).toEqual(['generateMetadata true', 'default true']);
+    expect(read(`${withImport}export async function generateMetadata({ params }: Props) { const { id } = await params; return { title: id }; }\n${good}`)).toEqual([
+      'generateMetadata false',
+      'default true',
+    ]);
+    // The other ways to write a page.
+    expect(read(`${withImport}async function Page() { await requireAdminPage(); return null; }\nexport default Page;`)).toEqual(['default true']);
+    expect(read(`${withImport}const Page = async () => { const rows = await list(); return <p>{rows}</p>; };\nexport default Page;`)).toEqual(['default false']);
+    expect(read(`${withImport}export { default } from './elsewhere';`)).toEqual([`export { default } from './elsewhere'; false`]);
+
+    // Too late, not waited for, only sometimes, the check that belongs to buttons, or somebody else's.
+    expect(read(`${withImport}export default async function Page() { const rows = await list(); await requireAdminPage(); return <p>{rows}</p>; }`)).toEqual(['default false']);
+    expect(read(`${withImport}export default async function Page() { requireAdminPage(); return null; }`)).toEqual(['default false']);
+    expect(read(`${withImport}export default async function Page() { if (live) await requireAdminPage(); return null; }`)).toEqual(['default false']);
+    expect(read(`import { requireAdmin } from '@/lib/admin-auth';\nexport default async function Page() { await requireAdmin(); return null; }`)).toEqual(['default false']);
+    expect(read(`import { requireAdminPage } from './my-own-check';\n${good}`)).toEqual(['default false']);
+    // A page as they all were before: the proxy was the only thing that asked.
+    expect(read(`export default async function AdminPage() { const subs = await listSubscribes(200); return <p>{subs.length}</p>; }`)).toEqual(['default false']);
+  });
+});
+
 // ── The data routes, read off the source ────────────────────────────────────
 
 /** One answering function of a data route (GET, POST...), and whether it begins by asking for the password. */
@@ -349,6 +435,168 @@ test.describe('every data route under /api/admin', () => {
   });
 });
 
+// ── The pages, asked directly ───────────────────────────────────────────────
+
+/** Every admin page by its address, with words only that page shows. (The words of its tab title are not enough: they are the same for everybody.) */
+const PAGE_WORDS: Record<string, string> = {
+  '/admin': 'Latest 200 of each',
+  '/admin/emails': 'Rendered with sample data',
+  '/admin/emails/user-reservation': 'All templates',
+  '/admin/marketing': 'When people book',
+  '/admin/marketing/bookings': 'Showroom sales to Google and Meta',
+  '/admin/marketing/health': 'Watch events on the site',
+  '/admin/marketing/links': 'New link',
+  '/admin/marketing/spend': 'Imported so far',
+  '/admin/notifications': 'Who gets an email every time',
+};
+
+/** Asks for an address exactly as it is written. (Playwright's own way tidies up "//" and "/../" before it sends them.) */
+function askRaw(address: string, headers: Record<string, string>): Promise<{ status: number; headers: http.IncomingHttpHeaders; body: string }> {
+  return new Promise((resolve, reject) => {
+    const req = http.request({ host: 'localhost', port: PORT, path: address, headers }, (res) => {
+      let body = '';
+      res.setEncoding('utf8');
+      res.on('data', (chunk) => (body += chunk));
+      res.on('end', () => resolve({ status: res.statusCode ?? 0, headers: res.headers, body }));
+    });
+    req.on('error', reject);
+    req.end();
+  });
+}
+
+/**
+ * The spellings of one page's address that have led round a proxy, in one
+ * version of Next or another: the page's data on its own (.rsc), a piece
+ * of it fetched ahead (.segments), the data address of the older kind of page
+ * (_next/data), a language in front, and slashes and letters written another way.
+ */
+function waysRound(page: string): string[] {
+  const build = readFileSync(path.join(ROOT, '.next/BUILD_ID'), 'utf8').trim();
+  const inner = page.slice(1);
+  const spelled = page.replace('/admin', '/%61dmin');
+  return [
+    page, `${page}/`, `${page}//`, `/${page}`, `/.${page}`, `/x/..${page}`, spelled, page.replace('/admin', '/Admin'), `/${inner.replaceAll('/', '%2F')}`, `/%2F${inner}`, `/en${page}`,
+    `${page}.rsc`, `${spelled}.rsc`, `/${page}.rsc`, `/en${page}.rsc`, `${page}.prefetch.rsc`, `${page}.json`, `${page}?_rsc=1`, `${page}?__nextLocale=en`,
+    ...['_tree', '_full', '_index', `${inner}/__PAGE__`].map((piece) => `${page}.segments/${piece}.segment.rsc`), `/en${page}.segments/_full.segment.rsc`,
+    `/_next/data/${build}${page}.json`, `/_next/data/${build}/en${page}.json`, `/_next/image?url=${encodeURIComponent(page)}&w=640&q=75`,
+  ];
+}
+
+/** What such a request says about itself: nothing, or what Next's own code says when it fetches a page or a piece of it. */
+const SAYS: Record<string, Record<string, string>> = {
+  nothing: {},
+  'the page as data': { rsc: '1' },
+  'the page as data, ahead of a press': { rsc: '1', 'next-router-prefetch': '1' },
+  'a piece of the page': { rsc: '1', 'next-router-prefetch': '1', 'next-router-segment-prefetch': '/_full' },
+  'the last piece of the page': { rsc: '1', 'next-router-prefetch': '1', 'next-router-segment-prefetch': '/admin/__PAGE__' },
+  'the proxy has run already': { 'x-middleware-subrequest': Array(5).fill('proxy').join(':') },
+  'the address was looked up already': { 'x-matched-path': '/admin' },
+};
+
+test.describe('the pages, asked directly', () => {
+  test('these are all of them', () => {
+    // A new page is given its words here, so it is asked for like the others.
+    const addresses = sourceFiles('app/admin')
+      .filter((file) => file.endsWith('/page.tsx'))
+      .map((file) => file.replace(/^app/, '').replace(/\/page\.tsx$/, '').replace('[template]', 'user-reservation'));
+    expect(Object.keys(PAGE_WORDS).sort()).toEqual(addresses.sort());
+  });
+
+  test('no spelling of the address that once led round a proxy shows any of them without the password', async () => {
+    const shown: string[] = [];
+    let asked = 0;
+    for (const [page, words] of Object.entries(PAGE_WORDS)) {
+      for (const [says, headers] of Object.entries(SAYS)) {
+        const answers = await Promise.all(waysRound(page).map(async (address) => ({ address, ...(await askRaw(address, headers)) })));
+        for (const { address, status, body } of answers) {
+          asked++;
+          // Turned away, sent to the tidy address, or no such page. Never an answer with something in it.
+          if ((status < 300 && body !== '') || body.includes(words)) shown.push(`${address}, saying ${says}: ${status}`);
+        }
+        // The address itself, whatever the request says, brings up the sign-in box.
+        expect(answers[0].status, `${page}, saying ${says}`).toBe(401);
+      }
+    }
+    expect(shown).toEqual([]);
+    expect(asked).toBeGreaterThan(1500);
+  });
+
+  test('with proxy.ts out of the way each page still reads and shows nothing without the password, and everything with it', async ({ request }, testInfo) => {
+    test.setTimeout(120_000);
+    // The built site once more, on a port of its own, from a folder that is the
+    // real one except for the list that tells Next where the proxy stands.
+    const dir = testInfo.outputPath('no-proxy');
+    const log = path.join(dir, 'statements.log');
+    const LIST = 'functions-config-manifest.json';
+    mkdirSync(path.join(dir, '.next/server'), { recursive: true });
+    writeFileSync(log, '');
+    const borrow = (folder: string, except: string[] = []) => {
+      for (const name of readdirSync(path.join(ROOT, folder))) if (!except.includes(name)) symlinkSync(path.join(ROOT, folder, name), path.join(dir, folder, name));
+    };
+    borrow('.next', ['server']);
+    borrow('.next/server', [LIST]);
+    for (const name of ['public', 'package.json', 'next.config.ts', 'node_modules']) symlinkSync(path.join(ROOT, name), path.join(dir, name));
+    const list = JSON.parse(readFileSync(path.join(ROOT, '.next/server', LIST), 'utf8')) as { functions: Record<string, unknown> };
+    expect(Object.keys(list.functions)).toContain('/_middleware');
+    delete list.functions['/_middleware'];
+    writeFileSync(path.join(dir, '.next/server', LIST), JSON.stringify(list));
+
+    const server = spawn(process.execPath, ['--import', pathToFileURL(path.join(__dirname, 'admin-pages-db.mjs')).href, path.join(ROOT, 'node_modules/next/dist/bin/next'), 'start', dir, '-p', '0'], {
+      env: { ...process.env, DATABASE_URL: 'postgresql://test@admin-pages.invalid/busby', ADMIN_PAGES_DB_LOG: log },
+    });
+    let said = '';
+    server.stdout.on('data', (chunk) => (said += chunk));
+    server.stderr.on('data', (chunk) => (said += chunk));
+    const ended = new Promise((resolve) => server.on('close', resolve));
+    try {
+      await expect.poll(() => /http:\/\/localhost:(\d+)[\s\S]*Ready/.exec(said)?.[1], { timeout: 60_000 }).toBeTruthy();
+      const site = `http://localhost:${/http:\/\/localhost:(\d+)/.exec(said)![1]}`;
+      const statements = () => readFileSync(log, 'utf8').split('\n').filter(Boolean);
+
+      const wrong: Array<[string, Record<string, string>]> = [
+        ['no password', {}],
+        ['a wrong password', { authorization: basic(ADMIN.username, 'not-the-password') }],
+      ];
+      const asData: Array<Record<string, string>> = [{}, { rsc: '1' }, { rsc: '1', 'next-router-prefetch': '2' }];
+      for (const [page, words] of Object.entries(PAGE_WORDS)) {
+        for (const address of [page, `${page}?demo=1`]) {
+          for (const [who, authorization] of wrong) {
+            for (const kind of asData) {
+              const res = await request.get(site + address, { headers: { ...authorization, ...kind } });
+              const body = await res.text();
+              const what = `${address} with ${who}, ${JSON.stringify(kind)}`;
+              // Asked for as a page it is not there. As data Next always says 200, with "not found" inside.
+              if (!kind.rsc) expect(res.status(), what).toBe(404);
+              expect(body, what).not.toContain(words);
+              expect(body, what).not.toContain('front.desk@example.com');
+            }
+          }
+        }
+      }
+      expect(statements()).toEqual([]);
+
+      // The same server shows staff every page. So the pages work here, the
+      // words above are the right ones, and it was the page that turned the
+      // others away: the proxy marks every signed-in browser with a cookie, and
+      // there is none.
+      for (const [page, words] of Object.entries(PAGE_WORDS)) {
+        const res = await request.get(site + page, { headers: { authorization: AUTHORIZATION } });
+        expect(res.status(), page).toBe(200);
+        expect(await res.text(), page).toContain(words);
+        expect(res.headers()['set-cookie'], page).toBeUndefined();
+      }
+      expect(statements().length).toBeGreaterThan(5);
+      const recipients = await request.get(`${site}/admin/notifications`, { headers: { authorization: AUTHORIZATION } });
+      expect(await recipients.text()).toContain('front.desk@example.com');
+    } finally {
+      server.kill();
+      await ended;
+      // Only the borrowed names go, never what they stand for.
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 // ── The buttons, asked directly ─────────────────────────────────────────────
 
 /** One Server Action as the build lists it: its id, its name, the file it is written in and the page it sits on. */
@@ -410,12 +658,13 @@ const FIELDS: Array<[string, string]> = [
  * front.
  *
  * The form is handed over twice, as the first thing and as the second ("$K1"
- * and "$K2"). Most buttons take it first. The ones that show their answer in
+ * and "$K2"), and its fields are named after the copy they belong to
+ * ("_1_email"). Most buttons take it first. The ones that show their answer in
  * their own form get what they said last time first, and the form second.
  */
 function press(action: BuiltAction, headers: Record<string, string>) {
   const body = new FormData();
-  for (const place of ['1', '2']) for (const [name, value] of FIELDS) body.append(`${place}_${name}`, value);
+  for (const place of ['1', '2']) for (const [name, value] of FIELDS) body.append(`_${place}_${name}`, value);
   body.append('0', '["$K1","$K2"]');
   return {
     maxRedirects: 0,
@@ -468,11 +717,11 @@ test.describe('the buttons, asked directly', () => {
     for (const button of built) {
       const res = await request.post(LOCAL + button.page, press(button, { authorization: AUTHORIZATION, origin: LOCAL }));
       const answer = expected[button.name];
+      // A press that leads to another page also answers 200, and names that page in a header.
+      expect(res.status(), button.name).toBe(200);
       if (answer.startsWith('/')) {
-        expect(res.status(), button.name).toBe(303);
         expect((res.headers()['x-action-redirect'] ?? '').split(';')[0], button.name).toBe(answer);
       } else {
-        expect(res.status(), button.name).toBe(200);
         expect(await res.text(), button.name).toContain(answer);
       }
     }
@@ -488,7 +737,7 @@ test.describe('the buttons, asked directly', () => {
     const ran: string[] = [];
     for (const button of buttons) {
       const res = await request.post(LOCAL + button.page, press(button, { authorization: AUTHORIZATION, origin: LOCAL }));
-      expect(res.status()).toBe(303);
+      expect(res.status()).toBe(200);
       ran.push((res.headers()['x-action-redirect'] ?? '').split(';')[0]);
     }
     expect(ran.sort()).toEqual(['/admin/notifications?error=email', '/admin/notifications?ok=removed']);
@@ -513,7 +762,7 @@ test.describe('the buttons, asked directly', () => {
     for (const button of built) {
       for (const [how, headers] of FROM_ELSEWHERE) {
         const res = await request.post(LOCAL + button.page, press(button, { authorization: AUTHORIZATION, ...headers }));
-        // A button that ran would answer 200, or 303 with the page to show next.
+        // A button that ran would answer 200, with the page to show next in a header when there is one.
         const ranAnyway = res.status() < 400 || res.headers()['x-action-redirect'] !== undefined;
         if (ranAnyway) refused.push(`${button.file} on ${button.page}, ${how}: answered ${res.status()}`);
       }

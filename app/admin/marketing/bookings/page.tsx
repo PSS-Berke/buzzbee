@@ -1,5 +1,6 @@
 import { Check, ChevronDown, CircleAlert, Download, Send, ShoppingBag } from 'lucide-react';
 import Link from 'next/link';
+import { requireAdminPage } from '@/lib/admin-auth';
 import type { Touch } from '@/lib/attribution';
 import { channelLabel } from '@/lib/channels';
 import {
@@ -418,6 +419,7 @@ export default async function MarketingBookingsPage({
 }: {
   searchParams: Promise<Record<string, string | string[] | undefined>>;
 }) {
+  await requireAdminPage();
   const params = await searchParams;
   const one = (name: string) => {
     const value = params[name];
