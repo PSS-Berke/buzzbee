@@ -9,8 +9,10 @@ import { closeDebug, recentEvents, subscribe, type Dest, type SentEvent } from '
  *
  * Each row is one event: where it went, its name, and which details it carried.
  * Pressing a row shows the values. SiteTracker shows this list only after
- * `?bb_debug=1` was used, which the page head accepts only off the live site or
- * in a staff browser, so a customer never sees it.
+ * `?bb_debug=1` was used. On the live site the page head accepts that only
+ * from a browser that carries the staff cookie, which a browser gets by signing
+ * in to the admin and in no other way. A link alone cannot open the list, on
+ * any page, so a customer never sees it.
  *
  * Values are shown as plain text and cut short. They can include words taken
  * from the page address (a campaign name), and a link must not be able to put a

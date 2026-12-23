@@ -1,5 +1,5 @@
 import { captureArrival } from './attribution';
-import { bbState } from './privacy';
+import { bbState, recheckChoice } from './privacy';
 import { GA_RESERVED_EVENTS, LIVE_HOST_RE, STORAGE } from './tracking-config';
 
 /**
@@ -7,10 +7,12 @@ import { GA_RESERVED_EVENTS, LIVE_HOST_RE, STORAGE } from './tracking-config';
  *
  * It decides, from the switches the page head worked out (`window.__bb`,
  * lib/head-snippet.ts), whether an event may be sent at all: only on the live
- * site, never from a staff browser, never for a visitor who opted out. It
- * refuses event names Google collects by itself, makes sure the visitor's
- * arrival is recorded before the first event, and tells the on-page debug list
- * about every event.
+ * site, never from a staff browser, never for a visitor who opted out. The
+ * visitor's choice is read again before every send (lib/privacy.ts
+ * `recheckChoice`), so a "no" given in another tab since this page loaded
+ * counts here from the next event on. It refuses event names Google collects
+ * by itself, makes sure the visitor's arrival is recorded before the first
+ * event, and tells the on-page debug list about every event.
  *
  * Whenever an event is not sent it is printed to the console instead, so it can
  * be checked without adding fake numbers to the live ad data:
@@ -20,9 +22,10 @@ import { GA_RESERVED_EVENTS, LIVE_HOST_RE, STORAGE } from './tracking-config';
  *
  * Every event must go through here. The only direct calls to the Google tag and
  * the Meta pixel that belong anywhere else are not events: the page head starts
- * the tags (lib/head-snippet.ts), and the opt-out switch tells both to stop the
- * moment it is pressed (lib/privacy.ts `setOptOut`). Those consent calls live
- * there because this file loads lib/privacy.ts, so it cannot be loaded by it.
+ * the tags (lib/head-snippet.ts), and both are told to stop the moment the
+ * visitor says no, on this page or in another tab (lib/privacy.ts `stopTags`).
+ * Those consent calls live there because this file loads lib/privacy.ts, so it
+ * cannot be loaded by it.
  */
 
 declare global {
@@ -54,9 +57,15 @@ export function isLiveSite(): boolean {
  * May Google and Meta tags run on this page? Only when the page head said so:
  * the live site, not a staff browser, not opted out. If that script did not
  * run, the answer is no.
+ *
+ * The page head answered when the page loaded, and the page may have been open
+ * for hours since. So the visitor's choice is read again first: whoever asks
+ * this before a send gets the answer of this moment.
  */
 export function tagsAllowed(): boolean {
-  return typeof window !== 'undefined' && window.__bb?.tags === true;
+  if (typeof window === 'undefined') return false;
+  recheckChoice();
+  return window.__bb?.tags === true;
 }
 
 /** A random id in the usual 8-4-4-4-12 form. */
@@ -146,7 +155,10 @@ export function recentEvents(): readonly SentEvent[] {
 
 const DEBUG_CHANGED = 'bb-debug-changed';
 
-/** Is the on-page debug list switched on? The page head sets the flag from `?bb_debug=1`, never for a customer on the live site. */
+/**
+ * Is the on-page debug list switched on? The page head sets the flag from
+ * `?bb_debug=1`, on the live site only for a browser signed in to the admin.
+ */
 export function debugOn(): boolean {
   try {
     return typeof window !== 'undefined' && sessionStorage.getItem(STORAGE.debug) === '1';
