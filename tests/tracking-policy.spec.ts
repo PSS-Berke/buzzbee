@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { readFileSync, readdirSync } from 'node:fs';
+import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -21,9 +21,9 @@ import {
   renderUserSleepGuideEmail,
   renderUserStartingSoonEmail,
 } from '../lib/email-templates';
-import { adsConversion, adsSendTo, leadParams, parseBookingValue } from '../lib/booking-shapes';
+import { adsConversion, adsSendTo, parseBookingValue } from '../lib/booking-shapes';
 import { eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
-import { gaPurchaseParams, gaRefundParams, type TrackedOrder } from '../lib/event-shapes';
+import type { TrackedOrder } from '../lib/event-shapes';
 import * as siteEvents from '../lib/events';
 import { ordersMarkedDoNotReport } from '../lib/order-queries';
 import { refundRef } from '../lib/order-shapes';
@@ -72,7 +72,6 @@ import {
 import { DEFAULT_CONVERSION_NAME, conversionName } from '../lib/offline-conversions';
 import { sampleMode } from '../lib/sample-mode';
 import { SKIP_DETAILS } from '../lib/send-shapes';
-import { gaEventBody } from '../lib/server-event-shapes';
 import * as shopEvents from '../lib/track';
 import { subscribe, type SentEvent } from '../lib/tracker';
 import {
@@ -87,6 +86,7 @@ import {
   STORAGE,
   TOUCH_MAX_AGE_DAYS,
 } from '../lib/tracking-config';
+import { HEAD_SCRIPT, eventWords, siteCode } from './event-words';
 import { ADMIN, LIVE, LOCAL, expect, expectNoSevereViolations, hydrated, test, withGpc } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
 
@@ -1226,6 +1226,40 @@ test.describe('tracking health: the page’s own sums', () => {
     expect(JSON.stringify(leaky)).not.toMatch(/SeCrEt|999999999|123456/);
   });
 
+  test('a password the site uses exactly as typed shows "check" when a space or a line break came along with it', () => {
+    // Pasted with a stray space, these two stop working: Stripe's messages are
+    // refused, and so is the nightly call. The page used to trim the value
+    // before looking, and said "On".
+    const secret = 'whsec_SeCrEt123';
+    for (const name of ['STRIPE_WEBHOOK_SECRET', 'CRON_SECRET']) {
+      const one = (value: string) => switchStates({ [name]: value }).find((s) => s.name === name)!;
+      expect(one(secret).state, name).toBe('on');
+      for (const stray of [`${secret}\n`, ` ${secret}`, `${secret} `, `\t${secret}\r\n`]) {
+        expect(one(stray), `${name} ${JSON.stringify(stray)}`).toMatchObject({ state: 'check', note: 'Has a space or line break around it' });
+        expect(JSON.stringify(one(stray))).not.toContain('SeCrEt');
+      }
+      for (const none of ['', '  ', '\n']) expect(one(none).state, name).toBe('off');
+    }
+    // Everywhere else the site trims the value itself, so there a stray space does no harm.
+    expect(switchStates({ GA_MP_API_SECRET: ` ${secret}\n`, META_CAPI_TOKEN: `${secret}\n` }).filter((s) => s.state === 'on')).toHaveLength(2);
+
+    // The page looks past a stray space exactly where the site does. Read from
+    // every place the site reads one of these settings, so if one of them starts
+    // or stops trimming, this says which switch to change with it.
+    const code = Object.entries(siteCode());
+    for (const { env, needs } of SWITCHES) {
+      const readings = code.flatMap(([file, text]) =>
+        [...text.matchAll(new RegExp(`(\\w+\\()?process\\.env\\.${env}\\b(\\?\\.trim\\(\\))?`, 'g'))].map((m) => ({
+          file,
+          // `adsSendTo` trims what it is given.
+          trims: Boolean(m[2]) || m[1] === 'adsSendTo(',
+        }))
+      );
+      expect(readings.length, `${env} is read somewhere`).toBeGreaterThan(0);
+      for (const { file, trims } of readings) expect(trims, `${env} in ${file}: "as_typed" only when it is not trimmed`).toBe(needs !== 'as_typed');
+    }
+  });
+
   test('the purchase setting is handed to the order page only when it passes the booking setting’s check', () => {
     const OURS = `${GOOGLE_ADS_ID}/AbC-dEf_123`;
     expect(adsSendTo(OURS)).toBe(OURS);
@@ -1401,84 +1435,20 @@ test.describe('tracking health: the page’s own sums', () => {
   // ── The words Google Analytics must be told about ──────────────────────────
   //
   // Google keeps an event's word out of its reports until it is registered as a
-  // custom dimension. The checklist lists the words; this test collects them
+  // custom dimension. The checklist lists the words; these tests collect them
   // from the code that sends them, so a word added later cannot be left off.
   //
-  // Collected three ways, which between them see every Google Analytics event:
-  // 1. every helper of lib/events.ts and lib/track.ts is run with everything it
-  //    can be given, and what it sends is heard on the bus all of them go through;
-  // 2. the few places that send an event themselves, or add words of their own
-  //    to a helper's, are read where they are written;
-  // 3. what the server sends is built with the functions the server uses.
+  // tests/event-words.ts reads the code, both sides of every condition, so a
+  // word sent only now and then is found as surely as one that is always sent.
+  // Then every helper of lib/events.ts and lib/track.ts is run as well, and
+  // whatever is heard has to be among the words that were read: that is what
+  // shows the reading is not passing by seeing nothing.
 
-  /** What Google Analytics knows without being told: its own names for money, orders and visits. */
-  const GOOGLE_OWN = ['currency', 'value', 'items', 'transaction_id', 'tax', 'shipping', 'send_to', 'engagement_time_msec', 'session_id'];
-
-  const ROOT_DIR = path.join(__dirname, '..');
-
-  /** Every .ts and .tsx file under a folder of the site, as a path from its root. */
-  function codeUnder(folder: string): string[] {
-    let entries;
-    try {
-      entries = readdirSync(path.join(ROOT_DIR, folder), { withFileTypes: true });
-    } catch {
-      return [];
-    }
-    return entries.flatMap((entry) => {
-      const file = `${folder}/${entry.name}`;
-      if (entry.isDirectory()) return codeUnder(file);
-      return /\.tsx?$/.test(entry.name) ? [file] : [];
-    });
-  }
-
-  /** What is inside the bracket that opens at `open`, up to the bracket that closes it. Text in quotes is passed over. */
-  function inside(text: string, open: number): string {
-    let depth = 0;
-    let quote = '';
-    for (let i = open; i < text.length; i++) {
-      const ch = text[i];
-      if (quote) {
-        if (ch === '\\') i++;
-        else if (ch === quote) quote = '';
-      } else if (ch === "'" || ch === '"' || ch === '`') quote = ch;
-      else if ('([{'.includes(ch)) depth++;
-      else if (')]}'.includes(ch) && --depth === 0) return text.slice(open + 1, i);
-    }
-    throw new Error(`no closing bracket after: ${text.slice(open, open + 60)}`);
-  }
-
-  /** `text` cut at its commas, leaving alone the commas inside brackets and quotes. */
-  function parts(text: string): string[] {
-    const out: string[] = [];
-    let depth = 0;
-    let quote = '';
-    let from = 0;
-    for (let i = 0; i < text.length; i++) {
-      const ch = text[i];
-      if (quote) {
-        if (ch === '\\') i++;
-        else if (ch === quote) quote = '';
-      } else if (ch === "'" || ch === '"' || ch === '`') quote = ch;
-      else if ('([{'.includes(ch)) depth++;
-      else if (')]}'.includes(ch)) depth--;
-      else if (ch === ',' && depth === 0) {
-        out.push(text.slice(from, i));
-        from = i + 1;
-      }
-    }
-    return [...out, text.slice(from)].map((part) => part.trim()).filter(Boolean);
-  }
-
-  /** What each call of `name(...)` in `text` is given, one list per call. A line that defines the function is not a call. */
-  function callsOf(text: string, name: string): string[][] {
-    const found: string[][] = [];
-    const call = new RegExp(`(?<![\\w.$])${name}\\(`, 'g');
-    for (let m = call.exec(text); m; m = call.exec(text)) {
-      if (/function\s+$/.test(text.slice(0, m.index))) continue;
-      found.push(parts(inside(text, m.index + name.length)));
-    }
-    return found;
-  }
+  /** What Google Analytics knows without being told: its own names for money, orders and visits, and its own settings. */
+  const GOOGLE_OWN = [
+    'currency', 'value', 'items', 'transaction_id', 'tax', 'shipping', 'send_to', 'engagement_time_msec', 'session_id',
+    'user_data', 'ignore_referrer', 'ads_data_redaction', 'allow_ad_personalization_signals',
+  ];
 
   const SAMPLE_ITEM = { id: 'studio-go', name: 'Studio Go', variant: 'Queen', price: 599, quantity: 1, brand: 'Busby', category: 'Studio', discount: 50 };
   const SAMPLE_ORDER: TrackedOrder = {
@@ -1492,80 +1462,64 @@ test.describe('tracking health: the page’s own sums', () => {
   };
   const SAMPLE_SEND_TO = `${GOOGLE_ADS_ID}/AbC-dEf_123`;
 
-  /**
-   * The functions that build an event's words somewhere else than where the
-   * event is sent, each run here with everything it can be given. A place that
-   * sends an event names one of these, or writes its words out in full.
-   */
-  const BUILT: Record<string, () => object> = {
-    'leadParams(': () => leadParams('booking-x', { mode: 'in-person', offer: 'sale', value: 150 }),
-    'gaPurchaseParams(': () => gaPurchaseParams(SAMPLE_ORDER),
-    // A full refund, which also lists the items.
-    'gaRefundParams(': () => gaRefundParams(SAMPLE_ORDER, 640.93, 640.93),
-    // The Google Ads booking conversion, as the confirmation page sends it.
-    'ads.params': () => adsConversion(SAMPLE_SEND_TO, 'booking-x', 150, undefined)?.params ?? {},
-  };
-
-  /** The words one written-out set of event parameters carries. */
-  function wordsOf(written: string | undefined, where: string): string[] {
-    const text = (written ?? '').trim();
-    if (!text) return [];
-    if (text.startsWith('{')) {
-      return parts(inside(text, 0)).map((part) => {
-        // "word: value", or the word alone when the value has the same name.
-        const word = /^([A-Za-z_]\w*)\s*(?::|$)/.exec(part)?.[1];
-        if (!word) throw new Error(`${where}: cannot read the word in "${part}". Write it as "word: value", or teach this test.`);
-        return word;
-      });
-    }
-    const builder = Object.keys(BUILT).find((start) => text.startsWith(start));
-    if (!builder) throw new Error(`${where}: "${text}" builds an event's words in a way this test does not know. Add it to BUILT.`);
-    return Object.keys(BUILT[builder]());
+  /** The words found in a page that sends events, given the bus as lib/tracker.ts has it and any other files. */
+  function wordsIn(page: string, more: Record<string, string> = {}): string[] {
+    const bus = `export function google(name: string, params: Record<string, unknown> = {}) { window.gtag?.('event', name, params); }`;
+    return [
+      ...eventWords({
+        'lib/tracker.ts': bus,
+        'app/page.tsx': `import { google } from '@/lib/tracker';\nimport { built } from '@/lib/built';\n${page}`,
+        ...more,
+      }).keys(),
+    ].sort();
   }
 
-  /**
-   * The words of every event a file sends by itself, one list per event, by the
-   * three ways one can be written. `helpers` is true for the files whose events
-   * are heard on the bus instead: only what they send from the server is read.
-   */
-  function writtenEvents(text: string, where: string, helpers = false): { direct: string[][]; added: string[][]; server: string[][] } {
-    return {
-      // Sent straight onto the bus, past the helpers.
-      direct: helpers ? [] : callsOf(text, 'google').map((given) => wordsOf(given[1], where)),
-      // Words a checkout page hands the checkout step to carry besides its own.
-      added: helpers ? [] : callsOf(text, 'trackBeginCheckout').map((given) => wordsOf(given[1], where)),
-      // What the server sends: each event is written as { name, params }.
-      server: [...text.matchAll(/(?<!\w)events: \[/g)].flatMap((list) =>
-        parts(inside(text, list.index + 'events: '.length)).map((event) => {
-          if (!event.startsWith('{')) throw new Error(`${where}: "${event}" is not an event written out as { name, params }. Teach this test.`);
-          const params = parts(inside(event, 0)).find((part) => part.startsWith('params:'));
-          if (!params) throw new Error(`${where}: an event with no params: "${event}"`);
-          return wordsOf(params.slice('params:'.length), where);
-        })
-      ),
-    };
-  }
-
-  test('the reading of event calls sees each way of writing one', () => {
-    const read = (text: string) => writtenEvents(text, 'a sample');
-    expect(read(`google('booking_view', { booking_type: booked.mode, offer });`).direct).toEqual([['booking_type', 'offer']]);
-    expect(read('google(`${OFFERS[offer].gaEvent}_view`);\n  google("x", {});').direct).toEqual([[], []]);
-    expect(read(`if (a) google(kind === 'b' ? 'c' : 'd', { cta: p.cta, placement: where(p, 'x, y') });`).direct).toEqual([['cta', 'placement']]);
-    expect(read(`google('generate_lead', leadParams(eid, facts));`).direct).toEqual([['lead_source', 'booking_type', 'transaction_id', 'value', 'currency']]);
-    expect(read(`google('conversion', ads.params);`).direct).toEqual([['send_to', 'transaction_id', 'value', 'currency']]);
-    // Not calls: the function itself, another thing's method, a longer name.
-    expect(read(`export function google(name: string, params: Params = {}): void {}\nmaps.google({ zoom });\nnotgoogle({ zoom });`).direct).toEqual([]);
-    expect(read(`const t = trackBeginCheckout(items);\nconst u = trackBeginCheckout([item], { fulfillment, speed: 'fast' });`).added).toEqual([[], ['fulfillment', 'speed']]);
+  test('the reading of events finds a word that is sent only under a condition', () => {
+    // Each way of leaving a word out now and then: none of them hides it.
+    expect(wordsIn(`google('x', { a: 1, ...(late ? { b: 2 } : {}) });`)).toEqual(['a', 'b']);
+    expect(wordsIn(`google('x', { a: 1, ...(late ? {} : { b: 2 }) });`)).toEqual(['a', 'b']);
+    expect(wordsIn(`google('x', { ...(late && { b: 2 }), ...(c ?? { d: 1 }) });\nconst c = undefined;`)).toEqual(['b', 'd']);
+    expect(wordsIn(`if (late) google('x', { a });\nelse google('y', late ? { b } : { 'c': 1, ['d']: 2 });`)).toEqual(['a', 'b', 'c', 'd']);
+    expect(wordsIn(`const p: P = { a: 1 };\nif (late) p.b = 2;\nif (later) p['c'] ??= 3;\nObject.assign(p, { d: 4 });\ngoogle('x', p);`)).toEqual(['a', 'b', 'c', 'd']);
+    expect(wordsIn(`let p = { a: 1 };\nif (late) p = { ...p, b: 2 };\ngoogle('x', p);`)).toEqual(['a', 'b']);
+    expect(wordsIn(`let e = { params: { a: 1 } };\nif (late) e = { ...e, params: { b: 2 } };\ngoogle('x', e.params);`)).toEqual(['a', 'b']);
+    expect(wordsIn(`function mark(q: P) { const r = q; if (late) r.b = 2; }\nconst p = { a: 1 };\nmark(p);\ngoogle('x', p);`)).toEqual(['a', 'b']);
+    // The same inside a function in another file, by each way out of it.
+    const lib = (text: string) => ({ 'lib/built.ts': text });
+    expect(wordsIn(`google('x', built(1));`, lib(`export function built(n: number) { if (n > 5) return { a: 1 };\n return { b: 2, ...(n < 0 ? { c: 3 } : {}) }; }`))).toEqual(['a', 'b', 'c']);
+    expect(wordsIn(`const ads = built(1);\nif (ads) google('x', ads.params);`, lib(`export const built = (n: number) => (n ? { user: { no: 1 }, params: { a: 1, ...(n > 5 ? { b: 2 } : {}) } } : undefined);`))).toEqual(['a', 'b']);
+    expect(wordsIn(`const { params } = built();\ngoogle('x', params);`, lib(`export const built = () => ({ params: { a: 1 }, other: { no: 1 } });`))).toEqual(['a']);
+    // Words a caller hands to the function that sends the event, under whatever name it was imported.
     expect(
-      read(`sendGa({ clientId, events: [{ name: 'close_convert_lead', params: { value, currency: 'USD' } }, { name: 'refund', params: gaRefundParams(o, 1, 2) }] })`).server
-    ).toEqual([['value', 'currency'], ['transaction_id', 'value', 'currency', 'items']]);
-    expect(read(`const enabled_events: [string] = ['a'];`).server).toEqual([]);
-    // What it cannot read stops the test, so a word can never slip by unread.
-    expect(() => read(`google('x', { ...extra });`)).toThrow(/cannot read the word/);
-    expect(() => read(`google('x', params);`)).toThrow(/does not know/);
-    expect(() => read(`google('x', madeUp(a));`)).toThrow(/does not know/);
-    expect(() => read(`sendGa({ events: [lead] })`)).toThrow(/not an event written out/);
-    expect(() => read(`sendGa({ events: [{ name: 'x' }] })`)).toThrow(/no params/);
+      wordsIn(`built([1]);\nbuilt([1], { b: 2, ...(late && { c: 3 }) });`, lib(`import { google as send } from './tracker';\nexport function built(items: number[], extra = {}) { send('x', { a: 1, ...extra }); }`))
+    ).toEqual(['a', 'b', 'c']);
+    // Added to every event, in the bus itself or by the page head.
+    expect(wordsIn(`google('x', { a: 1 });`, { 'lib/tracker.ts': `export function google(name: string, params = {}) { window.gtag?.('event', name, { ...params, ...(late ? { b: 2 } : {}) }); }` })).toEqual(['a', 'b']);
+    expect(wordsIn('', { 'head.js': `gtag('js',new Date());gtag('config',C.ga,pay?{a:'true'}:{});gtag('set','b',true);gtag('set',{c:1});gtag('consent','default',{no:1});` })).toEqual(['a', 'b', 'c']);
+    // From the server.
+    expect(
+      wordsIn(`sendGa({ clientId, events: [{ name: 'x', params: { a, ...(late ? { b: 2 } : {}) } }, { name: 'y', params: late ? { c: 3 } : {} }] });`)
+    ).toEqual(['a', 'b', 'c']);
+    expect(
+      wordsIn('', lib(`export const built = (o: O) => ({ client_id: o.clientId, events: o.events.map((e) => ({ name: e.name, params: { ...e.params, ...(late ? { a: 1 } : {}) } })) });`))
+    ).toEqual(['a']);
+    // Not an event: another function of the same name, a longer name, a function that is only written down.
+    expect(wordsIn(`function maps() { const google = (o: object) => o; google({ no: 1 }); }\nnotgoogle('x', { no: 1 });\nfunction never() { return { no: 1 }; }`)).toEqual([]);
+    expect(wordsIn('google(`${offer}_view`);\ngoogle("x", {});')).toEqual([]);
+  });
+
+  test('what the reading of events cannot follow stops it, so a word is never passed over', () => {
+    expect(() => wordsIn(`google('x', JSON.parse(text));`)).toThrow(/app\/page\.tsx:3: .*not a function of the site/);
+    expect(() => wordsIn(`google('x', { [word]: 1 });`)).toThrow(/worked out as it runs/);
+    expect(() => wordsIn(`const p = {};\np[word] = 1;\ngoogle('x', p);`)).toThrow(/worked out as it runs/);
+    expect(() => wordsIn(`google('x', { ...somewhere });`)).toThrow(/cannot be found/);
+    expect(() => wordsIn(`google('x', ads.params);\nconst ads = { other: {} };`)).toThrow(/no "params" on it/);
+    expect(() => wordsIn(`google(...all);`)).toThrow(/arguments are spread/);
+    expect(() => wordsIn(`names.forEach(google);`)).toThrow(/handed on instead of called/);
+    expect(() => wordsIn(`for (const p of all) google('x', p);`)).toThrow(/cannot be found/);
+    expect(() => wordsIn(`const events = [lead];\nsendGa({ clientId, events });`)).toThrow(/not written out/);
+    expect(() => wordsIn(`sendGa({ events: [{ name: 'x' }] });`)).toThrow(/no "params" on it/);
+    expect(() => wordsIn(`window.gtag('get', 'G-1', 'session_id', () => {});`)).toThrow(/not a command this test knows/);
   });
 
   /** What the site's helpers send from a visitor's browser, heard on the bus they all go through (lib/tracker.ts). */
@@ -1590,13 +1544,10 @@ test.describe('tracking health: the page’s own sums', () => {
   }
 
   test('the checklist names every word of ours that Google Analytics must be told about', () => {
-    const carried = new Set<string>();
-    const add = (words: Iterable<string>) => {
-      for (const word of words) carried.add(word);
-    };
+    const read = eventWords(siteCode());
 
-    // 1. Every helper, run. `anything` answers to whatever word a helper asks
-    //    it for, so a word a helper starts sending tomorrow is heard as well.
+    // Every helper, run, to hold the reading to what is really sent. `anything`
+    // answers to whatever word a helper asks it for.
     const anything = new Proxy({}, { get: () => 'x' }) as never;
     const RUN: Record<string, () => void> = {
       trackContactClick: () => siteEvents.trackContactClick(anything),
@@ -1628,42 +1579,23 @@ test.describe('tracking health: the page’s own sums', () => {
       const sent = heard(run).filter((e) => e.dest === 'google');
       // Each helper was heard from, so none of them was quietly doing nothing.
       expect(sent.length, name).toBeGreaterThan(0);
-      for (const e of sent) add(Object.keys(e.params));
+      for (const e of sent) for (const word of Object.keys(e.params)) expect([...read.keys()], `${name} sends "${word}"`).toContain(word);
     }
 
-    // 2. The places that send an event themselves, or add to a helper's words.
-    const files = ['app', 'components', 'contexts', 'hooks', 'lib'].flatMap(codeUnder);
-    expect(files.length).toBeGreaterThan(100);
-    // The bus itself, and the two files of helpers that were just run: what they send has been heard.
-    const RAN = new Set(['lib/tracker.ts', 'lib/events.ts', 'lib/track.ts']);
-    const direct: string[] = [];
-    let added = 0;
-    let serverEvents = 0;
-    for (const file of files) {
-      const written = writtenEvents(readFileSync(path.join(ROOT_DIR, file), 'utf8'), file, RAN.has(file));
-      if (written.direct.length) direct.push(file);
-      added += written.added.length;
-      // 3. What the server sends.
-      serverEvents += written.server.length;
-      for (const words of [...written.direct, ...written.added, ...written.server]) add(words);
+    // The reading reached every place that writes a word: the helpers, the
+    // pages that send or add to an event themselves, the server, and the script
+    // in the page head.
+    const where = new Set([...read.values()].flatMap((files) => [...files]));
+    for (const file of [
+      'lib/events.ts', 'lib/track.ts', 'lib/event-shapes.ts', 'lib/booking-shapes.ts', 'lib/outcome-shapes.ts', 'lib/server-event-shapes.ts',
+      'components/booking/BookingConfirmedTracker.tsx', 'components/studio-go/StudioGoBuy.tsx', HEAD_SCRIPT,
+    ]) {
+      expect([...where], file).toContain(file);
     }
-    // The reading found what is known to be there, so it is not passing by seeing nothing.
-    expect(direct).toEqual(
-      expect.arrayContaining(['components/booking/BookingConfirmedTracker.tsx', 'components/booking/BookingPageView.tsx'])
-    );
-    expect(added).toBeGreaterThanOrEqual(2);
-    expect(serverEvents).toBeGreaterThanOrEqual(5);
-    // And the words every server event gets on its way out (a visit under a day old carries its number too).
-    const fresh = String(Math.floor(Date.now() / 1000) - 60);
-    const body = gaEventBody({ clientId: '1.2', sessionId: fresh, events: [{ name: 'generate_lead', params: {} }] }) as {
-      events: Array<{ params: Record<string, unknown> }>;
-    };
-    add(Object.keys(body.events[0].params));
+    // Among them the word this list once left out, and Google's own.
+    for (const word of ['fulfillment', 'sent_from', 'lead_source', ...GOOGLE_OWN]) expect([...read.keys()], word).toContain(word);
 
-    // Sanity: the collection saw the words this change was made for, and Google's own.
-    for (const word of ['fulfillment', 'sent_from', 'lead_source', ...GOOGLE_OWN]) expect([...carried], word).toContain(word);
-
-    const ours = [...carried].filter((word) => !GOOGLE_OWN.includes(word)).sort();
+    const ours = [...read.keys()].filter((word) => !GOOGLE_OWN.includes(word)).sort();
     expect([...GA_CUSTOM_DIMENSIONS].sort()).toEqual(ours);
     expect(new Set(GA_CUSTOM_DIMENSIONS).size).toBe(GA_CUSTOM_DIMENSIONS.length);
 

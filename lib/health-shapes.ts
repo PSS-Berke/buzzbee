@@ -357,12 +357,14 @@ export interface Switch {
   label: string;
   /**
    * What the value has to be for the site to use it. `set`: anything at all (a
-   * password, which only the platform can judge). `on`: the word "on" exactly.
+   * password, which only the platform can judge). `as_typed`: a password too,
+   * but one the site uses with any stray space or line break left on, so one
+   * pasted with it does not work. `on`: the word "on" exactly.
    * `amount`: a dollar amount the booking code takes. `send_to`: a conversion
    * in our own Google Ads account. `name`: a conversion name the sale files
    * write as given.
    */
-  needs: 'set' | 'on' | 'amount' | 'send_to' | 'name';
+  needs: 'set' | 'as_typed' | 'on' | 'amount' | 'send_to' | 'name';
   /** Settings it does nothing without: at least one of these has to be set as well. */
   alongside?: readonly string[];
 }
@@ -382,8 +384,8 @@ export const SWITCHES: readonly Switch[] = [
     alongside: ['GA_MP_API_SECRET', 'META_CAPI_TOKEN'],
   },
   { env: 'GOOGLE_ADS_SALE_CONVERSION_NAME', label: 'Showroom sale files use your own conversion name', needs: 'name' },
-  { env: 'STRIPE_WEBHOOK_SECRET', label: 'An order is counted even if the buyer closes the tab', needs: 'set' },
-  { env: 'CRON_SECRET', label: 'The nightly order check, clean-up and alert email run', needs: 'set' },
+  { env: 'STRIPE_WEBHOOK_SECRET', label: 'An order is counted even if the buyer closes the tab', needs: 'as_typed' },
+  { env: 'CRON_SECRET', label: 'The nightly order check, clean-up and alert email run', needs: 'as_typed' },
 ];
 
 /**
@@ -401,8 +403,9 @@ export interface SwitchState {
   note?: string;
 }
 
-/** What each kind of setting needs, as the page says it beside "Check". Fixed words: none of them holds a value. */
-const NEEDS: Record<'amount' | 'send_to' | 'name', string> = {
+/** What each kind of setting needs, or what is wrong with it, as the page says it beside "Check". Fixed words: none of them holds a value. */
+const NEEDS: Record<'as_typed' | 'amount' | 'send_to' | 'name', string> = {
+  as_typed: 'Has a space or line break around it',
   amount: 'Needs an amount such as 150 or 149.50',
   send_to: `Needs the form ${GOOGLE_ADS_ID}/label`,
   name: `Not usable as a name: the files say "${DEFAULT_CONVERSION_NAME}"`,
@@ -422,9 +425,17 @@ function isSet(value: string | undefined): boolean {
  * - the booking value by `parseBookingValue`;
  * - the conversion name by `conversionName` (lib/offline-conversions.ts),
  *   which writes its own default over a name it will not use.
- * A password is not judged here: only the platform it belongs to can do that.
+ * Whether a password is the right one is not judged here: only the platform it
+ * belongs to can do that. The two the site uses exactly as typed can still be
+ * seen to be wrong when a space or a line break came along with the paste. Every
+ * message from Stripe is then refused (app/api/stripe/webhook/route.ts). The
+ * nightly call brings its password in a request header, which loses a space or a
+ * line break at the end, so the two no longer match (lib/reminder-runner.ts).
+ *
+ * `value` is the setting without the spaces around it, `typed` as it stands.
  */
-function unusable(needs: Switch['needs'], value: string): string | undefined {
+function unusable(needs: Switch['needs'], value: string, typed: string): string | undefined {
+  if (needs === 'as_typed') return typed === value ? undefined : NEEDS.as_typed;
   if (needs === 'amount') return parseBookingValue(value) === undefined ? NEEDS.amount : undefined;
   if (needs === 'send_to') return adsSendTo(value) === undefined ? NEEDS.send_to : undefined;
   if (needs === 'name') return conversionName(value) === value ? undefined : NEEDS.name;
@@ -432,11 +443,12 @@ function unusable(needs: Switch['needs'], value: string): string | undefined {
 }
 
 function judge(s: Switch, env: Record<string, string | undefined>): { state: SwitchLevel; note?: string } {
-  const value = env[s.env]?.trim();
+  const typed = env[s.env] ?? '';
+  const value = typed.trim();
   if (!value) return { state: 'off' };
   // Only the word itself switches these on. Anything else is as good as not set.
   if (s.needs === 'on' && value !== 'on') return { state: 'off' };
-  const wrong = unusable(s.needs, value);
+  const wrong = unusable(s.needs, value, typed);
   if (wrong) return { state: 'check', note: wrong };
   // Switched on with nobody to report to: with none of its passwords set, the
   // site sends nothing (lib/lead-shapes.ts `leadDecision`, lib/outcome-shapes.ts
@@ -501,8 +513,9 @@ export const GOOGLE_FINAL_URL_SUFFIX = 'utm_term={keyword}&utm_content={creative
  * Every word the site's events carry that Google Analytics does not already
  * know, each to be registered there as a custom dimension. Google keeps a word
  * it has not been told about out of its reports. tests/tracking-policy.spec.ts
- * collects the words from the events themselves and holds this list to them,
- * so a new word cannot be sent without being listed here.
+ * holds this list to the words the site's code puts on its events, read from the
+ * code with both sides of every condition (tests/event-words.ts), so a word that
+ * is sent only now and then has to be listed here as well.
  */
 export const GA_CUSTOM_DIMENSIONS: readonly string[] = [
   'booking_page',
