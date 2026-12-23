@@ -33,6 +33,8 @@ export interface SignupBody {
   utm_campaign?: unknown;
   /** Where the visitor came from (lib/attribution.ts `readAttribution`). */
   attribution?: unknown;
+  /** `true` when the page treated the visitor as opted out (lib/privacy.ts `optOutNote`). */
+  optedOut?: unknown;
   /** The hidden box only a robot fills in. */
   bb_check?: unknown;
 }

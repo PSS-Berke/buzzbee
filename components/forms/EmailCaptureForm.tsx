@@ -2,6 +2,7 @@
 
 import { FormEvent, useEffect, useId, useRef, useState } from 'react';
 import { readAttribution } from '@/lib/attribution';
+import { optOutNote } from '@/lib/privacy';
 import { trackSignup } from '@/lib/events';
 import { signupMethod, type SignupSource } from '@/lib/signup-shapes';
 
@@ -74,7 +75,7 @@ export default function EmailCaptureForm({
         headers: { 'Content-Type': 'application/json' },
         // With where this visitor came from (the ad or link, and the pages
         // they arrived on), saved next to the signup.
-        body: JSON.stringify({ ...payload, attribution: readAttribution() }),
+        body: JSON.stringify({ ...payload, attribution: readAttribution(), ...optOutNote() }),
       });
       const json = (await res.json()) as { ok: boolean; inserted?: boolean; error?: string };
       if (!json.ok) {

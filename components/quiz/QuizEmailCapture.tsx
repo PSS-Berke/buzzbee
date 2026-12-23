@@ -3,6 +3,7 @@
 import { FormEvent, useRef, useState } from 'react';
 import { Check, Loader2, Mail } from 'lucide-react';
 import { readAttribution } from '@/lib/attribution';
+import { optOutNote } from '@/lib/privacy';
 import { trackSignup } from '@/lib/events';
 import type { SignupSource } from '@/lib/signup-shapes';
 
@@ -65,6 +66,7 @@ export default function QuizEmailCapture({ productSlug, firmness }: QuizEmailCap
           quiz: { productSlug, firmness },
           // Where this visitor came from (the ad or link), saved next to the signup.
           attribution: readAttribution(),
+          ...optOutNote(),
         }),
       });
       const json = (await res.json()) as { ok: boolean; inserted?: boolean; error?: string };

@@ -87,7 +87,7 @@ export async function POST(req: NextRequest) {
   const answer = await signupWith(
     {
       rateLimit: () => rateLimit('subscribe', getClientIp(req)),
-      context: (sent) => requestContext(req, { attribution: sent.attribution }),
+      context: (sent) => requestContext(req, { attribution: sent.attribution, optedOut: sent.optedOut }),
       insert: insertSubscribe,
       claimWelcome,
       sendQuizMatch: sendUserQuizMatchEmail,
