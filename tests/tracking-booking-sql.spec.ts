@@ -1,3 +1,5 @@
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import type { Touch } from '../lib/attribution';
 import { OWN_BOOKING_MINUTES, findOwnRecentBooking, savedBookingEventId } from '../lib/booking-queries';
 import {
@@ -5,7 +7,6 @@ import {
   reportBookingWith,
   skipReason,
   whoHoldsSlotWith,
-  withBrowserOptOut,
   type BookingReportDeps,
   type BookingReportInput,
   type SlotLookups,
@@ -41,6 +42,8 @@ import { makeTestDb, type TestDb } from './pg';
  * - What is sent to Google and Meta for a saved booking, and for whom nothing
  *   is (lib/booking-report.ts), with stand-ins for the senders: nothing here
  *   can reach either of them.
+ * - What becomes of a booking whose page said "this visitor is opted out",
+ *   from the form's word to what is saved and sent.
  * - The hashing of a customer's contact details, against values worked out by hand.
  * - The real /api/reserve, for the answers it can give without a database.
  *
@@ -476,29 +479,6 @@ test.describe('reporting a saved booking', () => {
     }
   });
 
-  test('a page that treated the visitor as opted out is believed, even when the server saw nothing', async () => {
-    const plain = contextFrom(facts());
-    expect(plain.sendable).toBe(true);
-    // Anything but a plain `true` changes nothing: the form can only switch reporting off.
-    for (const said of [undefined, false, 'true', 1, null, {}]) expect(withBrowserOptOut(plain, said)).toBe(plain);
-
-    const ctx = withBrowserOptOut(plain, true);
-    expect(ctx).toMatchObject({ optedOut: true, sendable: false, ga: {}, meta: { optedOut: true }, clickIds: {} });
-    const seen = newSeen();
-    await reportBookingWith(deps({}, seen), booking({ ctx }));
-    expect([seen.claims, seen.ga, seen.meta]).toEqual([[], [], []]);
-    expect(seen.skips.map((s) => s.reason)).toEqual(['opted_out', 'opted_out']);
-    expect(seen.rows[0]).toMatchObject({ opted_out: true, ga_client_id: null, fbp: null, fbc: null, click_ids: {} });
-    for (const touch of seen.rows[0].touches) for (const k of CLICK_ID_KEYS) expect(touch).not.toHaveProperty(k);
-    // What the ad was is still known, only not which click.
-    expect(seen.rows[0]).toMatchObject({ utm_source: 'google', utm_campaign: 'spring' });
-
-    // It cannot be used the other way round.
-    const gpc = contextFrom(facts({ secGpc: '1' }));
-    expect(withBrowserOptOut(gpc, false)).toBe(gpc);
-    expect(withBrowserOptOut(gpc, false).sendable).toBe(false);
-  });
-
   test('one part failing does not stop the others, and nothing is thrown', async () => {
     const seen = newSeen();
     const logged: string[] = [];
@@ -539,6 +519,125 @@ test.describe('reporting a saved booking', () => {
 });
 
 // ── The events themselves ───────────────────────────────────────────────────
+
+// ── The page's word that the visitor is opted out ───────────────────────────
+
+test.describe('a booking from a page that treated the visitor as opted out', () => {
+  /**
+   * The visitor behind a booking, as app/api/reserve/route.ts reads them: all
+   * of what the form sent is handed to the one reading of a request
+   * (lib/request-context.ts), which passes these facts to `contextFrom`. The
+   * request is the same every time, an American connection with no privacy
+   * header and no opt-out cookie. Only what the form said differs.
+   *
+   * The form's word is passed on here exactly as it came, whatever it is, so
+   * the rule that reads it is the site's and not a copy written for the test.
+   */
+  const visitorBehind = (sent: { optedOut?: unknown }) =>
+    contextFrom(facts({ browserOptedOut: sent.optedOut as RequestFacts['browserOptedOut'] }));
+
+  const THEIR_IDS = ['Cj0-test_click', '1234567890.1733400000', '1766000000', 'fb.1.1766000000000', '203.0.113.77', 'iPhone'];
+
+  test('an ordinary booking: their ids are saved with it and sent with it', async () => {
+    const ctx = visitorBehind({});
+    expect(ctx).toMatchObject({ optedOut: false, sendable: true, clickIds: { gclid: 'Cj0-test_click' } });
+    const seen = newSeen();
+    await reportBookingWith(deps({}, seen), booking({ ctx }));
+
+    expect(seen.rows[0]).toMatchObject({
+      opted_out: false,
+      ga_client_id: '1234567890.1733400000',
+      ga_session_id: '1766000000',
+      fbp: 'fb.1.1766000000000.1116446470',
+      click_ids: { gclid: 'Cj0-test_click' },
+    });
+    expect(seen.rows[0].touches[0]).toMatchObject({ gclid: 'Cj0-test_click' });
+    expect(seen.ga).toHaveLength(1);
+    expect(seen.ga[0]).toMatchObject({ clientId: '1234567890.1733400000', sessionId: '1766000000' });
+    expect(seen.meta).toHaveLength(1);
+    expect(seen.meta[0].visitor).toMatchObject({ fbp: 'fb.1.1766000000000.1116446470', ip: '203.0.113.77' });
+    expect(seen.skips).toEqual([]);
+  });
+
+  test('the same booking with the page\'s word: nothing is sent, and none of their ids is saved', async () => {
+    const ctx = visitorBehind({ optedOut: true });
+    // No hashes go back to the page either: the route hands those out only for a visitor who may be reported.
+    expect(ctx).toMatchObject({ optedOut: true, sendable: false, ga: {}, meta: { optedOut: true }, clickIds: {} });
+    for (const id of THEIR_IDS) expect(JSON.stringify(ctx), id).not.toContain(id);
+
+    const seen = newSeen();
+    await reportBookingWith(deps({}, seen), booking({ ctx }));
+    expect([seen.claims, seen.ga, seen.meta]).toEqual([[], [], []]);
+    expect(seen.skips).toEqual([
+      { key: { platform: 'ga4', event: 'generate_lead', ref: EID }, reason: 'opted_out' },
+      { key: { platform: 'meta', event: 'Schedule', ref: EID }, reason: 'opted_out' },
+    ]);
+    expect(seen.rows).toHaveLength(1);
+    expect(seen.rows[0]).toMatchObject({
+      opted_out: true,
+      ga_client_id: null,
+      ga_session_id: null,
+      fbp: null,
+      fbc: null,
+      click_ids: {},
+    });
+    for (const touch of seen.rows[0].touches) for (const k of CLICK_ID_KEYS) expect(touch).not.toHaveProperty(k);
+    for (const id of THEIR_IDS) expect(JSON.stringify(seen.rows[0]), id).not.toContain(id);
+    // What the ad was is still known, only not which click.
+    expect(seen.rows[0]).toMatchObject({ utm_source: 'google', utm_campaign: 'spring', channel_group: 'Paid Search' });
+  });
+
+  test('anything but a plain yes is not the page\'s word, and changes nothing', async () => {
+    const plain = visitorBehind({});
+    // A plain form post (no JavaScript) has no such field at all, and is one of these.
+    for (const said of [undefined, false, 'true', 'yes', 1, null, {}, []]) {
+      const ctx = visitorBehind({ optedOut: said });
+      expect(ctx, String(said)).toEqual(plain);
+      const seen = newSeen();
+      await reportBookingWith(deps({}, seen), booking({ ctx }));
+      expect([seen.ga.length, seen.meta.length, seen.skips.length], String(said)).toEqual([1, 1, 0]);
+      expect(seen.rows[0], String(said)).toMatchObject({ opted_out: false, click_ids: { gclid: 'Cj0-test_click' } });
+    }
+  });
+
+  test('it can only switch reporting off: a visitor the server sees as opted out stays so', () => {
+    for (const said of [false, undefined, 'no', true]) {
+      const ctx = contextFrom(facts({ secGpc: '1', browserOptedOut: said as RequestFacts['browserOptedOut'] }));
+      expect(ctx, String(said)).toMatchObject({ optedOut: true, sendable: false, clickIds: {} });
+    }
+  });
+
+  test('the route hands the form\'s whole answer to that one reading, and the forms say it with the one helper', () => {
+    // The route cannot be run here as far as a saved booking: that needs a
+    // database. So the two lines the tests above stand on are read as written.
+    const source = (file: string) => readFileSync(path.join(__dirname, '..', file), 'utf8');
+
+    const route = source('app/api/reserve/route.ts');
+    // What the form sent is copied over untouched, and all of it goes to the reading.
+    expect(route).toContain('optedOut: sent.optedOut,');
+    expect(route).toContain('return requestContext(req, payload);');
+    expect(route.match(/requestContext\(/g)).toHaveLength(1);
+
+    // Every booking form sends through lib/booking-client.ts, which adds the
+    // word with lib/privacy.ts `optOutNote`. Nothing builds it by hand.
+    const senders = [
+      'lib/booking-client.ts',
+      'hooks/useBookingFunnel.ts',
+      'components/locations/ReserveForm.tsx',
+      'components/fitting/FittingForm.tsx',
+      'components/virtual/VirtualConsultForm.tsx',
+      'components/home/QuickBook.tsx',
+      'components/home/AppointmentModal.tsx',
+    ];
+    const byHand = /optedOut\s*:\s*true/;
+    expect(byHand.test('...(bbState().optedOut ? { optedOut: true } : {}),')).toBe(true);
+    expect(senders.filter((file) => byHand.test(source(file)))).toEqual([]);
+    expect(source('lib/booking-client.ts')).toContain('...optOutNote(),');
+    // One place sends a booking from the page, so one place has to say it.
+    const sending = senders.filter((file) => source(file).includes("fetch('/api/reserve'"));
+    expect(sending).toEqual(['lib/booking-client.ts']);
+  });
+});
 
 test.describe('what a booking is called', () => {
   test('the lead names the ad page it came from, or plain "booking"', () => {

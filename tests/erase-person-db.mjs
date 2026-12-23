@@ -22,9 +22,13 @@ const db = await PGlite.create();
 for (const statement of [...BASE_TABLES, ...SHOP_TABLES, ...MARKETING_TABLES]) await db.exec(statement);
 
 // Pat: two bookings (the first from before this release, with the Google click
-// id in its notes, and later a showroom sale), one signup and one web order.
-// Seven lines in the log of sends are Pat's. The eighth is filed under Pat's
-// second booking number but is some other event, so it is not.
+// id in its notes, and later a showroom sale), one signup and one web order,
+// part of which was refunded.
+// Eight lines in the log of sends are Pat's, the last of them the refund's. It
+// is filed under the order's payment id and the total refunded, as the site
+// files it. Two more lines are not Pat's: one is filed under Pat's second
+// booking number but is some other event, and one is a refund on another
+// customer's payment, whose id only begins like Pat's.
 await db.exec(`
   insert into reservations (name, email, location, notes, created_at) values
     ('Pat Example', 'pat@example.com', 'elmhurst', 'firm please [gclid: Cj0OLDNOTE] [came from: Google ad]', now() - interval '20 days'),
@@ -34,6 +38,8 @@ await db.exec(`
                           subtotal_cents, discount_cents, shipping_cents, tax_cents, total_cents)
     values ('cs_BB-261220-PAT001', 'BB-261220-PAT001', 'pi_BB-261220-PAT001', now() - interval '3 days', 'ship',
             'PAT@example.com', 'USD', 100000, 0, 0, 10000, 110000);
+  insert into web_order_refunds (stripe_refund_id, stripe_session_id, amount_cents, status, refunded_at)
+    values ('re_PAT001', 'cs_BB-261220-PAT001', 5000, 'succeeded', now() - interval '1 day');
   insert into tracking_context (kind, ref, event_id, ga_client_id, fbp, click_ids, channel) values
     ('booking', '1', 'booking-0b0c7d0e-1111-4222-8333-000000000001', '1.2', 'fb.1.1.1', '{"gclid":"Cj0"}', 'Google ad'),
     ('booking', '2', 'booking-0b0c7d0e-1111-4222-8333-000000000002', null, null, '{}', 'Direct'),
@@ -49,7 +55,9 @@ await db.exec(`
     ('meta', 'Purchase', 'BB-261220-PAT001', 'ok'),
     ('meta', 'Lead', 'signup-1', 'ok'),
     ('meta', 'store_purchase', '1', 'ok'),
-    ('ga4', 'some_future_event', '2', 'ok');
+    ('ga4', 'refund', 'pi_BB-261220-PAT001:5000', 'ok'),
+    ('ga4', 'some_future_event', '2', 'ok'),
+    ('ga4', 'refund', 'pi_BB-261220-PAT0019:5000', 'ok');
 `);
 
 // Values pass through untouched in both directions: the driver has already

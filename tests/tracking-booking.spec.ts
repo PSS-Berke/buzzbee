@@ -1,6 +1,7 @@
 import type { Locator, Page } from '@playwright/test';
 import { bookingMatch } from '../lib/booking-report';
 import { BOOKED_AT_KEY, parseBookingValue } from '../lib/booking-shapes';
+import { comparableProducts } from '../lib/compare';
 import { ALL_SLOTS, addDays, earliestBookingDate, showroomToday } from '../lib/slots';
 import { BOOKING_EVENT_ID_RE, META_PIXEL_ID } from '../lib/tracking-config';
 import { test, expect, watch, names, hydrated, withGpc, LIVE, LOCAL, type Sent } from './helpers';
@@ -13,6 +14,11 @@ import { test, expect, watch, names, hydrated, withGpc, LIVE, LOCAL, type Sent }
  * (lib/booking-client.ts), and hands over to /appointment/confirmed, which
  * counts the booking once and only for the browser that just made it
  * (components/booking/BookingConfirmedTracker.tsx).
+ *
+ * A visitor who compared beds first finds them ticked on the form. The beds of
+ * a comparison that began on Shop by Feel follow from what the visitor said
+ * about their body, so those reach the form without ever being in an address,
+ * an event or the browser's storage.
  *
  * No booking is saved and nothing is emailed: /api/reserve is answered here, in
  * the test, the way the server would. Off the live site every event is printed
@@ -467,6 +473,202 @@ test.describe('the steps of a booking', () => {
   });
 });
 
+// ── Beds compared before booking ────────────────────────────────────────────
+
+// Every bed either page can show, by address and by each name it goes under.
+const BED_WORDS = comparableProducts.flatMap((p) => [p.slug, p.name, p.name.replace(/^Busby /, '')]);
+/** The bed words found in `text` as whole words, in any letter case. */
+function bedWordsIn(text: string): string[] {
+  return BED_WORDS.filter((word) => {
+    const plain = word.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    return new RegExp(`(^|[^A-Za-z0-9_])${plain}($|[^A-Za-z0-9_])`, 'i').test(text);
+  });
+}
+/** An address as a person would read it: "%20" is a space again, and a "+" in the part after "?" too. */
+const readable = (url: string) => decodeURIComponent(url.replace(/\+/g, ' '));
+
+/** The beds ticked on a booking form, in the order the form lists them. */
+const ticked = (form: Locator) =>
+  form.locator('input[name="mattresses"]:checked').evaluateAll((boxes) => boxes.map((box) => (box as HTMLInputElement).value));
+/** Press a bed's pill on the form, as a visitor does: on, or off again. The box itself is hidden inside it. */
+const pressBed = (form: Locator, bed: string) => form.locator(`label:has(input[name="mattresses"][value="${bed}"])`).click();
+/** Everything this browser keeps for the site: both storages and the cookies. */
+const kept = (page: Page) =>
+  page.evaluate(() => JSON.stringify([{ ...localStorage }, { ...sessionStorage }, document.cookie]));
+
+test.describe('beds compared before booking', () => {
+  // The list these four give on Shop by Feel comes up only when all four are picked.
+  const FOUR_PICKS = ['Stomach Sleeper', 'Sharing the bed', 'My back bothers me', 'I wake up easily'];
+
+  test('a comparison that began on Shop by Feel is ticked on the form, and is in no address, event or storage on the way', async ({ page }) => {
+    const sent = await watch(page);
+    const lines = rawLines(page);
+    // Every page this tab shows, and every call it makes to the site's own routes.
+    const shown: string[] = [];
+    page.on('framenavigated', (frame) => {
+      if (frame === page.mainFrame()) shown.push(frame.url());
+    });
+    const calls: Array<{ url: string; body: string }> = [];
+    page.on('request', (request) => {
+      if (new URL(request.url()).pathname.startsWith('/api/')) calls.push({ url: request.url(), body: request.postData() ?? '' });
+    });
+    await stubAvailability(page);
+    await keepHandoff(page);
+    const bodies = await stubReserve(page, saved());
+
+    await page.goto('/shop-by-feel');
+    await hydrated(page);
+    for (const card of FOUR_PICKS) await page.getByRole('button', { name: new RegExp(`^${card}`) }).click();
+    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.waitForURL(`${LOCAL}/compare`);
+    // The beds Compare shows, left to right, by the names the booking form lists them under.
+    const columns = page.locator('thead [data-track="compare_product_name"]');
+    await expect(columns).toHaveCount(4);
+    const compared = (await columns.allTextContents()).map((name) => name.replace(/^Busby /, ''));
+
+    await page.getByRole('link', { name: 'Try these in the showroom' }).click();
+    await page.waitForURL(`${LOCAL}/appointment#book`);
+    const form = page.locator('#book form');
+    const listed = await form.locator('input[name="mattresses"]').evaluateAll((boxes) => boxes.map((box) => (box as HTMLInputElement).value));
+    const expected = listed.filter((bed) => compared.includes(bed));
+    // The form lists most beds, so most of the four can be ticked.
+    expect(expected.length).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => ticked(form)).toEqual(expected);
+    // Shown as ticked to someone who cannot see the colour, too.
+    await expect(form.getByRole('checkbox', { name: expected[0], exact: true })).toBeChecked();
+
+    // Nothing of it was written down on the way here.
+    expect(bedWordsIn(await kept(page))).toEqual([]);
+
+    // They are the visitor's ticks from here on: one comes off, another goes on.
+    const added = listed.find((bed) => !expected.includes(bed) && bed !== 'Not sure yet')!;
+    await pressBed(form, expected[0]);
+    await pressBed(form, added);
+    const mine = listed.filter((bed) => bed === added || expected.slice(1).includes(bed));
+    await expect.poll(() => ticked(form)).toEqual(mine);
+
+    await fill(form);
+    await submit(form);
+    const url = await onConfirmedPage(page);
+    await expect.poll(() => counted(sent)).toEqual(['google:generate_lead', 'meta:Schedule']);
+
+    // The booking carries what was ticked when it was sent, as it always has. Nowhere else in it is a bed named.
+    expect(bodies).toHaveLength(1);
+    expect([...(bodies[0].mattresses as string[])].sort()).toEqual([...mine].sort());
+    expect(bedWordsIn(JSON.stringify({ ...bodies[0], mattresses: [] }))).toEqual([]);
+
+    // No page on the way had a bed in its address, and only the last one has anything after a "?".
+    expect(shown.map((address) => new URL(address).pathname)).toEqual(
+      expect.arrayContaining(['/shop-by-feel', '/compare', '/appointment', '/appointment/confirmed'])
+    );
+    for (const address of shown) expect(bedWordsIn(readable(address)), address).toEqual([]);
+    expect([...new Set(shown.filter((address) => new URL(address).search !== ''))]).toEqual([url.href]);
+    expect([...url.searchParams.keys()].sort()).toEqual(['date', 'eid', 'mode', 'slot']);
+    // Nor did any call to the site's own routes, apart from the booking itself.
+    expect(calls.some((call) => new URL(call.url).pathname === '/api/reserve')).toBe(true);
+    for (const call of calls) {
+      expect(bedWordsIn(readable(call.url)), call.url).toEqual([]);
+      if (new URL(call.url).pathname !== '/api/reserve') expect(bedWordsIn(call.body), call.url).toEqual([]);
+    }
+    // No event named a bed, from the first press on Shop by Feel to the counted booking.
+    expect(lines.length).toBeGreaterThan(6);
+    for (const line of lines) expect(bedWordsIn(line), line).toEqual([]);
+    // And the browser still keeps nothing of it, nor does the note left for this page.
+    expect(bedWordsIn(await kept(page))).toEqual([]);
+    expect(bedWordsIn(JSON.stringify(await keptHandoff(page)))).toEqual([]);
+  });
+
+  test('a comparison built on Compare itself still ticks its beds from the address', async ({ page }) => {
+    await stubAvailability(page);
+    await page.goto('/compare?m=dream,studio-hybrid');
+    await hydrated(page);
+    // Moved to by the site's own link, without a full page load.
+    await page.getByRole('link', { name: 'Try these in the showroom' }).click();
+    await page.waitForURL(/\/appointment\?try=/);
+    const form = page.locator('#book form');
+    await expect.poll(() => ticked(form)).toEqual(['Dream', 'Studio Hybrid']);
+
+    // Opened from that address afresh, as from a bookmark: the same ticks. A name the form does not list is passed over.
+    await page.goto('/appointment?try=Studio%2012,Nod,Waterbed#book');
+    await hydrated(page);
+    await expect.poll(() => ticked(form)).toEqual(['Nod', 'Studio 12']);
+    await pressBed(form, 'Nod');
+    await expect.poll(() => ticked(form)).toEqual(['Studio 12']);
+  });
+
+  test('only the form on /appointment takes its ticks from a Shop by Feel comparison: a landing page and the home pop-up do not', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.clock.install();
+    await stubAvailability(page);
+    await page.goto('/shop-by-feel');
+    await hydrated(page);
+    for (const card of FOUR_PICKS) await page.getByRole('button', { name: new RegExp(`^${card}`) }).click();
+    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.waitForURL(`${LOCAL}/compare`);
+    const columns = page.locator('thead [data-track="compare_product_name"]');
+    await expect(columns).toHaveCount(4);
+    const compared = (await columns.allTextContents()).map((name) => name.replace(/^Busby /, ''));
+
+    // Every move from here is the site's own, with no full page load, so the
+    // list stays in the page's memory the whole way.
+    // A landing page first. Nothing on the site links to one, so the site's own router is asked to go there.
+    await page.evaluate(() => (window as unknown as { next: { router: { push(to: string): void } } }).next.router.push('/senior-booking'));
+    await page.waitForURL(`${LOCAL}/senior-booking`);
+    const offerForm = page.locator('#book form');
+    await expect(offerForm.locator('input[name="mattresses"]')).toHaveCount(9);
+    await settle(page);
+    expect(await ticked(offerForm)).toEqual([]);
+
+    // Then the home page, by the logo, and its pop-up when it opens.
+    await page.locator('header a[href="/"]').first().click();
+    await page.waitForURL(`${LOCAL}/`);
+    const dialog = page.getByRole('dialog', { name: /book a sleep guide/i });
+    await expect(async () => {
+      await page.clock.fastForward(60_000);
+      await expect(dialog).toBeVisible({ timeout: 1_000 });
+    }).toPass();
+    await expect(dialog.locator('input[name="mattresses"]')).toHaveCount(9);
+    await settle(page);
+    expect(await ticked(dialog)).toEqual([]);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+
+    // The list was held all that time. The page Compare would have sent them
+    // to still shows it, reached here by the header's link.
+    await page.locator('header a[href="/appointment"]').first().click();
+    await page.waitForURL(`${LOCAL}/appointment`);
+    const form = page.locator('#book form');
+    const listed = await form.locator('input[name="mattresses"]').evaluateAll((boxes) => boxes.map((box) => (box as HTMLInputElement).value));
+    const expected = listed.filter((bed) => compared.includes(bed));
+    expect(expected.length).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => ticked(form)).toEqual(expected);
+    // Still in no address on the way.
+    expect(bedWordsIn(readable(page.url()))).toEqual([]);
+  });
+
+  test('with no comparison behind it, the form starts with nothing ticked', async ({ page }) => {
+    await stubAvailability(page);
+    await page.goto('/appointment');
+    await hydrated(page);
+    const form = page.locator('#book form');
+    await expect(form.locator('input[name="mattresses"]')).toHaveCount(9);
+    // Given a moment, in case ticks arrive late.
+    await settle(page);
+    expect(await ticked(form)).toEqual([]);
+
+    // A comparison that began on Shop by Feel is gone with a full page load: it was only ever in memory.
+    await page.goto('/shop-by-feel');
+    await hydrated(page);
+    for (const card of FOUR_PICKS) await page.getByRole('button', { name: new RegExp(`^${card}`) }).click();
+    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.waitForURL(`${LOCAL}/compare`);
+    await page.goto('/appointment');
+    await hydrated(page);
+    await settle(page);
+    expect(await ticked(form)).toEqual([]);
+  });
+});
+
 test.describe('when a booking does not go through', () => {
   test('a time that was just taken is reported as slot_taken', async ({ page }) => {
     const sent = await watch(page);
@@ -767,6 +969,52 @@ test.describe('a visitor who is not tracked', () => {
     // The note for the confirmation page carries no hashes.
     expect(await keptHandoff(page)).toEqual({ eid, leadSent: false, mode: 'in-person', offer: 'sale', duplicate: false, at: expect.any(Number) });
   });
+});
+
+test('a visitor on a European clock is opted out for the server too, on the form\'s word', async ({ browser }) => {
+  // The page places a visitor in Europe by the device's clock and loads no tag
+  // for them. The server cannot see a clock: from an American connection this
+  // request looks like anyone's. So every booking form says it in what it sends
+  // (lib/privacy.ts `optOutNote`), and /api/reserve then reports nothing either.
+  const context = await browser.newContext({ timezoneId: 'Europe/Berlin' });
+  try {
+    const page = await context.newPage();
+    const sent = await watch(page);
+    await stubAvailability(page);
+    const bodies = await stubReserve(page, saved());
+
+    // Three of the booking forms, each on its own page.
+    const forms: Array<[address: string, form: (page: Page) => Locator]> = [
+      ['/appointment', (page) => page.locator('#book form')],
+      ['/book-a-fitting', (page) => page.locator('form').filter({ has: page.locator('#fit-name') })],
+      ['/virtual-consultation', (page) => page.locator('form').filter({ has: page.locator('#vc-name') })],
+    ];
+    for (const [address, formOn] of forms) {
+      await page.goto(address);
+      await hydrated(page);
+      // Opted out by the clock alone: this browser sends no Global Privacy Control.
+      expect(await page.evaluate(() => (window as unknown as { __bb: object }).__bb), address).toMatchObject({
+        gpc: false,
+        consentRegion: true,
+        optedOut: true,
+        tags: false,
+      });
+      await fill(formOn(page));
+      await submit(formOn(page));
+      await onConfirmedPage(page);
+    }
+
+    // Nor does it carry the site's own opt-out cookie. So nothing in the
+    // requests themselves shows the opt-out...
+    expect((await context.cookies()).map((cookie) => cookie.name)).not.toContain('bb_optout');
+    // ...and each form adds its word, as a plain yes.
+    expect(bodies.map((body) => body.optedOut)).toEqual(forms.map(() => true));
+    // And in the browser nothing was sent to anyone.
+    await expect.poll(() => count(sent, 'generate_lead')).toBe(forms.length);
+    expect(names(sent).filter((n) => !n.startsWith('skipped:'))).toEqual([]);
+  } finally {
+    await context.close();
+  }
 });
 
 /** What was queued for Google, as plain lists. The entries themselves are `arguments` objects. */
