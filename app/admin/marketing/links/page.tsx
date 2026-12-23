@@ -1,4 +1,6 @@
-import { Archive, Download, RotateCcw } from 'lucide-react';
+import { Archive, Download, Pencil, RotateCcw, TriangleAlert } from 'lucide-react';
+import sitemap from '@/app/sitemap';
+import { NOT_LISTED, isListedPage, linkPages } from '@/lib/link-pages';
 import type { ShortLinkWithClicks } from '@/lib/link-queries';
 import { SAMPLE_LINKS } from '@/lib/link-samples';
 import { QR_MARGIN, buildTaggedUrl, linkChannel, shortUrl, siteOrigin, validateDestination } from '@/lib/link-shapes';
@@ -7,7 +9,7 @@ import { groupLabel } from '@/lib/marketing-report-math';
 import { qrFor } from '@/lib/qr';
 import { sampleMode } from '@/lib/sample-mode';
 import { REPORT_TZ } from '@/lib/tracking-config';
-import { archiveLinkAction, createLinkAction, restoreLinkAction } from './actions';
+import { archiveLinkAction, changeLinkPageAction, createLinkAction, restoreLinkAction } from './actions';
 import CopyButton from './CopyButton';
 import LinkBuilder from './LinkBuilder';
 
@@ -15,6 +17,10 @@ import LinkBuilder from './LinkBuilder';
 // link (mybusby.com/go/<name>) and its QR code, and see how often each was
 // opened. A booking that follows a visit through one of these links is credited
 // to it in the reports.
+//
+// The page a link leads to is picked from the site's own pages (lib/link-pages.ts).
+// One that is not among them is flagged in amber, in the form and in the list,
+// and a saved link's page can be changed: the printed name and QR code stay.
 //
 // Staff only, and it reads the database on every visit: never built ahead of
 // time. Without a database the list says it could not be loaded and the form
@@ -24,10 +30,15 @@ export const dynamic = 'force-dynamic';
 
 export const metadata = { title: 'Links and QR · Admin · Busby' };
 
-/** What the page says after "Archive" or "Restore" was pressed. */
+/** The list of pages the "Change page" boxes offer. One for the whole table. */
+const PAGES_LIST = 'link-pages';
+
+/** What the page says after "Archive", "Restore" or "Change page" was pressed. */
 const DONE: Record<string, { text: string; tone: 'ok' | 'note' | 'bad' }> = {
   archived: { text: 'Link archived. It now leads to the home page.', tone: 'note' },
   restored: { text: 'Link restored.', tone: 'ok' },
+  changed: { text: 'Page changed.', tone: 'ok' },
+  page: { text: 'Page not changed: only a page on this site, and not a staff page', tone: 'bad' },
   not_live: { text: 'Not saved: this is not the live site', tone: 'note' },
   failed: { text: 'Could not save. Try again in a minute.', tone: 'bad' },
 };
@@ -37,6 +48,19 @@ const TONES = {
   note: 'text-amber-800 bg-amber-50 border-amber-200',
   bad: 'text-red-700 bg-red-50 border-red-200',
 };
+
+/**
+ * The pages offered under every page field: the sitemap's own, and the landing
+ * pages it leaves out on purpose. If the sitemap could ever not be read, the
+ * landing pages alone are offered and the page still opens.
+ */
+function pagesOffered(): string[] {
+  try {
+    return linkPages(sitemap().map((entry) => entry.url));
+  } catch {
+    return linkPages([]);
+  }
+}
 
 function fmtDay(value: Date): string {
   return new Date(value).toLocaleDateString('en-US', {
@@ -70,7 +94,7 @@ function QrCode({ slug }: { slug: string }) {
   );
 }
 
-function LinkRow({ link, demo }: { link: ShortLinkWithClicks; demo: boolean }) {
+function LinkRow({ link, demo, pages }: { link: ShortLinkWithClicks; demo: boolean; pages: readonly string[] }) {
   const short = shortUrl(link.slug);
   const channel = linkChannel(link);
   const archived = Boolean(link.archived_at);
@@ -92,10 +116,47 @@ function LinkRow({ link, demo }: { link: ShortLinkWithClicks; demo: boolean }) {
         {pointsHome ? (
           <div className="text-xs text-red-700 mt-0.5">Page not allowed: leads to the home page</div>
         ) : (
-          <div className="mt-2">
-            <CopyButton text={tagged} shown="link with tags" what={link.slug} />
-          </div>
+          <>
+            {!isListedPage(link.path, pages) && (
+              <div className="mt-0.5 flex items-center gap-1 text-xs text-amber-800">
+                <TriangleAlert size={12} aria-hidden="true" className="shrink-0" />
+                {NOT_LISTED}
+              </div>
+            )}
+            <div className="mt-2">
+              <CopyButton text={tagged} shown="link with tags" what={link.slug} />
+            </div>
+          </>
         )}
+        {/* Closed until asked for, so the list stays a list. The name and the QR code do not change. */}
+        <details className="mt-2 text-xs">
+          <summary className="inline-flex cursor-pointer items-center gap-1 text-gray-600 underline hover:text-navy">
+            <Pencil size={12} aria-hidden="true" />
+            Change page<span className="sr-only"> of short link {link.slug}</span>
+          </summary>
+          <form action={changeLinkPageAction} className="mt-2 flex items-center gap-2">
+            <input type="hidden" name="slug" value={link.slug} />
+            {demo && <input type="hidden" name="demo" value="1" />}
+            <input
+              name="path"
+              type="text"
+              required
+              maxLength={300}
+              autoComplete="off"
+              spellCheck={false}
+              defaultValue={link.path}
+              list={PAGES_LIST}
+              aria-label={`Page for short link ${link.slug}`}
+              className="min-w-0 flex-1 rounded-lg border-2 border-gray-200 bg-white px-2 py-1.5 text-navy focus:border-gold"
+            />
+            <button
+              type="submit"
+              className="rounded-full border border-gray-200 bg-white px-3 py-1.5 font-medium text-navy hover:bg-gray-50"
+            >
+              Save<span className="sr-only"> page of short link {link.slug}</span>
+            </button>
+          </form>
+        </details>
       </td>
       <td className="px-4 py-3 text-gray-600">
         {/* The same plain name the overview gives this channel. */}
@@ -155,6 +216,7 @@ export default async function MarketingLinksPage({
   // Only a word this page knows. Looked up plainly, "constructor" would find something every object has.
   const done = typeof params.done === 'string' && Object.hasOwn(DONE, params.done) ? DONE[params.done] : undefined;
   const links = demo ? SAMPLE_LINKS : await listLinks();
+  const pages = pagesOffered();
 
   return (
     <div className="min-h-screen bg-gray-50 p-6 md:p-10 font-sans">
@@ -169,7 +231,7 @@ export default async function MarketingLinksPage({
         </header>
 
         <h2 className="text-xl font-serif text-navy mb-3">New link</h2>
-        <LinkBuilder action={createLinkAction} />
+        <LinkBuilder action={createLinkAction} pages={pages} />
 
         {done && (
           <p role={done.tone === 'bad' ? 'alert' : 'status'} className={`mb-5 text-sm border rounded-xl p-3 ${TONES[done.tone]}`}>
@@ -212,10 +274,15 @@ export default async function MarketingLinksPage({
                     </td>
                   </tr>
                 )}
-                {links?.map((link) => <LinkRow key={link.slug} link={link} demo={demo} />)}
+                {links?.map((link) => <LinkRow key={link.slug} link={link} demo={demo} pages={pages} />)}
               </tbody>
             </table>
           </div>
+          <datalist id={PAGES_LIST}>
+            {pages.map((page) => (
+              <option key={page} value={page} />
+            ))}
+          </datalist>
         </section>
       </div>
     </div>

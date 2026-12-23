@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { isAdminAuthorized } from '@/lib/admin-auth';
 import { csvResponse, toCsv } from '@/lib/csv';
 import { listAllReservations, listAllSubscribes, listShopEvents, listWebOrders } from '@/lib/db';
 
@@ -10,6 +11,14 @@ const usd = (cents: number) => (cents / 100).toFixed(2);
 // Every text cell in these files is checked for spreadsheet formulas by lib/csv.ts.
 
 export async function GET(req: NextRequest) {
+  // proxy.ts has already asked for the password. Asked again here because these
+  // files hold every customer's name, email, phone and address in plain words:
+  // if the proxy's list of guarded addresses ever changed, this route would
+  // still not answer a stranger.
+  if (!isAdminAuthorized(req.headers.get('authorization'))) {
+    return new NextResponse('Authentication required.', { status: 401, headers: { 'Cache-Control': 'no-store' } });
+  }
+
   const type = req.nextUrl.searchParams.get('type');
   const today = new Date().toISOString().slice(0, 10);
 

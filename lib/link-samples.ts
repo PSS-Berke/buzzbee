@@ -13,7 +13,8 @@ export const SAMPLE_LINKS: ShortLinkWithClicks[] = [
     slug: 'winter-sale',
     path: '/sale-booking',
     label: 'Winter sale mailer, 60126 and 60181',
-    utm_source: 'busby',
+    // A mailer to two zip codes is paid advertising: it takes the credit like any other ad.
+    utm_source: 'print_ad',
     utm_medium: 'direct_mail',
     utm_campaign: 'winter-sale-2026',
     utm_content: 'postcard-a',
@@ -66,11 +67,28 @@ export const SAMPLE_LINKS: ShortLinkWithClicks[] = [
     clicks_all: 23,
   },
   {
+    // A slip of the finger in the page, as it happens. The list flags it in
+    // amber, and "Change page" puts it right without a reprint.
+    slug: 'labor-day',
+    path: '/sale-bookng',
+    label: 'Labor Day flyer',
+    utm_source: 'print_ad',
+    utm_medium: 'flyer',
+    utm_campaign: 'labor-day-2026',
+    utm_content: null,
+    utm_term: null,
+    created_at: at('2026-08-25T18:15:00Z'),
+    archived_at: null,
+    clicks_30d: 3,
+    clicks_all: 3,
+  },
+  {
     slug: 'fall-open-house',
     path: '/appointment',
-    label: 'Open house flyer',
+    label: 'Open house text to our list',
+    // To people already on our list: the ad that first brought them keeps the credit.
     utm_source: 'busby',
-    utm_medium: 'flyer',
+    utm_medium: 'sms',
     utm_campaign: 'fall-open-house',
     utm_content: null,
     utm_term: null,

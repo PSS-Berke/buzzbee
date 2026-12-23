@@ -94,6 +94,24 @@ export async function restoreShortLink(q: Q, slug: string): Promise<boolean> {
 }
 
 /**
+ * Point a short link at another page, for the typo found after the mailer was
+ * printed. Nothing else about the link changes: its name, its tags, its clicks
+ * and whether it is switched off all stay, so the printed piece keeps working
+ * and only leads somewhere else. Returns whether there was such a link.
+ *
+ * `path` must already have passed lib/link-shapes.ts `validateDestination`.
+ * The address is checked once more each time the link is followed.
+ */
+export async function changeShortLinkPage(q: Q, slug: string, path: string): Promise<boolean> {
+  const rows = await q`
+    update short_links set path = ${path}
+     where slug = ${slug}
+    returning slug
+  `;
+  return rows.length > 0;
+}
+
+/**
  * Count one click on a short link for one day (YYYY-MM-DD). Returns the day's
  * count so far, or null when nothing was counted: the link does not exist or is
  * archived.

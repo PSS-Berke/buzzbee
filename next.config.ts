@@ -13,6 +13,13 @@ const nextConfig: NextConfig = {
         source: '/privacy-choices',
         headers: [{ key: 'Content-Security-Policy', value: "frame-ancestors 'self'" }],
       },
+      {
+        // The same for every admin screen. One press there can report a sale to
+        // Google and Meta for good, or add someone to the booking alerts, so no
+        // other site may show an admin screen inside a frame of its own.
+        source: '/admin/:path*',
+        headers: [{ key: 'Content-Security-Policy', value: "frame-ancestors 'self'" }],
+      },
     ];
   },
   async redirects() {

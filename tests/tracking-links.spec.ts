@@ -1,10 +1,15 @@
+import { readdirSync } from 'node:fs';
+import path from 'node:path';
 import type { Page } from '@playwright/test';
 import { create as createQr } from 'qrcode';
+import sitemap from '../app/sitemap';
 import { AD_PLATFORMS, isOtherPlatform } from '../lib/ad-platforms';
 import type { Touch } from '../lib/attribution';
-import { channelGroup, channelLabel } from '../lib/channels';
+import { channelGroup, channelLabel, isOwned, standsBack } from '../lib/channels';
+import { NOT_LISTED, PAGES_OFF_THE_SITEMAP, isListedPage, linkPages, pageOf } from '../lib/link-pages';
 import {
   archiveShortLink,
+  changeShortLinkPage,
   countClick,
   createShortLink,
   getShortLink,
@@ -133,6 +138,10 @@ test.describe('where a short link may point', () => {
       '/goodnight',
       '/api-docs',
       '/administrator',
+      // Only the tablet's screen itself is closed, not every address that starts with the same letters.
+      '/tv-spot',
+      '/showroom',
+      '/showroom/videos-and-more',
     ]) {
       expect(validateDestination(path), path).toEqual({ ok: true, path });
     }
@@ -225,6 +234,36 @@ test.describe('where a short link may point', () => {
       expect(validateDestination(path), path).toEqual({ ok: false, problem: 'closed' });
     }
   });
+
+  test('not the showroom tablet\'s screen: a code printed for customers must not open a staff screen', () => {
+    for (const path of [
+      '/tv',
+      '/tv/',
+      '/TV',
+      '/tv?bb_debug=1',
+      '/tv#top',
+      '/%74v',
+      '/x/../tv',
+      '/showroom/videos',
+      '/showroom/videos/',
+      '/Showroom/Videos',
+      '/showroom/videos?bb_debug=1',
+      '/showroom/%76ideos',
+      '/showroom/./videos',
+      '/showroom//videos',
+      '/x/../showroom///videos',
+      '/sale-booking/../showroom/videos',
+    ]) {
+      expect(validateDestination(path), path).toEqual({ ok: false, problem: 'closed' });
+      // Neither the builder's form nor a link made from it gets there.
+      expect(buildTaggedUrl({ path, utm_source: 'showroom', utm_medium: 'qr' }), path).toBe('/');
+    }
+    expect(parseLinkForm({ path: '/tv', source: 'showroom', sourceOther: '', medium: 'qr', mediumOther: '', campaign: 'bed-tags', content: '', label: '', slug: '' })).toEqual({
+      ok: false,
+      field: 'path',
+      problem: 'closed',
+    });
+  });
 });
 
 test.describe('where a followed short link leads', () => {
@@ -250,25 +289,43 @@ test.describe('where a followed short link leads', () => {
     }
   });
 
+  test('to the home page when a link saved earlier points at the showroom tablet\'s screen', () => {
+    // A row written before this rule, or by anything other than the admin page.
+    for (const path of ['/tv', '/tv?utm_source=old', '/showroom/videos', '/showroom/videos?bb_debug=1', '/TV', '/showroom/videos/', '/showroom//videos']) {
+      expect(linkLocation({ ...link, path }), path).toBeNull();
+      expect(linkLocation({ ...link, path }, new URLSearchParams('gclid=abc')), path).toBeNull();
+    }
+    // The pages next to it are still pages.
+    expect(linkLocation({ ...link, path: '/showroom' })).toBe(`${SITE}/showroom?utm_source=busby&utm_medium=direct_mail&utm_campaign=winter-sale-2026`);
+  });
+
   test('whatever passes the check stays on our site: every mix of the usual tricks', () => {
-    const pieces = ['/', '//', '\\', '%2f', '%5C', '%2e', '..', '.', 'admin', 'api', 'go', 'evil.com', 'x', '@', ':', '?', '#', ';', '%09', '\t', ' ', '%00', 'https:', 'javascript:'];
+    const pieces = ['/', '//', '\\', '%2f', '%5C', '%2e', '..', '.', 'admin', 'api', 'go', 'tv', 'showroom', 'videos', 'evil.com', 'x', '@', ':', '?', '#', ';', '%09', '\t', ' ', '%00', 'https:', 'javascript:'];
+    const closedParts = ['/admin', '/api', '/go', '/tv', '/showroom/videos'];
     let passed = 0;
     let tried = 0;
+    // Each address that passes is held against the five conditions below, and
+    // the ones that break a condition are gathered here and looked at once, at
+    // the end. Tens of thousands of single checks, one after the other, kept
+    // this test busy for longer than its own time limit, and a test that never
+    // pauses cannot be stopped by that limit.
+    const wrong: string[] = [];
     const check = (path: string) => {
       tried += 1;
       const location = linkLocation({ ...link, path }, new URLSearchParams('gclid=abc'));
       if (location === null) return;
       passed += 1;
       const url = new URL(location);
-      expect(url.origin, path).toBe(SITE);
-      expect(location.startsWith(`${SITE}/`), path).toBe(true);
-      // Not a second "/" after the site's name, which a careless server could read as another site.
-      expect(location.startsWith(`${SITE}//`), path).toBe(false);
-      const page = decodeURIComponent(url.pathname).toLowerCase();
-      for (const closed of ['/admin', '/api', '/go']) {
-        expect(page === closed || page.startsWith(`${closed}/`), path).toBe(false);
-      }
-      expect(location, path).not.toMatch(/[\\\s]/);
+      // The page as the site will answer it, which takes "//" inside an address for "/".
+      const page = decodeURIComponent(url.pathname).toLowerCase().replace(/\/{2,}/g, '/');
+      const stays =
+        url.origin === SITE &&
+        location.startsWith(`${SITE}/`) &&
+        // Not a second "/" after the site's name, which a careless server could read as another site.
+        !location.startsWith(`${SITE}//`) &&
+        !closedParts.some((closed) => page === closed || page.startsWith(`${closed}/`)) &&
+        !/[\\\s]/.test(location);
+      if (!stays) wrong.push(`${JSON.stringify(path)} leads to ${location}`);
     };
     for (const a of pieces) {
       check(a);
@@ -281,6 +338,7 @@ test.describe('where a followed short link leads', () => {
         }
       }
     }
+    expect(wrong).toEqual([]);
     expect(tried).toBeGreaterThan(25_000);
     // The check is not simply refusing everything.
     expect(passed).toBeGreaterThan(500);
@@ -411,10 +469,44 @@ test.describe('the link with its tags', () => {
     expect(linkChannel({ utm_source: 'partner', utm_medium: 'qr' })).toEqual({ group: 'Offline', name: 'QR code' });
     expect(linkChannel({ utm_source: 'partner', utm_medium: 'referral' }).group).toBe('Referral');
     expect(linkChannel({ utm_source: 'yelp', utm_medium: 'social' }).group).toBe('Organic Social');
-    // Our own emails and printed pieces never take the credit from the ad that came first.
+    // What we send to our own list never takes the credit from the ad that came first.
     expect(linkChannel({ utm_source: 'busby', utm_medium: 'email' }).group).toBe('Own');
-    expect(linkChannel({ utm_source: 'busby', utm_medium: 'direct_mail' }).group).toBe('Own');
+    expect(linkChannel({ utm_source: 'busby', utm_medium: 'sms' }).group).toBe('Own');
     expect(linkChannel({}).group).toBe('Direct');
+  });
+
+  test('paid print, mail, TV and radio have a source of their own, counted as advertising and not as our own list', () => {
+    const label = (value: string) => UTM_VOCAB.sources.find((s) => s.value === value)?.label;
+    expect(label('print_ad')).toBe('Paid print, mail, TV or radio');
+    // "Busby" is now plainly the list we write to, so a paid mailer is not filed under it.
+    expect(label('busby')).toBe('Busby: emails and texts to our list');
+    expect(UTM_VOCAB.sources.filter((s) => /print|mailer|materials/i.test(s.label)).map((s) => s.value)).toEqual(['print_ad']);
+
+    // Every medium off the internet the builder offers: counted with "QR codes,
+    // mailers, TV" under the medium's own name, and able to take the credit.
+    const offline: readonly string[] = UTM_VOCAB.offlineMediums;
+    const offered = UTM_VOCAB.mediums.filter((m) => offline.includes(m.value));
+    expect(offered.map((m) => m.value)).toEqual(['qr', 'print', 'direct_mail', 'flyer', 'billboard', 'tv', 'radio', 'in_store', 'event']);
+    for (const medium of offered) {
+      const paid = { utm_source: 'print_ad', utm_medium: medium.value };
+      expect(linkChannel(paid), medium.value).toEqual({ group: 'Offline', name: medium.label });
+      expect(groupLabel(linkChannel(paid).group), medium.value).toBe('QR codes, mailers, TV');
+      expect([isOwned(paid), standsBack(paid)], medium.value).toEqual([false, false]);
+      // The same piece under our own name stands back behind the ad that came first.
+      const own = { utm_source: 'busby', utm_medium: medium.value };
+      expect([linkChannel(own).group, standsBack(own)], medium.value).toEqual(['Own', true]);
+    }
+
+    // The builder's form takes the new word like any other on its list.
+    const made = parseLinkForm({ path: '/sale-booking', source: 'print_ad', sourceOther: '', medium: 'direct_mail', mediumOther: '', campaign: 'Winter Sale 2026', content: '', label: '', slug: '' });
+    expect(made.ok && [made.link.utm_source, made.link.utm_medium]).toEqual(['print_ad', 'direct_mail']);
+    expect(buildTaggedUrl({ path: '/sale-booking', utm_source: 'print_ad', utm_medium: 'direct_mail', utm_campaign: 'winter-sale-2026' })).toBe(
+      '/sale-booking?utm_source=print_ad&utm_medium=direct_mail&utm_campaign=winter-sale-2026'
+    );
+    // The mailer in the sample is filed as what it is.
+    const mailer = SAMPLE_LINKS.find((l) => l.utm_medium === 'direct_mail')!;
+    expect(mailer.utm_source).toBe('print_ad');
+    expect(SAMPLE_LINKS.filter((l) => l.utm_source === 'busby').map((l) => l.utm_medium)).toEqual(['sms']);
   });
 
   test('every word the builder offers lands in a named channel', () => {
@@ -493,6 +585,107 @@ test.describe('the builder form', () => {
     expect(formText(form, 'missing', 40)).toBe('');
     expect(formText(form, 'long', 40)).toBeNull();
     expect(formText(form, 'file', 40)).toBeNull();
+  });
+});
+
+// ── The pages a link can be picked for ──────────────────────────────────────
+
+// The sitemap's own list, as full addresses.
+const SITEMAP_URLS = sitemap().map((entry) => entry.url);
+// What the "Links and QR" page offers under its page field.
+const LINK_PAGES = linkPages(SITEMAP_URLS);
+
+test.describe('the pages a link can be picked for', () => {
+  test('the sitemap\'s pages and the landing pages it leaves out, each once, in order', () => {
+    expect(linkPages([])).toEqual([...PAGES_OFF_THE_SITEMAP].sort());
+    const pages = linkPages([
+      'https://www.mybusby.com',
+      'https://www.mybusby.com/',
+      'https://www.mybusby.com/faq',
+      'https://www.mybusby.com/faq/',
+      'https://www.mybusby.com/products/dream?size=queen#specs',
+      'https://www.mybusby.com/sale-booking',
+      'not an address',
+      '',
+    ]);
+    expect(pages).toEqual([...new Set(['/', '/faq', '/products/dream', ...PAGES_OFF_THE_SITEMAP])].sort());
+    expect(pages[0]).toBe('/');
+    expect(pages.filter((p) => p === '/sale-booking')).toHaveLength(1);
+
+    // The real list: the ad landing pages are on it, and so is every page the sitemap names.
+    for (const page of ['/', '/sale-booking', '/senior-booking', '/studio-go', '/appointment', '/quiz', '/locations/elmhurst', '/shop/mattresses']) {
+      expect(LINK_PAGES, page).toContain(page);
+    }
+    expect(SITEMAP_URLS.length).toBeGreaterThan(15);
+    for (const url of SITEMAP_URLS) expect(LINK_PAGES, url).toContain(pageOf(new URL(url).pathname));
+    expect(new Set(LINK_PAGES).size).toBe(LINK_PAGES.length);
+    // Each one is a page a short link may point at, and every sample link but the one with the slip is on it.
+    for (const page of LINK_PAGES) expect(validateDestination(page), page).toEqual({ ok: true, path: page });
+    expect(SAMPLE_LINKS.filter((link) => !isListedPage(link.path, LINK_PAGES)).map((link) => link.path)).toEqual(['/sale-bookng']);
+  });
+
+  test('an address is looked up by its page: what follows "?" or "#" and a last slash do not matter', () => {
+    expect(pageOf('/faq')).toBe('/faq');
+    expect(pageOf('/faq/')).toBe('/faq');
+    expect(pageOf('/faq?tab=care#returns')).toBe('/faq');
+    expect(pageOf('/faq/?tab=care')).toBe('/faq');
+    expect(pageOf('/#top')).toBe('/');
+    expect(pageOf('/')).toBe('/');
+    expect(pageOf('?x=1')).toBe('/');
+
+    for (const listed of ['/sale-booking', ' /sale-booking ', '/sale-booking/', '/sale-booking?from=flyer', '/sale-booking#book', '/', '/?utm_term=x', '/products/dream']) {
+      expect(isListedPage(listed, LINK_PAGES), listed).toBe(true);
+    }
+    // A slip of the finger, a page that was never there, and capitals: the site tells "/FAQ" from "/faq".
+    for (const slip of ['/sale-bookng', '/sale-booking-2', '/sale', '/no-such-page-anywhere', '/FAQ', '/Sale-Booking', '/products/no-such-bed']) {
+      expect(isListedPage(slip, LINK_PAGES), slip).toBe(false);
+    }
+    expect(isListedPage('/sale-booking', [])).toBe(false);
+  });
+
+  test('every page of the site is offered, or left out on purpose', () => {
+    // Pages no link is made for. A new page must be put in the sitemap, in
+    // lib/link-pages.ts, or here, or the builder would flag a real page in amber.
+    const NOT_FOR_LINKS = [
+      // Steps of a purchase, a booking or a signup, reached from the step before.
+      '/cart',
+      '/checkout',
+      '/checkout/success',
+      '/checkout/cancel',
+      '/appointment/confirmed',
+      '/sleep-guide/thanks',
+      // Sends its visitors on to /shop/mattresses (next.config.ts).
+      '/home-line',
+    ];
+    const appDir = path.join(__dirname, '..', 'app');
+    const routes = readdirSync(appDir, { recursive: true, encoding: 'utf8' })
+      .map((file) => file.split(path.sep).join('/'))
+      .filter((file) => file === 'page.tsx' || file.endsWith('/page.tsx'))
+      .map((file) => `/${file.replace(/\/?page\.tsx$/, '')}`)
+      // A page for each product or email template: the sitemap names the products one by one.
+      .filter((route) => !route.includes('['))
+      // Staff screens and the tablet's screen are closed to short links altogether.
+      .filter((route) => validateDestination(route).ok);
+    expect(routes.length).toBeGreaterThan(30);
+    expect(routes).toContain('/');
+    expect(routes).toContain('/sale-booking');
+    expect(routes.filter((route) => /^\/(admin|api|go|showroom\/videos)(\/|$)/.test(route))).toEqual([]);
+
+    const unaccounted = routes.filter((route) => !isListedPage(route, LINK_PAGES) && !NOT_FOR_LINKS.includes(route));
+    expect(unaccounted).toEqual([]);
+    // And nothing is both offered and left out, or left out without being a page.
+    expect(NOT_FOR_LINKS.filter((route) => isListedPage(route, LINK_PAGES) || !routes.includes(route))).toEqual([]);
+  });
+
+  test('every page offered opens', async ({ request }) => {
+    const answers: string[] = [];
+    for (const page of LINK_PAGES) {
+      const res = await request.get(LOCAL + page, { maxRedirects: 0 });
+      if (res.status() !== 200) answers.push(`${page} answered ${res.status()}`);
+    }
+    expect(answers).toEqual([]);
+    // The slip in the sample is a page that is not there.
+    expect((await request.get(`${LOCAL}/sale-bookng`, { maxRedirects: 0 })).status()).toBe(404);
   });
 });
 
@@ -1282,6 +1475,47 @@ test.describe('links and spend in the database', () => {
     expect((await listShortLinks(db.q, '2026-12-22', 1)).map((l) => l.slug)).toEqual(['race-name']);
   });
 
+  test("a saved link's page can be changed, and nothing else about the link changes with it", async () => {
+    const before = (await getShortLink(db.q, 'winter-sale'))!;
+    expect(before.path).toBe('/sale-booking');
+    const clicksBefore = (await listShortLinks(db.q, '2026-12-22')).find((l) => l.slug === 'winter-sale')!;
+
+    expect(await changeShortLinkPage(db.q, 'winter-sale', '/appointment?from=mailer#book')).toBe(true);
+    const after = (await getShortLink(db.q, 'winter-sale'))!;
+    expect(after).toEqual({ ...before, path: '/appointment?from=mailer#book' });
+    // The printed name still counts its clicks, old and new, in the same rows.
+    expect(await countClick(db.q, 'winter-sale', '2026-12-21')).toBe(12);
+    const clicksAfter = (await listShortLinks(db.q, '2026-12-22')).find((l) => l.slug === 'winter-sale')!;
+    expect([clicksAfter.clicks_30d, clicksAfter.clicks_all]).toEqual([clicksBefore.clicks_30d + 1, clicksBefore.clicks_all + 1]);
+    // And the followed link leads to the new page, with the tags it always had.
+    expect(linkLocation(after)).toBe(
+      `${SITE}/appointment?from=mailer&utm_source=busby&utm_medium=direct_mail&utm_campaign=winter-sale-2026&utm_content=postcard-a#book`
+    );
+
+    // An archived link's page can be put right before it is switched back on. It stays archived.
+    const archived = (await getShortLink(db.q, 'open-house'))!;
+    expect(archived.archived_at).toBeInstanceOf(Date);
+    expect(await changeShortLinkPage(db.q, 'open-house', '/sale-booking')).toBe(true);
+    expect(await getShortLink(db.q, 'open-house')).toEqual({ ...archived, path: '/sale-booking' });
+
+    // No such link: nothing is changed and nothing is made.
+    expect(await changeShortLinkPage(db.q, 'no-such-link', '/quiz')).toBe(false);
+    expect(await getShortLink(db.q, 'no-such-link')).toBeNull();
+    // What is typed is only ever a value: it names one link exactly, and the page is stored as written.
+    expect(await changeShortLinkPage(db.q, "winter-sale' or '1'='1", '/quiz')).toBe(false);
+    expect(await changeShortLinkPage(db.q, 'winter-sal%', '/quiz')).toBe(false);
+    const odd = "/faq?q='; drop table short_links; --";
+    expect(await changeShortLinkPage(db.q, 'race-name', odd)).toBe(true);
+    expect((await getShortLink(db.q, 'race-name'))!.path).toBe(odd);
+    // One link was changed each time, never the others.
+    const paths = await db.q<{ slug: string; path: string }>`select slug, path from short_links order by slug`;
+    expect(paths).toEqual([
+      { slug: 'open-house', path: '/sale-booking' },
+      { slug: 'race-name', path: odd },
+      { slug: 'winter-sale', path: '/appointment?from=mailer#book' },
+    ]);
+  });
+
   test('imported spend is saved, and importing the same file again changes nothing', async () => {
     const { rows } = parseSpendCsv(GOOGLE_EXPORT);
     expect(await upsertSpend(db.q, rows)).toEqual({ written: 4, replaced: 0, held: [] });
@@ -1859,11 +2093,11 @@ test.describe('the Links and QR page', () => {
 
     const table = page.getByRole('region', { name: 'Links table' });
     const rows = table.locator('tbody tr');
-    await expect(rows).toHaveCount(5);
+    await expect(rows).toHaveCount(6);
     const first = rows.nth(0);
     await expect(first).toContainText('Winter sale mailer, 60126 and 60181');
     await expect(first).toContainText('/sale-booking');
-    await expect(first).toContainText('busby / direct_mail / winter-sale-2026 / postcard-a');
+    await expect(first).toContainText('print_ad / direct_mail / winter-sale-2026 / postcard-a');
     await expect(first).toContainText(`${SITE.replace(/^https?:\/\//, '')}/go/winter-sale`);
     await expect(first.getByRole('cell').nth(4)).toHaveText('184');
     await expect(rows.nth(2).getByRole('cell').nth(5)).toHaveText('1,438');
@@ -1873,13 +2107,16 @@ test.describe('the Links and QR page', () => {
     // "Counts as" names each channel the way the overview does, never by the bucket's short name.
     const countsAs = rows.locator('td:nth-child(2) > div:first-child');
     await expect(countsAs).toHaveText(SAMPLE_LINKS.map((link) => groupLabel(linkChannel(link).group)));
-    await expect(countsAs.nth(0)).toHaveText('Our own emails and print');
+    // The paid mailer is advertising. Only the text to our own list stands back.
+    await expect(countsAs.nth(0)).toHaveText('QR codes, mailers, TV');
+    await expect(rows.nth(0).locator('td:nth-child(2)')).toContainText('Mailer');
     await expect(countsAs.nth(1)).toHaveText('QR codes, mailers, TV');
     await expect(countsAs.nth(3)).toHaveText('Link on another site');
+    await expect(countsAs.nth(5)).toHaveText('Our own emails and print');
     await expect(countsAs.filter({ hasText: /^(Direct|Own|Offline|Referral|Display|Paid Other)$/ })).toHaveCount(0);
 
     // One QR code per link, each drawn as a picture with a name, and a file to download.
-    await expect(table.getByRole('img')).toHaveCount(5);
+    await expect(table.getByRole('img')).toHaveCount(6);
     await expect(first.getByRole('img')).toHaveAttribute('aria-label', `QR code for ${SITE}/go/winter-sale`);
     await expect(first.getByRole('link', { name: 'Download QR code for winter-sale' })).toHaveAttribute(
       'href',
@@ -1893,14 +2130,39 @@ test.describe('the Links and QR page', () => {
     );
 
     // Links in use can be archived; the archived one can be restored.
-    await expect(table.getByRole('button', { name: /^Archive short link/ })).toHaveCount(4);
-    await expect(rows.nth(4)).toContainText('Archived Oct 31, 2026');
-    await expect(rows.nth(4).getByRole('button', { name: 'Restore short link fall-open-house' })).toBeVisible();
+    await expect(table.getByRole('button', { name: /^Archive short link/ })).toHaveCount(5);
+    await expect(rows.nth(5)).toContainText('Archived Oct 31, 2026');
+    await expect(rows.nth(5).getByRole('button', { name: 'Restore short link fall-open-house' })).toBeVisible();
 
     // Each link has two things to copy: the short link, and the long address with its tags for an ad.
-    await expect(table.getByRole('button', { name: /^Copy short link / })).toHaveCount(5);
-    await expect(table.getByRole('button', { name: /^Copy link with tags / })).toHaveCount(5);
+    await expect(table.getByRole('button', { name: /^Copy short link / })).toHaveCount(6);
+    await expect(table.getByRole('button', { name: /^Copy link with tags / })).toHaveCount(6);
     await expect(first.getByRole('button', { name: 'Copy link with tags winter-sale' })).toHaveText('Copy link with tags winter-sale');
+
+    // The one link whose page is on no list is flagged in amber, in its own row and nowhere else.
+    const slip = rows.nth(4);
+    await expect(slip).toContainText('Labor Day flyer');
+    await expect(slip).toContainText('/sale-bookng');
+    await expect(table.getByText(NOT_LISTED)).toHaveCount(1);
+    await expect(slip.getByText(NOT_LISTED)).toBeVisible();
+    expect(await slip.getByText(NOT_LISTED).evaluate((el) => getComputedStyle(el).color)).toBe(
+      await page.getByText('Sample data', { exact: true }).evaluate((el) => getComputedStyle(el).color)
+    );
+
+    // Every link's page can be changed, also the archived one's. The box is closed until asked for.
+    await expect(table.locator('details')).toHaveCount(6);
+    await expect(table.locator('details[open]')).toHaveCount(0);
+    // A box with a list of suggestions is announced as a "combobox".
+    const box = slip.getByRole('combobox', { name: 'Page for short link labor-day' });
+    await expect(box).toBeHidden();
+    await slip.locator('summary').click();
+    await expect(slip.locator('summary')).toHaveText('Change page of short link labor-day');
+    await expect(box).toBeVisible();
+    await expect(box).toHaveValue('/sale-bookng');
+    await expect(slip.getByRole('button', { name: 'Save page of short link labor-day' })).toBeVisible();
+    // It offers the same pages as the form above.
+    const listId = await box.getAttribute('list');
+    expect(await page.locator(`datalist[id="${listId}"] option`).evaluateAll((options) => options.map((o) => o.getAttribute('value')))).toEqual(LINK_PAGES);
 
     await expectNoSevereViolations(page, LINKS_TITLE);
   });
@@ -1981,11 +2243,18 @@ test.describe('the Links and QR page', () => {
     // The channel is named as on the overview, not by the bucket's short name.
     await expect(countsAs.locator('span').first()).toHaveText('QR codes, mailers, TV');
 
-    // Our own pieces: the plain name, and the note that the ad that came first keeps the credit.
-    await page.getByLabel('Source', { exact: true }).selectOption({ label: 'Busby (our own emails and materials)' });
-    await page.getByLabel('Medium', { exact: true }).selectOption({ label: 'Mailer' });
+    // What we send to our own list: the plain name, and the note that the ad that came first keeps the credit.
+    await page.getByLabel('Source', { exact: true }).selectOption({ label: 'Busby: emails and texts to our list' });
+    await page.getByLabel('Medium', { exact: true }).selectOption({ label: 'Text message' });
     await expect(countsAs.locator('span').first()).toHaveText('Our own emails and print');
     await expect(countsAs).toContainText('Credit stays with the ad that came first');
+    // A paid mailer is advertising: it has a source of its own and takes the credit like any other ad.
+    await page.getByLabel('Source', { exact: true }).selectOption({ label: 'Paid print, mail, TV or radio' });
+    await page.getByLabel('Medium', { exact: true }).selectOption({ label: 'Mailer' });
+    await expect(tagged).toContainText('utm_source=print_ad&utm_medium=direct_mail');
+    await expect(countsAs.locator('span').first()).toHaveText('QR codes, mailers, TV');
+    await expect(countsAs.locator('span').nth(1)).toHaveText('Mailer');
+    await expect(countsAs).not.toContainText('Credit stays with the ad that came first');
     await page.getByLabel('Source', { exact: true }).selectOption({ label: 'Partner or referral' });
     await page.getByLabel('Medium', { exact: true }).selectOption({ label: 'Link on another site' });
     await expect(countsAs.locator('span').first()).toHaveText('Link on another site');
@@ -2055,7 +2324,7 @@ test.describe('the Links and QR page', () => {
     await page.getByRole('button', { name: 'Copy link with tags winter-sale' }).click();
     await expect(page.getByRole('button', { name: 'Copied link with tags winter-sale' })).toBeVisible();
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
-      `${SITE}/sale-booking?utm_source=busby&utm_medium=direct_mail&utm_campaign=winter-sale-2026&utm_content=postcard-a`
+      `${SITE}/sale-booking?utm_source=print_ad&utm_medium=direct_mail&utm_campaign=winter-sale-2026&utm_content=postcard-a`
     );
   });
 
@@ -2066,7 +2335,114 @@ test.describe('the Links and QR page', () => {
     await expect(page.getByRole('status').filter({ hasText: NOT_LIVE })).toBeVisible();
     await expect(page).toHaveURL(/\/admin\/marketing\/links\?done=not_live&demo=1$/);
     await expect(page.getByText('Sample data', { exact: true })).toBeVisible();
-    await expect(page.getByRole('region', { name: 'Links table' }).locator('tbody tr')).toHaveCount(5);
+    await expect(page.getByRole('region', { name: 'Links table' }).locator('tbody tr')).toHaveCount(6);
+    await expectNoSevereViolations(page, LINKS_TITLE);
+  });
+
+  test('the page field offers the site\'s own pages, and flags one that is not among them without refusing it', async ({ page }) => {
+    await page.goto('/admin/marketing/links');
+    await hydrated(page);
+    const field = page.getByLabel('Page on this site');
+    const flag = page.getByTestId('page-not-listed');
+    const tagged = page.getByTestId('tagged-link');
+
+    // The pick-list: the sitemap's pages and the landing pages ads lead to.
+    const listId = await field.getAttribute('list');
+    expect(listId).toBeTruthy();
+    const offered = await page.locator(`datalist[id="${listId}"] option`).evaluateAll((options) => options.map((o) => o.getAttribute('value')));
+    expect(offered).toEqual(LINK_PAGES);
+    expect(offered).toContain('/sale-booking');
+
+    // A real page, with or without something after it: no flag.
+    await expect(flag).toHaveCount(0);
+    for (const real of ['/sale-booking', '/faq#returns', '/shop/mattresses?sort=price', '/', '/products/dream/']) {
+      await field.fill(real);
+      await expect(tagged, real).toHaveText(`${SITE}${real}`);
+      await expect(flag, real).toHaveCount(0);
+    }
+
+    // A slip of the finger: one amber line, the field is not marked wrong, and the link is still shown.
+    await field.fill('/sale-bookng');
+    await expect(flag).toHaveText(NOT_LISTED);
+    await expect(flag).toBeVisible();
+    await expect(field).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(field).toHaveAttribute('aria-describedby', (await flag.getAttribute('id'))!);
+    await expect(tagged).toHaveText(`${SITE}/sale-bookng`);
+    // Amber, as the "Sample data" and "not the live site" notes are. Not the red of a refused field.
+    const amber = await flag.evaluate((el) => getComputedStyle(el).color);
+    await field.fill('/admin');
+    await expect(flag).toHaveCount(0);
+    const red = await page.getByText('Staff pages and short links cannot be used').evaluate((el) => getComputedStyle(el).color);
+    expect(amber).not.toBe(red);
+    await expectNoSevereViolations(page, LINKS_TITLE);
+
+    // Saving is still allowed: the press reaches the server, which answers as for any other link.
+    await field.fill('/no-such-page-anywhere');
+    await expect(flag).toBeVisible();
+    await page.getByLabel('Source', { exact: true }).selectOption('print_ad');
+    await page.getByLabel('Medium', { exact: true }).selectOption('flyer');
+    await page.getByLabel('Campaign').fill('spring');
+    await pressAndWait(page, page.getByRole('button', { name: 'Make short link and QR code' }));
+    await expect(page.getByRole('status').filter({ hasText: NOT_LIVE })).toBeVisible();
+    // No field was refused: the amber line is the only remark, and it is still there.
+    await expect(page.locator('p[role="alert"]')).toHaveCount(0);
+    await expect(field).not.toHaveAttribute('aria-invalid', 'true');
+    await expect(flag).toBeVisible();
+    await expectNoSevereViolations(page, LINKS_TITLE);
+  });
+
+  test('no choice on the two pick-lists is cut off, on a phone, a laptop or a wide screen', async ({ page }) => {
+    for (const width of [390, 768, 1024, 1279, 1280, 1440, 1920]) {
+      await page.setViewportSize({ width, height: 900 });
+      await page.goto('/admin/marketing/links');
+      await hydrated(page);
+      for (const name of ['Source', 'Medium']) {
+        const box = await page.getByLabel(name, { exact: true }).evaluate((select: HTMLSelectElement) => {
+          // The same box left to choose its own width: the browser then makes it
+          // just wide enough for its longest choice, its padding and its arrow.
+          const free = select.cloneNode(true) as HTMLSelectElement;
+          free.removeAttribute('id');
+          free.style.width = 'auto';
+          free.style.position = 'absolute';
+          free.style.visibility = 'hidden';
+          select.parentElement!.appendChild(free);
+          const needs = free.getBoundingClientRect().width;
+          free.remove();
+          return { needs: Math.ceil(needs), has: Math.floor(select.getBoundingClientRect().width), choices: select.options.length };
+        });
+        expect(box.has, `${name} at ${width}px wide: the box has ${box.has}px and its longest choice needs ${box.needs}px`).toBeGreaterThanOrEqual(box.needs);
+        // The measuring itself works: the choices are there and the longest needs real room.
+        expect(box.choices, name).toBeGreaterThan(10);
+        expect(box.needs, name).toBeGreaterThan(200);
+      }
+    }
+  });
+
+  test('a saved link\'s page can be changed from its row: off the live site it says so, and sample mode stays on', async ({ page }) => {
+    await page.goto('/admin/marketing/links?demo=1');
+    await hydrated(page);
+    const slip = page.getByRole('region', { name: 'Links table' }).locator('tbody tr').nth(4);
+    await slip.locator('summary').click();
+    const box = slip.getByRole('combobox', { name: 'Page for short link labor-day' });
+    await box.fill('/sale-booking');
+    await pressAndWait(page, slip.getByRole('button', { name: 'Save page of short link labor-day' }));
+    await expect(page.getByRole('status').filter({ hasText: NOT_LIVE })).toBeVisible();
+    await expect(page).toHaveURL(/\/admin\/marketing\/links\?done=not_live&demo=1$/);
+    await expect(page.getByText('Sample data', { exact: true })).toBeVisible();
+    await expectNoSevereViolations(page, LINKS_TITLE);
+  });
+
+  test('the page typed for a saved link gets the same check as a new link\'s', async ({ page }) => {
+    for (const refused of ['/admin', '//evil.com', 'https://evil.com/', '/tv', '/go/winter-sale', '/a b']) {
+      await page.goto('/admin/marketing/links?demo=1');
+      await hydrated(page);
+      const first = page.getByRole('region', { name: 'Links table' }).locator('tbody tr').nth(0);
+      await first.locator('summary').click();
+      await first.getByRole('combobox', { name: 'Page for short link winter-sale' }).fill(refused);
+      await pressAndWait(page, first.getByRole('button', { name: 'Save page of short link winter-sale' }));
+      await expect(page.getByRole('alert').filter({ hasText: 'Page not changed: only a page on this site, and not a staff page' }), refused).toBeVisible();
+      await expect(page, refused).toHaveURL(/\/admin\/marketing\/links\?done=page&demo=1$/);
+    }
     await expectNoSevereViolations(page, LINKS_TITLE);
   });
 
@@ -2074,6 +2450,12 @@ test.describe('the Links and QR page', () => {
     const box = page.locator('p[role="status"], p[role="alert"]');
     await page.goto('/admin/marketing/links?done=archived');
     await expect(box).toHaveText('Link archived. It now leads to the home page.');
+    await page.goto('/admin/marketing/links?done=changed');
+    await expect(box).toHaveText('Page changed.');
+    await expect(box).toHaveAttribute('role', 'status');
+    await page.goto('/admin/marketing/links?done=page');
+    await expect(box).toHaveText('Page not changed: only a page on this site, and not a staff page');
+    await expect(box).toHaveAttribute('role', 'alert');
     // Words every object answers to, and plain nonsense: no box at all, not an empty one.
     for (const word of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'nonsense', '']) {
       await page.goto(`/admin/marketing/links?done=${word}`);

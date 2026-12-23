@@ -312,7 +312,8 @@ async function pick(page: Page, want: string[]) {
         picked: picked(),
         beds: [...zone.querySelectorAll('section[aria-live] h3')].map((h) => h.textContent ?? ''),
         links: [...zone.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') ?? ''),
-        top: zone.querySelector('[data-track="shop_by_feel_compare_top"]')?.getAttribute('href') ?? null,
+        // "Compare your top 4", when it is offered: which kind of control it is.
+        top: zone.querySelector('[data-track="shop_by_feel_compare_top"]')?.tagName ?? null,
       };
     },
     { want, positions: POSITIONS, concerns: CONCERNS }
@@ -343,7 +344,7 @@ test.describe('Shop by Feel and Compare', () => {
     await matches.getByRole('link', { name: /^View / }).first().click();
     await matches.getByRole('button', { name: /^Compare / }).nth(0).click();
     await matches.getByRole('button', { name: /^Compare / }).nth(0).click();
-    await page.getByRole('region', { name: 'Compare tray' }).getByRole('link', { name: /^Compare 2/ }).click();
+    await page.getByRole('region', { name: 'Compare tray' }).getByRole('button', { name: /^Compare 2/ }).click();
     await page.getByRole('link', { name: 'Build your own comparison' }).click();
     await page.getByRole('link', { name: 'Or take our full sleep quiz' }).click();
     await page.waitForTimeout(300);
@@ -375,7 +376,8 @@ test.describe('Shop by Feel and Compare', () => {
         // No link on the page has anything after a "?": not a bed, not a pick.
         expect(state.links.filter((href) => href.includes('?')), picks).toEqual([]);
         if (state.top === null) continue;
-        expect(state.top, picks).toBe('/compare');
+        // A button, with no address of its own: nothing to open in a new tab, where the list would be missing.
+        expect(state.top, picks).toBe('BUTTON');
         offered++;
         const beds = state.beds.join(' | ');
         if (!lists.has(beds)) lists.set(beds, want);
@@ -390,7 +392,7 @@ test.describe('Shop by Feel and Compare', () => {
     for (const [beds, want] of lists) {
       await pick(page, want);
       await expect(matchedBeds(page)).toHaveText(beds.split(' | '));
-      await page.getByRole('link', { name: 'Compare your top 4' }).click();
+      await page.getByRole('button', { name: 'Compare your top 4' }).click();
       await expect(columns(page), want.join(' + ')).toHaveText(beds.split(' | '));
       expect(page.url(), want.join(' + ')).toBe(`${LOCAL}/compare`);
       await page.goBack();
@@ -409,7 +411,7 @@ test.describe('Shop by Feel and Compare', () => {
     const beds = await matchedBeds(page).allTextContents();
     expect(beds).toHaveLength(4);
 
-    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.getByRole('button', { name: 'Compare your top 4' }).click();
     await expect(columns(page)).toHaveText(beds);
     expect(page.url()).toBe(`${LOCAL}/compare`);
     // The address does not hold this list, so the page does not offer it as a way to share.
@@ -461,8 +463,10 @@ test.describe('Shop by Feel and Compare', () => {
     const beds = (await matchedBeds(page).allTextContents()).slice(0, 2);
     const matches = page.getByRole('region', { name: 'Your matches' });
     for (const bed of beds) await matches.getByRole('button', { name: `Compare ${bed}`, exact: true }).click();
-    const go = page.getByRole('region', { name: 'Compare tray' }).getByRole('link', { name: /^Compare 2/ });
-    await expect(go).toHaveAttribute('href', '/compare');
+    // A button, and no link beside it: a link could be opened in a new tab, which would not have the list.
+    const tray = page.getByRole('region', { name: 'Compare tray' });
+    const go = tray.getByRole('button', { name: /^Compare 2/ });
+    await expect(tray.getByRole('link')).toHaveCount(0);
     await go.click();
     await expect(columns(page)).toHaveText(beds);
     expect(page.url()).toBe(`${LOCAL}/compare`);
@@ -498,7 +502,7 @@ test.describe('Shop by Feel and Compare', () => {
     await open(page, LIVE + '/shop-by-feel');
     await pick(page, FOUR_PICKS);
     const beds = await matchedBeds(page).allTextContents();
-    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.getByRole('button', { name: 'Compare your top 4' }).click();
     await expect(columns(page)).toHaveText(beds);
 
     // The address is what both tags read for themselves when a page opens.

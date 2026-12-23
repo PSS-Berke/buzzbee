@@ -3,8 +3,15 @@
 import { revalidatePath } from 'next/cache';
 import { redirect } from 'next/navigation';
 import { requireAdmin } from '@/lib/admin-auth';
-import { DESTINATION_MAX, formText, isSlug, parseLinkForm, type LinkSaveState } from '@/lib/link-shapes';
-import { createLink, setLinkArchived } from '@/lib/links';
+import {
+  DESTINATION_MAX,
+  formText,
+  isSlug,
+  parseLinkForm,
+  validateDestination,
+  type LinkSaveState,
+} from '@/lib/link-shapes';
+import { createLink, setLinkArchived, setLinkPage } from '@/lib/links';
 
 // What the buttons on the "Links and QR" admin page do. Each one first checks
 // that the request carries the admin password and came from our own admin page
@@ -84,4 +91,21 @@ export async function archiveLinkAction(form: FormData): Promise<void> {
 export async function restoreLinkAction(form: FormData): Promise<void> {
   await requireAdmin();
   await switchLink(form, false);
+}
+
+/**
+ * Point a saved short link at another page, for the typo found after the
+ * mailer was printed. The printed name and its QR code stay as they are.
+ */
+export async function changeLinkPageAction(form: FormData): Promise<void> {
+  await requireAdmin();
+  const slug = form.get('slug');
+  if (!isSlug(slug)) backWith('failed', form);
+  // The same check a new link gets: a page of our own site, and not a staff page.
+  const typed = formText(form, 'path', DESTINATION_MAX + 20);
+  const destination = validateDestination(typed?.trim());
+  if (!destination.ok) backWith('page', form);
+  const status = await setLinkPage(slug, destination.path);
+  if (status === 'saved') revalidatePath(PATH);
+  backWith(status === 'saved' ? 'changed' : status, form);
 }

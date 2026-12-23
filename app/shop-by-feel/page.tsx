@@ -1,8 +1,9 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type MouseEvent } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
+import { useRouter } from 'next/navigation';
 import {
   ArrowRight,
   Moon,
@@ -186,6 +187,7 @@ function CategoryCard({
 }
 
 export default function ShopByFeelPage() {
+  const router = useRouter();
   const [position, setPosition] = useState<string | null>(null);
   const [concerns, setConcerns] = useState<string[]>([]);
   const [compare, setCompare] = useState<string[]>([]);
@@ -208,10 +210,21 @@ export default function ShopByFeelPage() {
   // What someone picked ("My back bothers me") and which beds it matched say
   // something about their body, so neither is ever part of a name.
   //
-  // For the same reason the beds are never put in an address. Both links that
-  // carry a list to Compare open plain /compare and leave the list in memory
-  // for it (app/compare/heldComparison.ts): "/compare?m=..." would be sent to
-  // Google and Meta as the address of the page that opens.
+  // For the same reason the beds are never put in an address. The two controls
+  // that carry a list to Compare leave it in this page's memory
+  // (app/compare/heldComparison.ts) and open plain /compare: "/compare?m=..."
+  // would be sent to Google and Meta as the address of the page that opens.
+  //
+  // They are buttons, not links, because that memory belongs to this tab. A
+  // link can be opened in a new tab (middle click, long press), and the new tab
+  // would show Compare's usual two beds under a label that promised the
+  // visitor's own. A button can only open Compare here, where the list is.
+  const openCompare = (slugs: string[]) => (event: MouseEvent<HTMLButtonElement>) => {
+    holdComparison(slugs);
+    // A press something else has already called off moves nowhere, as with a link.
+    if (!event.defaultPrevented) router.push('/compare');
+  };
+
   return (
     <div data-track-zone="shop_by_feel" className="min-h-screen bg-[#faf8f5] linen-texture relative">
       {/* Warm ambient glow - like soft lamplight */}
@@ -363,14 +376,14 @@ export default function ShopByFeelPage() {
               {matches.length > RESULTS_SHOWN && (
                 <p className="mt-4 text-sm text-gray-600">
                   {matches.length - RESULTS_SHOWN} more also fit.{' '}
-                  <Link
-                    href="/compare"
-                    onClick={() => holdComparison(matches.slice(0, MAX_COMPARE).map((m) => m.product.slug))}
+                  <button
+                    type="button"
+                    onClick={openCompare(matches.slice(0, MAX_COMPARE).map((m) => m.product.slug))}
                     data-track="shop_by_feel_compare_top"
-                    className="font-semibold text-navy underline"
+                    className="cursor-pointer font-semibold text-navy underline"
                   >
                     Compare your top {MAX_COMPARE}
-                  </Link>{' '}
+                  </button>{' '}
                   or{' '}
                   <Link href="/products" data-track="shop_by_feel_browse_all" className="font-semibold text-navy underline">
                     browse them all
@@ -449,15 +462,15 @@ export default function ShopByFeelPage() {
                 Pick 1 more
               </span>
             ) : (
-              <Link
-                href="/compare"
-                onClick={() => holdComparison(compare)}
+              <button
+                type="button"
+                onClick={openCompare(compare)}
                 data-track="shop_by_feel_compare"
-                className="inline-flex min-h-11 items-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-white hover:bg-navy-dark"
+                className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-white hover:bg-navy-dark"
               >
                 Compare {compared.length}
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </Link>
+              </button>
             )}
           </div>
         </div>

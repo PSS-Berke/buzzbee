@@ -1,4 +1,5 @@
 import type { NextRequest } from 'next/server';
+import { isAdminAuthorized } from '@/lib/admin-auth';
 import { isSlug, qrSvg } from '@/lib/link-shapes';
 import { qrFor } from '@/lib/qr';
 
@@ -10,15 +11,22 @@ export const dynamic = 'force-dynamic';
  * /api/admin/marketing/qr?slug=<name>. It is the same drawing the "Links and
  * QR" page shows, as a picture that stays sharp at any size (SVG).
  *
- * Staff only (proxy.ts asks for the password on every /api/admin address). It
- * reads nothing from the database: the code holds the short link's address and
- * nothing else.
+ * Staff only (proxy.ts asks for the password on every /api/admin address, and
+ * the route asks again itself). It reads nothing from the database: the code
+ * holds the short link's address and nothing else.
  *
  * The file is built from the code's squares, which are numbers. The name in
  * the address is checked to be a plain short link name before it is used, and
  * no other text from the request goes into the file.
  */
 export async function GET(req: NextRequest) {
+  // proxy.ts has already asked for the password. Asked again here, as every
+  // /api/admin route does: if the proxy's list of guarded addresses ever
+  // changed, this route would still not answer a stranger.
+  if (!isAdminAuthorized(req.headers.get('authorization'))) {
+    return new Response('Authentication required.', { status: 401, headers: { 'Cache-Control': 'no-store' } });
+  }
+
   const slug = req.nextUrl.searchParams.get('slug') ?? '';
   const drawing = isSlug(slug) ? qrFor(slug) : null;
   const svg = drawing ? qrSvg(drawing.size, drawing.path) : '';

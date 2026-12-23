@@ -1,7 +1,8 @@
 'use client';
 
 import { startTransition, useActionState, useId, useState, type FormEvent } from 'react';
-import { Link2 } from 'lucide-react';
+import { Link2, TriangleAlert } from 'lucide-react';
+import { NOT_LISTED, isListedPage } from '@/lib/link-pages';
 import {
   OTHER,
   SLUG_MAX,
@@ -24,6 +25,11 @@ import CopyButton from './CopyButton';
 // be counted under, worked out in the browser with the same rules the server
 // uses (lib/link-shapes.ts, lib/channels.ts). Nothing is sent anywhere until
 // the button is pressed.
+//
+// The page field offers the site's own pages to pick from (lib/link-pages.ts).
+// An address that is not among them can still be saved, since the list cannot
+// know every page, but it is flagged in amber first: a slip of the finger
+// printed on a mailer leads to "page not found".
 
 const PATH_PROBLEMS: Record<DestinationProblem, string> = {
   empty: 'Enter a page, such as /sale-booking',
@@ -55,12 +61,24 @@ const LABEL = 'block text-sm font-medium text-navy mb-1.5';
 const INPUT = 'w-full px-4 py-2.5 border-2 border-gray-200 rounded-lg focus:border-gold bg-white';
 const BAD = 'border-red-600';
 const HINT = 'mt-1 text-xs text-red-700';
+const NOTE = 'mt-1 flex items-center gap-1 text-xs text-amber-800';
 const OPTIONAL = <span className="text-gray-600 font-normal"> (optional)</span>;
+
+// How the seven fields share the form's width. On a wide screen the page and
+// the two pick-lists take a third each and the four short fields a quarter
+// each; below that everything sits two to a row. A quarter of the form is too
+// narrow for a pick-list: its longest choice ("Busby: emails and texts to our
+// list") was cut off in the closed box.
+const WIDE = 'xl:col-span-4';
+const NARROW = 'xl:col-span-3';
 
 export default function LinkBuilder({
   action,
+  pages,
 }: {
   action: (before: LinkSaveState, form: FormData) => Promise<LinkSaveState>;
+  /** The site's pages, offered under the page field (lib/link-pages.ts `linkPages`). */
+  pages: readonly string[];
 }) {
   const [state, save, saving] = useActionState(action, null);
   const [path, setPath] = useState('');
@@ -92,6 +110,8 @@ export default function LinkBuilder({
     campaign: serverProblem(state, 'campaign'),
     slug: serverProblem(state, 'slug'),
   };
+  // Not a mistake the form refuses, only one it points out: the address is fine, but no page we know has it.
+  const notListed = destination.ok && !problems.path && !isListedPage(destination.path, pages);
   const described = (field: LinkField) => (problems[field] ? `${id}-${field}-problem` : undefined);
   const hint = (field: LinkField) =>
     problems[field] ? (
@@ -113,10 +133,14 @@ export default function LinkBuilder({
 
   return (
     <form onSubmit={submit} className="bg-white rounded-xl border border-gray-200 p-5 mb-10">
-      <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-4">
-        <label className="block md:col-span-2">
-          <span className={LABEL}>Page on this site</span>
+      <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-12 gap-4">
+        <div className={`md:col-span-2 ${WIDE}`}>
+          {/* Named by "for", not by wrapping: the list of pages and the amber note below are not part of the name. */}
+          <label className={LABEL} htmlFor={`${id}-path`}>
+            Page on this site
+          </label>
           <input
+            id={`${id}-path`}
             name="path"
             type="text"
             required
@@ -124,16 +148,28 @@ export default function LinkBuilder({
             autoComplete="off"
             spellCheck={false}
             placeholder="/sale-booking"
+            list={`${id}-pages`}
             value={path}
             onChange={(e) => setPath(e.target.value)}
             aria-invalid={problems.path ? true : undefined}
-            aria-describedby={described('path')}
+            aria-describedby={notListed ? `${id}-path-note` : described('path')}
             className={`${INPUT} ${problems.path ? BAD : ''}`}
           />
+          <datalist id={`${id}-pages`}>
+            {pages.map((page) => (
+              <option key={page} value={page} />
+            ))}
+          </datalist>
           {hint('path')}
-        </label>
+          {notListed && (
+            <p id={`${id}-path-note`} className={NOTE} data-testid="page-not-listed">
+              <TriangleAlert size={14} aria-hidden="true" className="shrink-0" />
+              {NOT_LISTED}
+            </p>
+          )}
+        </div>
 
-        <div>
+        <div className={WIDE}>
           {/* Named by "for", not by wrapping: a label around a pick-list would be read out with every choice in it. */}
           <label className={LABEL} htmlFor={`${id}-source`}>
             Source
@@ -177,7 +213,7 @@ export default function LinkBuilder({
           {hint('source')}
         </div>
 
-        <div>
+        <div className={WIDE}>
           <label className={LABEL} htmlFor={`${id}-medium`}>
             Medium
           </label>
@@ -220,7 +256,7 @@ export default function LinkBuilder({
           {hint('medium')}
         </div>
 
-        <label className="block">
+        <label className={`block ${NARROW}`}>
           <span className={LABEL}>Campaign</span>
           <input
             name="campaign"
@@ -238,7 +274,7 @@ export default function LinkBuilder({
           {hint('campaign')}
         </label>
 
-        <label className="block">
+        <label className={`block ${NARROW}`}>
           <span className={LABEL}>Content{OPTIONAL}</span>
           <input
             name="content"
@@ -252,7 +288,7 @@ export default function LinkBuilder({
           />
         </label>
 
-        <label className="block">
+        <label className={`block ${NARROW}`}>
           <span className={LABEL}>Name in this list{OPTIONAL}</span>
           <input
             name="label"
@@ -266,7 +302,7 @@ export default function LinkBuilder({
           />
         </label>
 
-        <div>
+        <div className={NARROW}>
           <label className={LABEL} htmlFor={`${id}-slug`}>
             Short name{OPTIONAL}
           </label>
