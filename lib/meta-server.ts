@@ -49,13 +49,6 @@ export interface MetaVisitor {
   fbc?: string;
   ip?: string;
   userAgent?: string;
-  /**
-   * Read by nothing, and on its way out. lib/request-shapes.ts `contextFrom`
-   * still sets it for a visitor who opted out, and it can only be taken off
-   * here together with that line. It changes nothing that is sent: an
-   * opted-out visitor's event never goes to Meta at all (`sendMeta` below).
-   */
-  optedOut?: boolean;
 }
 
 /** No customer waits for a send (each runs beside their answer or after it), so waiting for a slow reply costs them nothing. */

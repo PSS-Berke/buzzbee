@@ -14,7 +14,7 @@ import type { ContextKind, TrackingContextInput } from './marketing-db';
 import type { MetaVisitor } from './meta-server';
 import type { RequestContext } from './request-context';
 import { optedOutFromRequest } from './privacy';
-import { BOT_UA_RE, COOKIES, LIVE_HOST_RE, MAX_PATH_TOUCHES } from './tracking-config';
+import { BOT_UA_RE, COOKIES, INTERNAL_PATH_PREFIXES, LIVE_HOST_RE, MAX_PATH_TOUCHES } from './tracking-config';
 
 // ── Small readers ───────────────────────────────────────────────────────────
 
@@ -299,7 +299,12 @@ export function contextFrom(f: RequestFacts): RequestContext {
   const host = f.host.trim().toLowerCase();
 
   const live = f.production && hostIsLive(host);
-  const internal = cookies[COOKIES.internal] === '1';
+  // A staff browser, or a request sent from a page that is never counted. That
+  // page loaded no tags (lib/head-snippet.ts), so the server must not report for
+  // it instead: the showroom's video page has the newsletter form.
+  const page = pagePath(f.referer, host);
+  const internal =
+    cookies[COOKIES.internal] === '1' || INTERNAL_PATH_PREFIXES.some((p) => page === p || Boolean(page?.startsWith(`${p}/`)));
   // The page loaded no Google or Meta tag for a visitor it held to be opted
   // out, so the server must not report for them instead.
   const optedOut = f.browserOptedOut === true || optedOutFromRequest({ cookie: f.cookie, secGpc: f.secGpc, country: f.country });
@@ -323,7 +328,7 @@ export function contextFrom(f: RequestFacts): RequestContext {
   const credited = optedOut && creditedAsSent ? withoutClickIds(creditedAsSent) : creditedAsSent;
 
   const ga: RequestContext['ga'] = {};
-  let meta: MetaVisitor = { optedOut: true };
+  let meta: MetaVisitor = {};
   const ids: Record<string, string> = {};
   if (!optedOut) {
     if (f.ga.clientId && /^\d{1,20}\.\d{1,20}$/.test(f.ga.clientId)) ga.clientId = f.ga.clientId;
@@ -347,7 +352,6 @@ export function contextFrom(f: RequestFacts): RequestContext {
   }
 
   const region = regionFrom(f.country, f.region);
-  const page = pagePath(f.referer, host);
 
   return {
     live,

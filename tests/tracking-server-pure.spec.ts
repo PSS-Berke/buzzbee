@@ -580,6 +580,7 @@ test.describe('the visitor behind a request', () => {
   test('staff, robots and opted-out visitors are never sendable', () => {
     const never: Array<[string, Partial<RequestFacts>, 'internal' | 'bot' | 'optedOut']> = [
       ['staff browser', { cookie: 'bb_internal=1; _ga=GA1.1.1.2' }, 'internal'],
+      ["the showroom's video page, whoever has it open", { referer: 'https://www.mybusby.com/showroom/videos' }, 'internal'],
       ['robot', { userAgent: UA.googlebot }, 'bot'],
       ['test browser', { userAgent: UA.testBrowser }, 'bot'],
       ['a command-line tool', { userAgent: 'curl/8.5.0' }, 'bot'],
@@ -597,7 +598,7 @@ test.describe('the visitor behind a request', () => {
       expect(ctx.live, name).toBe(true);
     }
     // Values that only look like the real thing change nothing.
-    for (const over of [{ cookie: 'bb_internal=0; bb_optout=0' }, { cookie: 'bb_internal=yes; xbb_optout=1' }, { secGpc: '0' }, { country: 'CA' }]) {
+    for (const over of [{ cookie: 'bb_internal=0; bb_optout=0' }, { cookie: 'bb_internal=yes; xbb_optout=1' }, { secGpc: '0' }, { country: 'CA' }, { referer: 'https://www.mybusby.com/showroom' }, { referer: 'https://www.mybusby.com/showroom/videos-2' }]) {
       const ctx = contextFrom(facts(over));
       expect([ctx.internal, ctx.optedOut, ctx.sendable], JSON.stringify(over)).toEqual([false, false, true]);
     }
@@ -611,7 +612,7 @@ test.describe('the visitor behind a request', () => {
       const ctx = contextFrom(facts({ cookie, ...over }));
       expect(ctx.optedOut).toBe(true);
       expect(ctx.ga).toEqual({});
-      expect(ctx.meta).toEqual({ optedOut: true });
+      expect(ctx.meta).toEqual({});
       expect(ctx.clickIds).toEqual({});
       // Our own reading of where they came from stays: it names an ad, not a person.
       expect(ctx.channel).toBe('Instagram ad');
@@ -1496,6 +1497,7 @@ test.describe('the bucket a visit belongs in', () => {
       yelp: 'social',
       partner: 'other',
       showroom: 'other',
+      print_ad: 'other',
     };
     const BY_KIND: Record<string, Record<'search' | 'social' | 'other', ChannelGroup>> = {
       cpc: { search: 'Paid Search', social: 'Paid Social', other: 'Paid Other' },
@@ -2020,6 +2022,7 @@ const BUILDER_NAMES: Record<string, [string, string, string]> = {
   yelp: ['Yelp ad', 'Yelp', 'Yelp'],
   partner: ['Partner ad', 'Partner (not an ad)', 'Partner link'],
   showroom: ['Showroom ad', 'Showroom (not an ad)', 'Showroom link'],
+  print_ad: ['Print ad', 'Print (not an ad)', 'Print link'],
   busby: ['Our own link', 'Our own link', 'Our own link'],
 };
 
@@ -2205,7 +2208,7 @@ test.describe('the plain name of a visit', () => {
     const otherByHand = ['google_ads', 'GoogleAds', 'gads', 'adwords', 'bing ads', 'microsoft-ads', 'tiktokads', 'youtube_ads', 'linkedin_ads', 'reddit-ads', 'snap_ads'];
     // Words that only look like one of Meta's: somebody else's site, or a word that begins with the same letters.
     const nobodyKnows = ['newsletter', 'spring-push', 'metabolic-health', 'ignite', 'ads', 'threadsy'];
-    const otherPlaces = new Set([...otherByHand.map((name) => name.toLowerCase()), 'meta.ai', 'google', 'bing', 'microsoft', 'tiktok', 'youtube', 'pinterest', 'nextdoor', 'yelp', 'partner', 'showroom', 'busby', 'chatgpt.com', 'email', 'sms', 'reddit.com']);
+    const otherPlaces = new Set([...otherByHand.map((name) => name.toLowerCase()), 'meta.ai', 'google', 'bing', 'microsoft', 'tiktok', 'youtube', 'pinterest', 'nextdoor', 'yelp', 'partner', 'showroom', 'print_ad', 'busby', 'chatgpt.com', 'email', 'sms', 'reddit.com']);
     for (const { value } of UTM_VOCAB.sources) expect(metaSites.has(value) || otherPlaces.has(value), `source "${value}" is on neither list in this test`).toBe(true);
     const saysMetaAd = (t: Touch): boolean => {
       const source = t.utm_source?.toLowerCase();
@@ -2442,10 +2445,10 @@ test.describe('the plain name of a visit', () => {
       expect([name('paid_social'), name('social'), name('referral')], source).toEqual([ad, post, link]);
       if (source !== 'google' && source !== 'bing') expect([name('cpc'), name('display')], source).toEqual([ad, ad]);
     }
-    // 46 of the builder's 192 pairs did: "tiktok / paid_social" in the box that says where a link counts.
+    // 51 of the builder's 208 pairs did: "tiktok / paid_social" in the box that says where a link counts.
     const alreadyNamed = (source: string, medium: string) => (source === 'google' || source === 'bing') && (medium === 'cpc' || medium === 'display');
     const wereRawTags = sources.flatMap((source) => offered.filter((medium) => builderNameFor(source, medium) && !alreadyNamed(source, medium)).map((medium) => `${source} / ${medium}`));
-    expect(wereRawTags).toHaveLength(46);
+    expect(wereRawTags).toHaveLength(51);
   });
 
   test('a visit known only by the site it came from is named by the same question that sorts it', () => {

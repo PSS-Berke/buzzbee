@@ -37,7 +37,7 @@ function whole(value: number, min: number, max: number): number {
 
 /**
  * A send is given this long before it counts for or against anything: the
- * platforms are told after the customer has their answer, and a server that
+ * platforms are told beside the customer's answer or after it, and a server that
  * dies mid-send leaves its line marked "pending" for the next ten minutes
  * (lib/marketing-queries.ts `claimSend`).
  */

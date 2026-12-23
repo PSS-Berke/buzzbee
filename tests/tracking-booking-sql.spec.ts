@@ -671,7 +671,8 @@ test.describe('a booking from a page that treated the visitor as opted out', () 
     expect(seen.rows[0]).toMatchObject({
       opted_out: false,
       ga_client_id: '1234567890.1733400000',
-      ga_session_id: '1766000000',
+      // Sent with the booking, as checked below, but not kept: nothing reads it back.
+      ga_session_id: null,
       fbp: 'fb.1.1766000000000.1116446470',
       click_ids: { gclid: 'Cj0-test_click' },
     });

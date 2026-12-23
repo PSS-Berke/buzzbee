@@ -15,7 +15,6 @@ import {
   label,
   meta,
   newEventId,
-  pathOnly,
   recentEvents,
   subscribe,
   uuid,
@@ -583,13 +582,6 @@ test.describe('the one sender', () => {
       if (real) Object.defineProperty(globalThis, 'crypto', real);
     }
     expect(newEventId('view')).toMatch(/^view-[0-9a-f-]{36}$/);
-  });
-
-  test('keeps only the path of an address', () => {
-    expect(pathOnly('https://www.mybusby.com/appointment/confirmed?eid=booking-1&email=a@b.co#top')).toBe('/appointment/confirmed');
-    expect(pathOnly('/products/dream?size=queen')).toBe('/products/dream');
-    expect(pathOnly('/' + 'a'.repeat(300))).toHaveLength(200);
-    for (const bad of ['', undefined, 42, null]) expect(pathOnly(bad)).toBeUndefined();
   });
 
   test('counts a thing once per browser, and still counts when storage is blocked', () => {

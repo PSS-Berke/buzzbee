@@ -19,8 +19,8 @@ import { recordSkipWith, sendOnceWith } from './send-steps';
 // caller whose tries can go on for longer stops them itself before then
 // (lib/order-shapes.ts `reportPurchase`).
 //
-// Only the live site sends or writes. Callers run this after the customer has
-// their answer, and nothing here can throw.
+// Only the live site sends or writes. No customer waits for this: each caller
+// runs it beside their answer or after it, and nothing here can throw.
 //
 // The steps themselves (claim, send, write down) are in lib/send-steps.ts, where
 // tests run them against a real database. This file gives them the live one.

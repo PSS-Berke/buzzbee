@@ -18,7 +18,10 @@ import type { Q } from './sql-types';
 // refused (an expired password, a bad hour at the platform). Until now such a
 // report was only tried again when staff pressed that booking's button a second
 // time, which nobody does for a booking that looks finished, so the sale never
-// reached the ad that earned it.
+// reached the ad that earned it. It also reports the ones that never got as far
+// as the log of sends (the log could not be reached, or the run ended first), for
+// three days after the outcome was saved (lib/outcome-shapes.ts
+// RETRY_UNLOGGED_DAYS).
 //
 // Last it asks lib/health-alert.ts whether the team needs an email about
 // tracking. That comes after the retry on purpose: a report that got through

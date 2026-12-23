@@ -116,7 +116,9 @@ export function scheduleData(b: BookingFacts): Record<string, string | number> {
  * booking was made on (`pageUrl`: where the site is and the path, no query
  * string), except for the senior page, which is given as the site's front page.
  * The page is recognised by the booking's offer and by the address itself, so
- * neither can let it through alone.
+ * neither can let it through alone. Every event to Meta that carries contact
+ * details is held to this rule by its address (lib/server-event-shapes.ts
+ * metaEventBody).
  */
 export function metaPageAddress(pageUrl: string, offer?: BookingOffer): string {
   let page: URL | undefined;

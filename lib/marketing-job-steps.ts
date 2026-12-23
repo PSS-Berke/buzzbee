@@ -1,6 +1,6 @@
 // The steps of the once-a-day housekeeping for the marketing tables, in the
 // order they run: the clean-up statements, the retry of the showroom reports a
-// platform refused, and the check for the "tracking needs a look" email. Each
+// platform refused or that never left a line in the log, and the check for the "tracking needs a look" email. Each
 // has its own time limit, and each is only started while enough of the nightly
 // run's minute is left for it and for the alert that comes last.
 //
@@ -61,7 +61,7 @@ export const JOB_TIMING = {
    * lib/meta-server.ts) for the booking that was started last. A report that
    * is on its way is not walked away from: left half done, its line in the log
    * of sends would say neither "taken" nor "refused", and the retry only picks
-   * up what was refused. A call that hangs longer than that must not hold up
+   * up what was refused or left no line at all. A call that hangs longer than that must not hold up
    * the alert or run the nightly check out of its minute.
    */
   retryWaitMs: 18_000,

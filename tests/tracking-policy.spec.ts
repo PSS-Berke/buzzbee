@@ -1818,11 +1818,11 @@ test.describe('the admin screens', () => {
     expect(response?.status()).toBe(200);
     await expect(page.getByRole('heading', { level: 1, name: 'Admin' })).toBeVisible();
     await expect(page.getByRole('heading', { level: 2, name: 'Step counts (events, not visitors)' })).toBeVisible();
-    // The two halves of that table are not counted alike, and the caption says so:
+    // The two halves of that table are not counted alike, and the Orders heading says so:
     // a step is saved only for a shopper who may be counted, an order always.
     await expect(
-      page.getByText('Steps leave out staff and shoppers who opted out. Orders count every order, so a row can show more orders than checkouts.')
-    ).toBeVisible();
+      page.getByRole('region', { name: 'Step counts table' }).getByRole('columnheader', { name: 'Orders', exact: true })
+    ).toHaveAttribute('title', 'Every order, staff and opted-out shoppers included');
     await expect(page.getByRole('region', { name: 'Step counts table' })).toContainText('This could not be loaded. Try again in a minute.');
     await expect(page.getByRole('region', { name: 'Online orders table' })).toContainText('Orders could not be loaded. Try again in a minute.');
     await expect(page.getByRole('region', { name: 'Subscribes table' })).toContainText('Signups could not be loaded. Try again in a minute.');

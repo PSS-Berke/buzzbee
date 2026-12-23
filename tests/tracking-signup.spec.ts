@@ -1773,7 +1773,8 @@ test.describe('the limits on posting', () => {
     expect(declared).toEqual(expect.arrayContaining(['subscribe', 'reserve', 'reserveEmail', 'quizEmail']));
 
     const code = [...sourcesUnder('app'), ...sourcesUnder('lib')].map((file) => readFileSync(path.join(root, file), 'utf8')).join('\n');
-    const unused = declared.filter((name) => !new RegExp(`rateLimit\\(\\s*'${name}'`).test(code));
+    // Asked for directly, or through `underLimit`, the same limit for a route a customer waits on.
+    const unused = declared.filter((name) => !new RegExp(`\\b(?:rateLimit|underLimit)\\(\\s*'${name}'`).test(code));
     expect(unused).toEqual([]);
 
     // The privacy switch has no limit, on purpose: it does no database work,

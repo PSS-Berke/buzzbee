@@ -18,8 +18,8 @@ import { contextFrom, contextRowFrom } from './request-shapes';
 //   live, and neither is the live deployment reached by its vercel.app address.
 // - optedOut: the browser sends Global Privacy Control, or carries the site's
 //   own opt-out cookie, or is in Europe (where a yes is needed first).
-// - internal: a staff browser, marked with a cookie by /admin and the showroom
-//   tablet.
+// - internal: a staff browser, marked with a cookie by signing in to /admin, or
+//   a request sent from a page that is never counted (the showroom's video page).
 // - bot: a crawler, a test browser or a program that is no browser at all
 //   (curl, a script), or a request that names no browser.
 // - sendable: live, a person, not staff, not opted out. Nothing goes to Google
@@ -55,7 +55,7 @@ export interface RequestContext {
   sendable: boolean;
   /** Google Analytics' ids for this browser, from its cookies. Empty when opted out. */
   ga: { clientId?: string; sessionId?: string };
-  /** What Meta uses to tie an event to an ad click. Only `optedOut: true` when opted out. */
+  /** What Meta uses to tie an event to an ad click. Empty when opted out. */
   meta: MetaVisitor;
   device: 'phone' | 'tablet' | 'desktop';
   /** The visitor's country and state, e.g. "US-IL". */

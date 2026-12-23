@@ -95,16 +95,6 @@ export function label(v: unknown): string | undefined {
   return typeof v === 'string' && /^[A-Za-z0-9_:.\/ -]{1,64}$/.test(v) ? v : undefined;
 }
 
-/** The path of a page address, without the query string (which can hold personal details). */
-export function pathOnly(v: unknown): string | undefined {
-  if (typeof v !== 'string' || !v) return undefined;
-  try {
-    return new URL(v, 'https://www.mybusby.com').pathname.slice(0, 200);
-  } catch {
-    return undefined;
-  }
-}
-
 let arrivalRecorded = false;
 
 /** Record where this visitor came from, once per page load, before the first event needs it. */

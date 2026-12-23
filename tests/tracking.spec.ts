@@ -774,7 +774,7 @@ test.describe('a visitor the page counts as opted out, on a request that does no
     expect(ctx.optedOut).toBe(true);
     expect(ctx.sendable).toBe(false);
     expect(ctx.ga).toEqual({});
-    expect(ctx.meta).toEqual({ optedOut: true });
+    expect(ctx.meta).toEqual({});
     expect(ctx.clickIds).toEqual({});
     const held = JSON.stringify(ctx);
     for (const id of THEIR_IDS) expect(held, id).not.toContain(id);

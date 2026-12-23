@@ -565,6 +565,7 @@ const BUILDER_SITES = new Map<string, string>([
 const BUILDER_PLACES = new Map<string, string>([
   ['partner', 'Partner'],
   ['showroom', 'Showroom'],
+  ['print_ad', 'Print'],
 ]);
 
 /**

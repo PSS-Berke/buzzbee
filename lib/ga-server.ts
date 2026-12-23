@@ -81,7 +81,7 @@ export function gaIdsFromCookies(cookieHeader: string | null | undefined): {
   };
 }
 
-/** Google is slow now and then. Sends run after the customer has their answer, so waiting costs them nothing. */
+/** Google is slow now and then. No customer waits for a send (each runs beside their answer or after it), so waiting costs them nothing. */
 const SEND_TIMEOUT_MS = 10_000;
 
 /** True when the Measurement Protocol secret is set, so the server can report to Google Analytics. */
