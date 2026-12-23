@@ -425,7 +425,10 @@ const REPORT_PLATFORMS = ['ga4', 'meta'] as const;
  * saved record) is written down as "skipped" the first time it is planned, so
  * it has a line and is not listed. One kind of booking leaves no such line on
  * purpose: that of a person who was erased on request. It is kept off this
- * list by its marker instead (see the top of this file).
+ * list by its marker instead (see the top of this file). That marker is only
+ * made once the lines are gone, so the erase script takes the outcomes away
+ * before the lines (lib/erase-person-queries.mjs `eraseTracking`): stopped
+ * part way, it never leaves an outcome here whose lines it has just removed.
  *
  * `platforms` leaves out a platform that has no password set. Nothing is ever
  * written down for it, so every recent outcome would otherwise be listed for

@@ -1,7 +1,7 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import type { Touch } from '../lib/attribution';
 import { CHANNEL_GROUPS, channelGroup, channelLabel } from '../lib/channels';
-import { eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
+import { eraseOrigins, eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
 import type { TrackingContextInput } from '../lib/marketing-db';
 import { sendStats } from '../lib/health-queries';
 import { JOB_TIMING, dailyJobSteps, type JobTools } from '../lib/marketing-job-steps';
@@ -2978,6 +2978,79 @@ test.describe('one report to Google and Meta, start to finish', () => {
     expect(await ledger(stillDown)).toEqual([]);
     expect((await sweep(p)).result).toEqual({ found: 1, tried: 1, delivered: 1, errors: 0, nothingToSend: 0, leftForLater: 0 });
     expect(await ledger(stillDown)).toHaveLength(3);
+  });
+
+  test('an erase that stops part way, wherever it stops, never has the nightly job report the person a second time', async () => {
+    await db.q`delete from tracking_sends`;
+    await db.q`delete from booking_outcomes`;
+    const p = platforms();
+
+    // The script's two steps, on a connection that drops at the given
+    // statement (the first is 1). Returns that statement, or null when the
+    // script got to its end before it.
+    const eraseUntil = async (email: string, dropsAt: number): Promise<string | null> => {
+      let asked = 0;
+      let droppedAt: string | null = null;
+      const q: Q = <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+        asked += 1;
+        if (asked < dropsAt) return db.q<T>(strings, ...values);
+        droppedAt ??= strings.join('?').replace(/\s+/g, ' ').trim();
+        return Promise.reject(new Error('connection lost'));
+      };
+      const found = await findPerson(db.q, email);
+      try {
+        await eraseTracking(q, found);
+        await eraseOrigins(q, found);
+      } catch (err) {
+        expect(String(err)).toContain('connection lost');
+      }
+      return droppedAt;
+    };
+
+    // One person per place the script can stop at, each with a visit, a
+    // showroom sale and a sale paid on the website, all reported today. The
+    // notes hold a click id and a "came from" line, so no statement is idle.
+    const stops: string[] = [];
+    for (let dropsAt = 1; ; dropsAt++) {
+      const email = `stop-${dropsAt}@example.com`;
+      const ids = [await booked(), await booked(), await booked()];
+      await db.q`
+        update reservations
+           set email = ${email}, notes = ${'firm please [gclid: Cj0OLDNOTE] [came from: Google ad]'}
+         where id = any(${ids}::bigint[])
+      `;
+      await visit(ids[0], 'showed');
+      await sale(ids[1]);
+      await sale(ids[2], 139900, 'website');
+      for (const id of ids) await p.run(id);
+      expect([...p.sent].sort()).toEqual([ALL_THREE[0], ALL_THREE[1], ALL_THREE[1], ALL_THREE[1], ALL_THREE[2]]);
+      p.sent.length = 0;
+
+      const droppedAt = await eraseUntil(email, dropsAt);
+      const lines = await Promise.all(ids.map(ledger));
+
+      // The night comes before anybody runs the script again. Google and Meta
+      // hear nothing, and no line about the person is written.
+      const night = (await sweep(p)).result;
+      expect(p.sent, `stopped at: ${droppedAt}`).toEqual([]);
+      expect(night, `stopped at: ${droppedAt}`).toEqual(NOTHING_FOUND);
+      expect(await Promise.all(ids.map(ledger))).toEqual(lines);
+
+      // The next run finds what is left, the lines of the visits included, and finishes.
+      expect(await eraseUntil(email, Infinity)).toBeNull();
+      expect(await Promise.all(ids.map(ledger))).toEqual([[], [], []]);
+      const left = await findPerson(db.q, email);
+      expect([left.contexts, left.outcomes, left.sends, left.noteRefs, left.cameFromRefs, left.unmarked]).toEqual([[], [], [], [], [], []]);
+      expect((await sweep(p)).result).toEqual(NOTHING_FOUND);
+      expect(p.sent).toEqual([]);
+
+      if (droppedAt === null) break;
+      stops.push(droppedAt);
+    }
+    // It did stop at each table the script changes for a booking.
+    for (const change of ['delete from tracking_sends', 'delete from booking_outcomes', 'update reservations', 'delete from tracking_context', 'insert into tracking_context']) {
+      expect(stops.some((s) => s.includes(change)), change).toBe(true);
+    }
   });
 
   // ── The whole night ───────────────────────────────────────────────────────
