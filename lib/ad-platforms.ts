@@ -45,6 +45,14 @@ interface AdPlatform {
    * taken out of ordinary words, so the import does not read them.
    */
   sourceWords?: readonly string[];
+  /**
+   * Words that name it in a link's source, and in a spend file only when the
+   * cell says nothing else. "Threads" and "Threads Ads" are Meta's. "Golden
+   * Threads Embroidery" is a shop, and "City Messenger" a local paper: filed
+   * as Meta's, their bills were added to Meta's cost and moved the day its
+   * spend is known for.
+   */
+  aloneWords?: readonly string[];
 }
 
 export const AD_PLATFORMS = [
@@ -53,8 +61,9 @@ export const AD_PLATFORMS = [
     key: 'meta',
     label: 'Meta',
     group: 'Paid Social',
-    words: ['meta', 'facebook', 'instagram', 'fb', 'ig', 'messenger', 'threads'],
+    words: ['meta', 'facebook', 'instagram', 'fb', 'ig'],
     sourceWords: ['an', 'msg', 'th'],
+    aloneWords: ['messenger', 'threads'],
   },
   { key: 'microsoft', label: 'Microsoft Ads', group: 'Paid Search', words: ['microsoft', 'bing', 'msn'] },
   { key: 'tiktok', label: 'TikTok', group: 'Paid Social', words: ['tiktok'] },
@@ -76,6 +85,14 @@ export const OTHER_PLATFORM = 'other';
 /** What a line of ad spend is filed under: a platform on the list, "other", or "other:" and the name it was given. */
 export type SpendPlatform = AdPlatformKey | typeof OTHER_PLATFORM | `${typeof OTHER_PLATFORM}:${string}`;
 
+/**
+ * How far apart the days with spend are when it is billed by hand. A platform's
+ * file has a line for nearly every day, so two days with spend that are closer
+ * together than this are taken from a file. A line with none that close is a
+ * bill somebody typed in.
+ */
+export const BILLS_APART_DAYS = 7;
+
 /** The longest name kept behind "other:". */
 const OTHER_NAME_MAX = 100;
 
@@ -83,6 +100,7 @@ const OTHER_NAME_MAX = 100;
 // platform column must not find anything.
 const BY_KEY = new Map<string, AdPlatform>(AD_PLATFORMS.map((p) => [p.key, p]));
 const BY_FILE_WORD = new Map<string, AdPlatformKey>();
+const BY_LONE_FILE_WORD = new Map<string, AdPlatformKey>();
 const BY_SOURCE_WORD = new Map<string, AdPlatformKey>();
 for (const platform of AD_PLATFORMS) {
   for (const word of platform.words) {
@@ -90,11 +108,20 @@ for (const platform of AD_PLATFORMS) {
     BY_SOURCE_WORD.set(word, platform.key);
   }
   for (const word of 'sourceWords' in platform ? platform.sourceWords : []) BY_SOURCE_WORD.set(word, platform.key);
+  for (const word of 'aloneWords' in platform ? platform.aloneWords : []) {
+    BY_LONE_FILE_WORD.set(word, platform.key);
+    BY_SOURCE_WORD.set(word, platform.key);
+  }
 }
 
 /** The platform a word names in a spend file. `word` is lower case. */
 export function platformOfFileWord(word: string): AdPlatformKey | undefined {
   return BY_FILE_WORD.get(word);
+}
+
+/** The platform a word names in a spend file when it is all the cell says ("threads"). `word` is lower case. */
+export function platformOfLoneFileWord(word: string): AdPlatformKey | undefined {
+  return BY_LONE_FILE_WORD.get(word);
 }
 
 /** The platform a word names in a link's source ("ig", "adwords", "an"). `word` is lower case. */

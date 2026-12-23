@@ -266,28 +266,31 @@ export default async function MarketingOverviewPage({
         </div>
 
         <dl className="mb-10 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
-          {tiles.map((tile) => (
-            <div key={tile.key} className="bg-white rounded-xl border border-gray-200 p-4">
-              <dt className="text-sm text-gray-600">
-                {tile.label}
-                {/* On a line of its own under the name, as over the table's two spend columns. The space keeps the two apart when read out. */}
-                {(tile.since || tile.through) && (
-                  <>
-                    {' '}
-                    <span className="block text-xs">{fmtSpendDays(tile, periods.to)}</span>
-                  </>
-                )}
-              </dt>
-              <dd className="mt-1">
-                {tile.failed ? (
-                  <span className="block py-1 text-sm text-gray-600">Could not load</span>
-                ) : (
-                  <span className="block text-2xl font-bold text-navy">{shown(tile.value, tile.money)}</span>
-                )}
-                <Change tile={tile} before={range.label} />
-              </dd>
-            </div>
-          ))}
+          {tiles.map((tile) => {
+            const spendDays = fmtSpendDays(tile, periods.to);
+            return (
+              <div key={tile.key} className="bg-white rounded-xl border border-gray-200 p-4">
+                <dt className="text-sm text-gray-600">
+                  {tile.label}
+                  {/* On a line of its own under the name, as over the table's two spend columns. The space keeps the two apart when read out. */}
+                  {spendDays && (
+                    <>
+                      {' '}
+                      <span className="block text-xs">{spendDays}</span>
+                    </>
+                  )}
+                </dt>
+                <dd className="mt-1">
+                  {tile.failed ? (
+                    <span className="block py-1 text-sm text-gray-600">Could not load</span>
+                  ) : (
+                    <span className="block text-2xl font-bold text-navy">{shown(tile.value, tile.money)}</span>
+                  )}
+                  <Change tile={tile} before={range.label} />
+                </dd>
+              </div>
+            );
+          })}
         </dl>
 
         <section className="mb-10">

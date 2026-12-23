@@ -1269,7 +1269,8 @@ test.describe('reading ad spend files', () => {
     expect(['YouTube', 'You Tube', 'YouTube Ads'].map(spendPlatform)).toEqual(['youtube', 'youtube', 'youtube']);
     expect(['Meta', 'facebook', 'Instagram', 'fb', 'IG'].map(spendPlatform)).toEqual(['meta', 'meta', 'meta', 'meta', 'meta']);
     // Two more of Meta's own places. A cost typed under them was filed apart from the visits its ads brought.
-    expect(['Threads', 'threads', 'Threads Ads', 'Messenger', 'Facebook Messenger', 'messenger_ads'].map(spendPlatform)).toEqual(new Array(6).fill('meta'));
+    const metaPlaces = ['Threads', 'threads', 'Threads Ads', 'ThreadsAds', 'Threads ad', 'Meta Threads', 'Messenger', 'Facebook Messenger', 'messenger_ads', 'MESSENGER '];
+    expect(metaPlaces.map(spendPlatform)).toEqual(metaPlaces.map(() => 'meta'));
     expect(['Microsoft Advertising', 'bing', 'MSN'].map(spendPlatform)).toEqual(['microsoft', 'microsoft', 'microsoft']);
     // Every other platform the report looks spend up under keeps its own name. All of these
     // used to be filed as "other", where the report never found them.
@@ -1298,6 +1299,8 @@ test.describe('reading ad spend files', () => {
     onNoList(['Brand X', 'Radio X', 'Option X mailer']);
     // Meta's short words for where an ad ran belong to its ad links. In a file they are parts of ordinary words.
     onNoList(['an', 'msg', 'th', 'audience_network', 'Threadless']);
+    // "Messenger" and "Threads" are ordinary words too: a local paper and a shop are not Meta. (Both were for a while.)
+    onNoList(['City Messenger', 'Elmhurst Messenger', 'Suburban Messenger News', 'Golden Threads Embroidery', 'messenger bag flyer', 'Threads and Ads']);
   });
 
   test('spend that names no platform on the list is shown under its own name', () => {
@@ -1315,6 +1318,9 @@ test.describe('reading ad spend files', () => {
         // What the import saves a row under is what the report looks a visit's campaign up under.
         expect(spendPlatform(word), word).toBe(platform.key);
         expect(platformName(word), word).toBe(platform.key);
+      }
+      for (const word of 'aloneWords' in platform ? platform.aloneWords : []) {
+        expect([spendPlatform(word), spendPlatform(`${word} ads`), platformName(word)], word).toEqual([platform.key, platform.key, platform.key]);
       }
       expect(platformLabel(platform.key)).toBe(platform.label);
     }
@@ -1648,13 +1654,21 @@ test.describe('links and spend in the database', () => {
     ]);
 
     expect(await spendCoverage(db.q)).toEqual([
-      { platform: 'google', first_day: '2026-11-30', last_day: '2026-12-03', before_last_day: '2026-12-02' },
-      // Two campaigns on its last day are one day of spend.
-      { platform: 'meta', first_day: '2026-11-15', last_day: '2026-12-02', before_last_day: '2026-11-15' },
+      { platform: 'google', first_day: '2026-11-30', last_day: '2026-12-03', before_last_day: '2026-12-02', file_from: '2026-11-30' },
+      // Two campaigns on its last day are one day of spend. Its two days are weeks apart: two bills, and no file.
+      { platform: 'meta', first_day: '2026-11-15', last_day: '2026-12-02', before_last_day: '2026-11-15', file_from: null },
     ]);
     // A single day has none before it.
-    await upsertSpend(db.q, [{ day: '2026-11-20', platform: 'yelp', campaign_key: 'local', campaign: 'Local', cost_cents: 300, clicks: null, impressions: null }]);
-    expect((await spendCoverage(db.q)).at(-1)).toEqual({ platform: 'yelp', first_day: '2026-11-20', last_day: '2026-11-20', before_last_day: null });
+    const yelp = (...days: string[]) =>
+      upsertSpend(db.q, days.map((day) => ({ day, platform: 'yelp', campaign_key: 'local', campaign: 'Local', cost_cents: 300, clicks: null, impressions: null })));
+    const yelpReach = async () => (await spendCoverage(db.q)).at(-1);
+    await yelp('2026-11-20');
+    expect(await yelpReach()).toEqual({ platform: 'yelp', first_day: '2026-11-20', last_day: '2026-11-20', before_last_day: null, file_from: null });
+    // Where its file begins: the first day with another one less than a week behind it. The bills before it are no part of it.
+    await yelp('2026-09-20', '2026-10-20', '2026-11-27');
+    expect(await yelpReach()).toEqual({ platform: 'yelp', first_day: '2026-09-20', last_day: '2026-11-27', before_last_day: '2026-11-20', file_from: null });
+    await yelp('2026-12-03', '2026-12-04');
+    expect(await yelpReach()).toEqual({ platform: 'yelp', first_day: '2026-09-20', last_day: '2026-12-04', before_last_day: '2026-12-03', file_from: '2026-11-27' });
     await db.q`delete from ad_spend where platform = 'yelp'`;
   });
 

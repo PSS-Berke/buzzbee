@@ -9,7 +9,8 @@
 // Totals come back as plain numbers. A sum is a "bigint" to the database, which
 // the driver hands over as text, so each one is cast in the SQL.
 
-// Types only, so nothing from the other modules is loaded here.
+import { BILLS_APART_DAYS } from './ad-platforms';
+// Types only, so nothing from these two is loaded here.
 import type { SpendPlatform, SpendRow, SpendRowKey } from './link-shapes';
 import type { Q } from './sql-types';
 
@@ -227,16 +228,27 @@ export interface SpendCoverageRow {
    * lib/marketing-report-math.ts). Left out where nothing asks for it.
    */
   before_last_day?: string | null;
+  /**
+   * The first day of the platform's file: the earliest one that has another day
+   * with spend close behind it (`BILLS_APART_DAYS`). Null when no two of its
+   * days are that close, so all it has are bills. By it the overview says from
+   * which day ad spend is known, and a bill typed in for June does not pass for
+   * the start of a file that begins in October. Left out where nothing asks for it.
+   */
+  file_from?: string | null;
 }
 
 /** The first and last day with spend, per platform, so the page can say when the next import is due. */
 export async function spendCoverage(q: Q): Promise<SpendCoverageRow[]> {
+  // Two campaigns on one day are one day with spend, so the days are told apart first.
   return q<SpendCoverageRow>`
     select platform,
-           to_char(min(day), 'YYYY-MM-DD')                         as first_day,
-           to_char(max(day), 'YYYY-MM-DD')                         as last_day,
-           to_char(max(day) filter (where day < last), 'YYYY-MM-DD') as before_last_day
-      from (select platform, day, max(day) over (partition by platform) as last from ad_spend) spend
+           to_char(min(day), 'YYYY-MM-DD') as first_day,
+           to_char(max(day), 'YYYY-MM-DD') as last_day,
+           to_char(max(day) filter (where next_day is not null), 'YYYY-MM-DD') as before_last_day,
+           to_char(min(day) filter (where next_day - day < ${BILLS_APART_DAYS}::int), 'YYYY-MM-DD') as file_from
+      from (select platform, day, lead(day) over (partition by platform order by day) as next_day
+              from (select distinct platform, day from ad_spend) days) spend
      group by platform
      order by platform
   `;

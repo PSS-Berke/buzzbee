@@ -469,7 +469,7 @@ export function qrSvg(size: number, path: string, pixels = 1024): string {
 // The platforms a line of spend can be filed under are one list, shared with
 // the report that looks the spend up again (lib/ad-platforms.ts says why).
 // Imported here, beside the one part of this file that uses it.
-import { isOtherPlatform, otherPlatform, platformOfFileWord, type SpendPlatform } from './ad-platforms';
+import { isOtherPlatform, otherPlatform, platformOfFileWord, platformOfLoneFileWord, type SpendPlatform } from './ad-platforms';
 
 export type { SpendPlatform };
 
@@ -768,7 +768,8 @@ function spendCount(text: string | undefined): number | null {
  * Whole words only: "Metal signs" and "Bingo night" name no platform. A name
  * written as one word or as two still counts ("GoogleAds", "Tik Tok"). A
  * single letter names a platform only at the start of the cell: "X" and "X Ads"
- * are the platform, "Brand X" is not.
+ * are the platform, "Brand X" is not. "Threads" and "Messenger" name one only
+ * when the cell says nothing else but "ads": "City Messenger" is a paper.
  */
 export function spendPlatform(text: string): SpendPlatform {
   const words = text.toLowerCase().split(/[^a-z]+/).filter(Boolean);
@@ -779,7 +780,9 @@ export function spendPlatform(text: string): SpendPlatform {
     if (platform) return platform;
   }
   // "Tik Tok" and "Next Door": the cell as a whole is the name.
-  return (words.length > 1 ? named(words.join('')) : undefined) ?? otherPlatform(text);
+  const whole = words.join('');
+  const alone = platformOfLoneFileWord(whole) ?? platformOfLoneFileWord(whole.replace(/ads?$/, ''));
+  return (words.length > 1 ? named(whole) : undefined) ?? alone ?? otherPlatform(text);
 }
 
 /**

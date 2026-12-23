@@ -37,6 +37,7 @@
 // still filling up. Money stays in whole cents until the moment it is shown.
 
 import {
+  BILLS_APART_DAYS,
   adPlatformLabel,
   isAdPlatform,
   isOtherPlatform,
@@ -834,6 +835,10 @@ export interface SpendCampaign {
   name: string | null;
   /** What it cost: on all its days, or on those of them the page has all spend for (`SpendDays`). */
   cents: number;
+  /** Has it a line of spend on any of those days? */
+  inReach: boolean;
+  /** What it cost on all its days, whichever the page has all spend for. */
+  allCents: number;
   /** The first and last day it has a line of spend on, YYYY-MM-DD. */
   firstDay: string;
   lastDay: string;
@@ -880,8 +885,15 @@ function spendPlatformOf(raw: string | null | undefined): string {
 
 /** The words for the printed and broadcast pieces the link builder offers: "radio", "direct_mail" and its label "Mailer". */
 const PIECES = UTM_VOCAB.mediums.filter((m) => channelGroup({ utm_medium: m.value }) === 'Offline');
+type Piece = (typeof PIECES)[number];
 /** Two of them can be on any piece: a QR code is on the mailer and on the flyer, and both are print. */
-const ON_ANY_PIECE = new Set<string>(['qr', 'print']);
+const onAnyPiece = (piece: Piece) => piece.value === 'qr' || piece.value === 'print';
+
+/** The piece a visit's link was on, by the name its medium goes by: "direct_mail", and "mail" on a link made by hand, are both a "Mailer". */
+function pieceOf(t: Touch): Piece | undefined {
+  const name = cameOffline(t) ? channelLabel({ utm_medium: lower(t.utm_medium) }) : undefined;
+  return PIECES.find((p) => p.label === name);
+}
 
 /** Does the bill's name say one of the link builder's words, as it stands in a link or as the builder shows it? */
 function billSays(bill: SpendCampaign, word: { value: string; label: string } | undefined): boolean {
@@ -894,15 +906,23 @@ function namesNoPiece(bill: SpendCampaign): boolean {
 }
 
 /**
- * Was this bill for another kind of piece than the one the visit's link was
- * on? The radio spot's is no mailer's, unless its name says the mailer or the
- * link's source as well.
+ * Was this bill for something else than what the visit's link was on? The
+ * radio spot's is no mailer's, unless its name says the mailer or the link's
+ * source as well.
+ *
+ * - "QR code" and "Print" can be on any piece, in a link and in a bill's name:
+ *   the printer's bill ("Print", "QR codes") is for the mailer and the flyer.
+ * - A social ad or a link on another site was on no piece at all. Of a partner
+ *   we paid to post for us, neither the radio spot's bill nor the printer's is.
+ * - A link that says it was on something printed or broadcast and not on what
+ *   ("offline"), or that has no medium, is left to its campaign's name.
  */
 function forAnotherPiece(bill: SpendCampaign, t: Touch): boolean {
-  const piece = PIECES.find((p) => p.value === lower(t.utm_medium));
-  if (!piece || ON_ANY_PIECE.has(piece.value)) return false;
+  const piece = pieceOf(t);
+  if (!t.utm_medium || (piece ? onAnyPiece(piece) : cameOffline(t))) return false;
   const source = UTM_VOCAB.sources.find((s) => s.value === lower(t.utm_source));
-  return !billSays(bill, piece) && !otherPlatformSays(bill.platform, t.utm_source) && !billSays(bill, source) && !namesNoPiece(bill);
+  const itsOwn = [t.utm_source, t.utm_medium].some((word) => otherPlatformSays(bill.platform, word)) || billSays(bill, source) || billSays(bill, piece);
+  return !itsOwn && PIECES.some((p) => billSays(bill, p) && !(piece && onAnyPiece(p)));
 }
 
 /**
@@ -914,10 +934,11 @@ function forAnotherPiece(bill: SpendCampaign, t: Touch): boolean {
  * is not the radio spot's, so it is Valpak's. When that does not settle it
  * nobody can say, and the visit joins none of them.
  *
- * A bill for another kind of piece is out before any of that, also when it is
- * the only one there is. The two bills rarely have the same date, and a short
- * range can hold one of them: the mailer's visits then went to the radio spot,
- * and back to the mailer on the next longer range.
+ * A bill for something else is out before any of that (`forAnotherPiece`),
+ * also when it is the only one there is. The two bills rarely have the same
+ * date, and a short range can hold one of them: the mailer's visits, or those
+ * of a partner's posts, then went to the radio spot, and back to their own bill
+ * on the next longer range.
  */
 function billOf(found: SpendCampaign[], t: Touch): SpendCampaign | undefined {
   const bills = found.filter((bill) => !forAnotherPiece(bill, t));
@@ -926,11 +947,10 @@ function billOf(found: SpendCampaign[], t: Touch): SpendCampaign | undefined {
     const left = bills.filter(says);
     return left.length === 1 ? left[0] : undefined;
   };
-  const medium = lower(t.utm_medium);
-  const piece = PIECES.find((p) => p.value === medium);
+  const piece = pieceOf(t);
   return (
     only((bill) => otherPlatformSays(bill.platform, t.utm_source)) ??
-    only((bill) => otherPlatformSays(bill.platform, medium) || billSays(bill, piece)) ??
+    only((bill) => otherPlatformSays(bill.platform, t.utm_medium) || billSays(bill, piece)) ??
     only(namesNoPiece)
   );
 }
@@ -968,16 +988,20 @@ export function spendBook(rows: AdSpendRow[] | null | undefined, known: SpendDay
   for (const row of rows ?? []) {
     const platform = spendPlatformOf(row.platform);
     const key = lower(row.campaign_key) ?? lower(row.campaign) ?? '';
-    const cents = withinReach(row.day, known) ? wholeCents(row.cost_cents) : 0;
+    const inReach = withinReach(row.day, known);
+    const allCents = wholeCents(row.cost_cents);
+    const cents = inReach ? allCents : 0;
     totalCents += cents;
     const id = `${platform}|${key}`;
     let campaign = byKey.get(id);
     if (!campaign) {
-      campaign = { platform, key, name: null, cents: 0, firstDay: row.day, lastDay: row.day };
+      campaign = { platform, key, name: null, cents: 0, inReach: false, allCents: 0, firstDay: row.day, lastDay: row.day };
       byKey.set(id, campaign);
       names.set(campaign, new Set());
     }
     campaign.cents += cents;
+    campaign.inReach ||= inReach;
+    campaign.allCents += allCents;
     if (row.day < campaign.firstDay) campaign.firstDay = row.day;
     if (row.day > campaign.lastDay) campaign.lastDay = row.day;
     const name = text(row.campaign);
@@ -996,6 +1020,8 @@ export function spendBook(rows: AdSpendRow[] | null | undefined, known: SpendDay
     if (sameCampaign.length !== 1) continue;
     const [byId] = sameCampaign;
     byId.cents += byName.cents;
+    byId.inReach ||= byName.inReach;
+    byId.allCents += byName.allCents;
     if (byName.firstDay < byId.firstDay) byId.firstDay = byName.firstDay;
     if (byName.lastDay > byId.lastDay) byId.lastDay = byName.lastDay;
     for (const name of names.get(byName) ?? []) names.get(byId)?.add(name);
@@ -1461,8 +1487,21 @@ function tableRows(
   if (spendRead && spendSplitsBy(opts.by)) {
     const groups = opts.by === 'channel' ? spendGroups(convs, book) : undefined;
     for (const campaign of book.campaigns) {
-      // A campaign that ran only before or only after the days the spend is shown for has none to show.
-      if ((opts.through && campaign.firstDay > opts.through) || (opts.since && campaign.lastDay < opts.since)) continue;
+      if (opts.by === 'campaign' && opts.since && campaign.lastDay < opts.since) {
+        // Billed before the first platform's file begins, so by hand: a mailer's
+        // bill of October, with Google imported from November on. Nothing of it
+        // is still to come, so its own row keeps what it cost, over all its
+        // bookings. The days in the heading are not its own, so the row says when
+        // it was billed. The total and the channels stay with the heading's days.
+        const id = spendCampaignRow(campaign);
+        const tally = tallyOf(id);
+        tally.row.detail = [id.detail, fmtSpan(campaign.firstDay, campaign.lastDay, { year: campaign.firstDay.slice(0, 4) !== opts.since.slice(0, 4) })].join(' · ');
+        tally.row.spend = campaign.allCents;
+        tally.bookingsInReach = tally.row.bookings;
+        continue;
+      }
+      // With no line on the days the spend is shown for, it has none to show. "$0" would say that it cost nothing.
+      if (!campaign.inReach) continue;
       const group = groups?.get(campaign);
       const { row } = tallyOf(group ? channelRow(group) : spendCampaignRow(campaign));
       row.spend = (row.spend ?? 0) + campaign.cents;
@@ -1486,7 +1525,8 @@ function tableRows(
  * `since` and `through` are the days the ad spend is known for, when those are
  * not the whole period (`spendReach`). A row's ad spend is then its spend on
  * those days, and its cost per booking is that over its bookings on those days:
- * the others have no spend to set against them.
+ * the others have no spend to set against them. One kind of row keeps its own
+ * days: a campaign billed by hand before `since`, in the table by campaign.
  */
 export function groupRows(
   convs: Conversion[],
@@ -1830,7 +1870,7 @@ const ONLY_BILLS_AFTER_DAYS = 30;
 
 /** How far the ad spend of a period is known, and whether it can be compared with the period before. */
 export interface SpendReach {
-  /** The first day any platform's spend is known for, when that is after the first day of the period. Null otherwise, and when there is nothing to go by. */
+  /** The day the first platform's file begins, when that is after the first day of the period. Null otherwise, and when there is nothing to go by. */
   since: string | null;
   /** The last day all spend is known for, when that is before the last day of the period. Null when the spend is complete, and when there is nothing to go by. */
   through: string | null;
@@ -1842,14 +1882,22 @@ export interface SpendReach {
 interface PlatformReach {
   first: string;
   last: string;
+  /** The first day of its file (`SpendCoverageRow.file_from`). Null when all it has are bills typed in by hand. */
+  fileFrom: string | null;
   /** It has a line of spend in the period, and in the period before. */
   now: boolean;
   before: boolean;
   /**
-   * Its last line stands alone in its week. A platform's file has a line for
-   * nearly every day. One line, or one a month, is a bill typed in by hand.
+   * Its last line in the two periods stands alone in its week. A platform's
+   * file has a line for nearly every day. One line, or one a month, is a bill
+   * typed in by hand.
    */
   bill: boolean;
+}
+
+/** Are these two days with spend of one platform so close together that they are from its file? */
+function fromOneFile(a: string, b: string): boolean {
+  return a !== b && Math.abs(daysBetween(a, b)) < BILLS_APART_DAYS;
 }
 
 type Coverage = ReadonlyArray<SpendCoverageRow>;
@@ -1871,11 +1919,14 @@ function platformsWithSpend(current: AdSpendRow[], previous: AdSpendRow[], cover
   };
   const now = daysOf(current);
   const before = daysOf(previous);
-  const inTheTable = new Map<string, { first: string; last: string; beforeLast: string | null | undefined }>();
+  const inTheTable = new Map<string, Pick<PlatformReach, 'first' | 'last' | 'fileFrom'> & { beforeLast: string | null | undefined }>();
   for (const row of coverage) {
     const platform = spendPlatformOf(row.platform);
     const known = inTheTable.get(platform);
+    // Not told where its file begins, it is taken to have one from its first line on, unless that is its only one.
+    const fileFrom = row.file_from === undefined ? (row.first_day < row.last_day ? row.first_day : null) : row.file_from;
     inTheTable.set(platform, {
+      fileFrom: known?.fileFrom && !(fileFrom && fileFrom < known.fileFrom) ? known.fileFrom : fileFrom,
       first: known && known.first < row.first_day ? known.first : row.first_day,
       last: known && known.last > row.last_day ? known.last : row.last_day,
       beforeLast: known && known.last > row.last_day ? known.beforeLast : row.before_last_day,
@@ -1888,14 +1939,20 @@ function platformsWithSpend(current: AdSpendRow[], previous: AdSpendRow[], cover
     if (isOtherPlatform(platform)) continue;
     const days = [...(inThePeriods.get(platform) ?? [])].sort();
     const newest = days.at(-1);
-    const { first, last, beforeLast } = inTheTable.get(platform) ?? { first: days[0], last: days[days.length - 1], beforeLast: null };
+    const { first, last, fileFrom, beforeLast } = inTheTable.get(platform) ?? {
+      first: days[0],
+      last: days[days.length - 1],
+      fileFrom: days.find((day, i) => i + 1 < days.length && fromOneFile(day, days[i + 1])) ?? null,
+      beforeLast: null,
+    };
     // The lines before `start` are not in the rows. A file that ends on the very
     // first day of the period before has one line there, and was taken for a
     // bill. So the table says which day of spend came before the last one. Not
-    // told, it may have been the day before `start`.
+    // told, it may have been the day before `start`. Nor are the lines after the
+    // period: of a first import that holds yesterday and today, one is in view.
     const outOfView = beforeLast ?? (first < start ? addDays(start, -1) : undefined);
-    const bill = newest !== undefined && ![...days, outOfView].some((day) => day !== undefined && day < newest && daysBetween(day, newest) < 7);
-    out.push({ first, last, now: now.has(platform), before: before.has(platform), bill });
+    const bill = newest !== undefined && ![...days, outOfView, last].some((day) => day !== undefined && fromOneFile(day, newest));
+    out.push({ first, last, fileFrom, now: now.has(platform), before: before.has(platform), bill });
   }
   return out;
 }
@@ -1949,11 +2006,18 @@ function platformsWithSpend(current: AdSpendRow[], previous: AdSpendRow[], cover
  *
  * The other end can be short too. Spend is only known from the first import
  * on. With that partway through the period, two months of spend were divided by
- * a year of bookings. So the earliest day any platform has spend on is given as
+ * a year of bookings. So the day the first platform's file begins is given as
  * `since`, when it is after the start of the period, and does there what
  * `through` does at the end: the names say "from Oct 24", and the spend and the
  * bookings of a cost per booking are those from that day on. The earliest of
  * all platforms, so one whose ads began later cuts nothing off.
+ *
+ * A bill typed in by hand is no beginning, whoever sent it: a mailer's, or
+ * Nextdoor's for June. Taken for one, Nextdoor's bill hid that Google's file
+ * only begins in October, and on its own it cut twelve months down to the one
+ * day it was dated. So with nothing but bills there is no such day. Nor when
+ * the first file begins after the period, with today: what the period holds is
+ * then all bills.
  *
  * And with the first import partway through the period before, a steady shop
  * read "cost per booking up 200%", in red. So the two tiles are compared only
@@ -1977,8 +2041,8 @@ export function spendReach(
   const platforms = platformsWithSpend(current, previous ?? [], coverage ?? [], periods.prevFrom).map((p) => ({ ...p, last: upTo(p.last) }));
   const newestOf = (list: PlatformReach[]) => list.map((p) => p.last).sort().at(-1);
   const shortOfTheEnd = (day: string | undefined) => (day && day < periods.to ? day : null);
-  const began = platforms.map((p) => p.first).sort().at(0);
-  const since = began && began > periods.from ? began : null;
+  const began = platforms.flatMap((p) => p.fileFrom ?? []).sort().at(0);
+  const since = began && began > periods.from && began <= periods.to ? began : null;
 
   const here = platforms.filter((p) => p.now);
   const files = here.filter((p) => !p.bill);
@@ -1996,10 +2060,12 @@ export function spendReach(
   const bills = current.filter((row) => isOtherPlatform(spendPlatformOf(row.platform))).map((row) => row.day);
   const lastBill = [...bills, ...here.filter((p) => p.bill).map((p) => p.last)].sort().at(-1);
   const onlyBillsSince = lastBill !== undefined && daysBetween(newest, lastBill) > ONLY_BILLS_AFTER_DAYS;
+  const through = onlyBillsSince ? null : shortOfTheEnd(running.map((p) => p.last).sort()[0]);
   return {
-    since,
-    through: onlyBillsSince ? null : shortOfTheEnd(running.map((p) => p.last).sort()[0]),
-    comparable: !waiting.length && running.every((p) => p.first <= periods.prevFrom),
+    // With bills alone to go by, `through` is the day of one, and that can be before the first file begins. No day is then in both.
+    since: since && through && since > through ? null : since,
+    through,
+    comparable: !waiting.length && running.every((p) => (p.fileFrom ?? p.first) <= periods.prevFrom),
   };
 }
 
