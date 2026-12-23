@@ -4,6 +4,12 @@ import { processOrder, processRefund } from '@/lib/order-alert';
 
 export const runtime = 'nodejs';
 
+// An order is emailed, counted and saved before Stripe is answered, and a slow
+// Google, Meta or database can stretch that to about half a minute at the very
+// worst. This lets it finish instead of being cut off at the host's short
+// default, which Stripe would take for a failure and repeat.
+export const maxDuration = 60;
+
 // The dependable path for the order email and the counted sale: Stripe calls this
 // even when the customer closes the tab before reaching /checkout/success.
 // Inactive until STRIPE_WEBHOOK_SECRET is set (Stripe Dashboard → Developers →
@@ -46,8 +52,15 @@ export async function POST(req: NextRequest) {
       typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id;
     if (paymentIntentId) {
       try {
-        await processRefund(paymentIntentId, charge.amount_refunded - before);
+        // The running total is also what tells this refund from Stripe sending
+        // the same notice twice, so a repeat takes nothing off a second time.
+        const counted = await processRefund(paymentIntentId, {
+          newCents: charge.amount_refunded - before,
+          totalCents: charge.amount_refunded,
+        });
+        if (!counted) throw new Error('refund not sent yet');
       } catch (err) {
+        // 500 makes Stripe send the notice again later, when it can be counted.
         console.error('[stripe-webhook] refund not counted', paymentIntentId, err);
         return NextResponse.json({ error: 'Refund not processed' }, { status: 500 });
       }

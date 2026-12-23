@@ -5,7 +5,13 @@ import Image from 'next/image';
 import { useSearchParams } from 'next/navigation';
 import { Store, Truck, Loader2, Lock } from 'lucide-react';
 import { studioGoProduct } from '@/data/products';
-import { trackBeginCheckout, trackViewItem, type TrackItem } from '@/lib/track';
+import {
+  trackBeginCheckout,
+  trackCheckoutAbandon,
+  trackFulfillmentChoice,
+  trackViewItem,
+  type TrackItem,
+} from '@/lib/track';
 
 const studioGoItem: TrackItem = {
   id: studioGoProduct.id,
@@ -59,7 +65,7 @@ export default function StudioGoBuy({ inline = false }: { inline?: boolean }) {
 
   function choose(value: Fulfillment) {
     setFulfillment(value);
-    window.gtag?.('event', 'grab_and_go_fulfillment_select', { fulfillment: value });
+    trackFulfillmentChoice(value);
   }
 
   async function handleBuy() {
@@ -189,12 +195,12 @@ export default function StudioGoBuy({ inline = false }: { inline?: boolean }) {
 }
 
 // Stripe sends people who back out of checkout here with ?checkout=cancelled,
-// which is how the offer's cart abandonment shows up in GA4.
+// which is how the offer's cart abandonment shows up in GA4 (once per page load).
 function CancelledNote() {
   const cancelled = useSearchParams().get('checkout') === 'cancelled';
 
   useEffect(() => {
-    if (cancelled) window.gtag?.('event', 'grab_and_go_checkout_abandon');
+    if (cancelled) trackCheckoutAbandon();
   }, [cancelled]);
 
   if (!cancelled) return null;

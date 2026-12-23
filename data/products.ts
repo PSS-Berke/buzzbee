@@ -984,7 +984,51 @@ export function getProductsByLine(line: ProductLine): Product[] {
     .sort((a, b) => a.price - b.price || a.id.localeCompare(b.id));
 }
 
-export interface ResolvedLineItem {
+/** The maker's name as shoppers know it, for sales reports. */
+export function brandName(product: Pick<Product, 'brand'>): string {
+  return product.brand === 'bedtech' ? 'BedTech' : 'Busby';
+}
+
+/**
+ * The shelf a product sits on in sales reports: the line for a mattress
+ * ("Artisan", "Studio"), and what it is for everything else. Bases and
+ * accessories carry a line too, but it says nothing about them.
+ */
+export function productCategory(product: Pick<Product, 'id' | 'line' | 'type'>): string {
+  if (isAdjustableBase(product)) return 'Adjustable Bases';
+  if (accessoryProducts.some((p) => p.id === product.id)) return 'Sleep Accessories';
+  return productLines[product.line].name;
+}
+
+/** What a sales report says about one product and size, besides its name and price. */
+export interface ItemFacts {
+  brand: string;
+  category: string;
+  /** Dollars off the regular price of this size, while it is on sale. */
+  discount?: number;
+}
+
+function factsOf(product: Product, size: Size | undefined): ItemFacts {
+  const off = size?.compareAtPrice !== undefined ? Math.round((size.compareAtPrice - size.price) * 100) / 100 : 0;
+  return {
+    brand: brandName(product),
+    category: productCategory(product),
+    ...(off > 0 ? { discount: off } : {}),
+  };
+}
+
+/**
+ * The browser and the server both describe a product from here, so the two
+ * copies of one shopping step say the same thing. Undefined for a product that
+ * is not in the catalog.
+ */
+export function itemFacts(productId: string, size?: string): ItemFacts | undefined {
+  const product = getProductById(productId);
+  if (!product) return undefined;
+  return factsOf(product, product.sizes.find((s) => s.name === size));
+}
+
+export interface ResolvedLineItem extends ItemFacts {
   productId: string;
   productName: string;
   size: string;
@@ -1026,6 +1070,7 @@ export function resolveLineItem(input: {
     price: size.price,
     image: product.images[0] ?? '',
     quantity,
+    ...factsOf(product, size),
   };
 }
 
