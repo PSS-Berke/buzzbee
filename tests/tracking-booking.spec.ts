@@ -2,6 +2,7 @@ import type { Locator, Page } from '@playwright/test';
 import { bookingMatch } from '../lib/booking-report';
 import { BOOKED_AT_KEY, parseBookingValue } from '../lib/booking-shapes';
 import { comparableProducts } from '../lib/compare';
+import { scheduledSlotsForDate } from '../lib/availability';
 import { ALL_SLOTS, addDays, earliestBookingDate, showroomToday } from '../lib/slots';
 import { BOOKING_EVENT_ID_RE, META_PIXEL_ID } from '../lib/tracking-config';
 import { test, expect, watch, names, hydrated, withGpc, LIVE, LOCAL, type Sent } from './helpers';
@@ -361,8 +362,10 @@ test.describe('the steps of a booking', () => {
     // The home pop-up would open on top of the picker in a slow run. It was dismissed a moment ago.
     await page.addInitScript(() => localStorage.setItem('busby_appt_modal_dismissed', String(Date.now())));
     const sent = await watch(page);
-    // The second day of the strip has no time left. Every other day is wide open.
-    const fullDay = addDays(showroomToday(), 2);
+    // The second day the showroom is open has no time left. Every other open day is wide open.
+    // Days it is closed (WEEK_OVERRIDE) are on the strip too, so they are passed over here.
+    const strip = [1, 2, 3, 4, 5, 6, 7].map((n) => addDays(showroomToday(), n));
+    const [, fullDay, openDay] = strip.filter((d) => scheduledSlotsForDate(d).length > 0);
     await page.route('**/api/availability*', (route) => {
       const asked = new URL(route.request().url()).searchParams.get('date');
       return route.fulfill({ json: { ok: true, booked: asked === fullDay ? [...ALL_SLOTS] : [] } });
@@ -395,7 +398,7 @@ test.describe('the steps of a booking', () => {
     expect(steps(sent)).toEqual(['booking_view', 'booking_form_start']);
 
     // A day with a time open, other than the one showing, is.
-    const open = days.nth(2);
+    const open = days.nth(strip.indexOf(openDay));
     await expect(open).toContainText('open');
     await open.click();
     await section.getByRole('group').nth(1).locator('button:not([disabled])').first().click();
@@ -408,7 +411,7 @@ test.describe('the steps of a booking', () => {
 
     expect(steps(sent)).toEqual(['booking_view', 'booking_form_start', 'booking_date_pick', 'booking_slot_pick', 'booking_submit']);
     for (const e of sent.filter((s) => s.name.startsWith('booking_'))) expect(e.params.booking_page).toBe('home_quick_book');
-    expect(bodies[0]).toMatchObject({ source: 'reserve-elmhurst', date: addDays(showroomToday(), 3) });
+    expect(bodies[0]).toMatchObject({ source: 'reserve-elmhurst', date: openDay });
     expect(bodies[0].bookingKey).toMatch(UUID_RE);
     expect(url.searchParams.get('eid')).toBe(`booking-${bodies[0].bookingKey}`);
     await expect.poll(() => counted(sent)).toEqual(['google:generate_lead', 'meta:Schedule']);
