@@ -46,8 +46,15 @@ export async function POST(req: NextRequest) {
       typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id;
     if (paymentIntentId) {
       try {
-        await processRefund(paymentIntentId, charge.amount_refunded - before);
+        // The running total is also what tells this refund from Stripe sending
+        // the same notice twice, so a repeat takes nothing off a second time.
+        const counted = await processRefund(paymentIntentId, {
+          newCents: charge.amount_refunded - before,
+          totalCents: charge.amount_refunded,
+        });
+        if (!counted) throw new Error('refund not sent yet');
       } catch (err) {
+        // 500 makes Stripe send the notice again later, when it can be counted.
         console.error('[stripe-webhook] refund not counted', paymentIntentId, err);
         return NextResponse.json({ error: 'Refund not processed' }, { status: 500 });
       }

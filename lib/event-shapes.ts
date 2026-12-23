@@ -2,6 +2,9 @@
 // (lib/track.ts) and the server (lib/order-tracking.ts, lib/shop-events.ts) both
 // build their events here, so the two copies of one event cannot drift apart.
 
+// A type only, so the product catalog is not loaded here.
+import type { ResolvedLineItem } from '../data/products';
+
 export interface OrderItem {
   id: string;
   name: string;
@@ -9,6 +12,12 @@ export interface OrderItem {
   /** Unit price actually paid, after any promo code, before tax. */
   price: number;
   quantity: number;
+  /** Who makes it. Reported as "Busby" when not given. */
+  brand?: string;
+  /** Its line for a mattress ("Artisan", "Studio"), else what it is ("Adjustable Bases"). */
+  category?: string;
+  /** Dollars off the regular unit price: the sale markdown, plus any promo code on a paid order. */
+  discount?: number;
 }
 
 /** What the browser and the server both report for one order. */
@@ -29,6 +38,24 @@ export function purchaseEventId(orderId: string): string {
   return `purchase-${orderId}`;
 }
 
+/**
+ * A cart line the server looked up in the product data (data/products.ts
+ * `resolveLineItem`), as Google and Meta know it. The browser's copy of the same
+ * step describes the product from the same data (lib/track.ts).
+ */
+export function orderItemFromLine(line: ResolvedLineItem): OrderItem {
+  return {
+    id: line.productId,
+    name: line.productName,
+    variant: line.size,
+    price: line.price,
+    quantity: line.quantity,
+    brand: line.brand,
+    category: line.category,
+    ...(line.discount ? { discount: line.discount } : {}),
+  };
+}
+
 export function itemsValue(items: OrderItem[]): number {
   return items.reduce((sum, i) => sum + i.price * i.quantity, 0);
 }
@@ -38,9 +65,12 @@ export function gaItems(items: OrderItem[]) {
   return items.map((i) => ({
     item_id: i.id,
     item_name: i.name,
+    item_brand: i.brand ?? 'Busby',
+    ...(i.category ? { item_category: i.category } : {}),
     ...(i.variant ? { item_variant: i.variant } : {}),
     price: i.price,
     quantity: i.quantity,
+    ...(i.discount && i.discount > 0 ? { discount: i.discount } : {}),
   }));
 }
 
@@ -72,8 +102,21 @@ export function gaRefundParams(order: TrackedOrder, refunded: number, paid: numb
   };
 }
 
-/** Meta's product parameters, for the pixel and the Conversions API alike. */
+/** The one value every item has, or undefined when they differ or one has none. */
+function shared(values: Array<string | undefined>): string | undefined {
+  const [first] = values;
+  return first && values.every((v) => v === first) ? first : undefined;
+}
+
+/**
+ * Meta's product parameters. The pixel and the Conversions API copy of a step
+ * are both built here and nowhere else, so Meta gets the same fields whichever
+ * copy it keeps. The product name and its line are added when the whole event
+ * is about one of each: a cart of two different beds has no single name.
+ */
 export function metaItemsData(items: OrderItem[], currency = 'USD', value = itemsValue(items)) {
+  const name = shared(items.map((i) => i.name));
+  const category = shared(items.map((i) => i.category));
   return {
     currency,
     value,
@@ -81,5 +124,7 @@ export function metaItemsData(items: OrderItem[], currency = 'USD', value = item
     content_ids: items.map((i) => i.id),
     contents: items.map((i) => ({ id: i.id, quantity: i.quantity, item_price: i.price })),
     num_items: items.reduce((n, i) => n + i.quantity, 0),
+    ...(name ? { content_name: name } : {}),
+    ...(category ? { content_category: category } : {}),
   };
 }

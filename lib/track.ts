@@ -1,3 +1,4 @@
+import { itemFacts } from '../data/products';
 import { readAttribution } from './attribution';
 import {
   gaItems,
@@ -8,7 +9,7 @@ import {
   type OrderItem,
   type TrackedOrder,
 } from './event-shapes';
-import { google, googleUserData, isLiveSite, meta, newEventId, tagsAllowed } from './tracker';
+import { firstTime, google, googleUserData, isLiveSite, meta, newEventId, tagsAllowed } from './tracker';
 
 // Every shopping step the site reports from the browser, in one place, so
 // Google and Meta always see the same step with the same products and value:
@@ -23,6 +24,14 @@ import { google, googleUserData, isLiveSite, meta, newEventId, tagsAllowed } fro
 //
 // Nothing here runs between "off to payment" and "paid": that is Stripe's page.
 //
+// Studio Go, which sells from its own buy box, adds three Google Analytics
+// events of its own. They keep the name the offer launched under ("Grab and
+// Go"), so its reports run on across the rename:
+//
+//   pickup or delivery picked      grab_and_go_fulfillment_select
+//   came back from Stripe unpaid   grab_and_go_checkout_abandon
+//   paid                           grab_and_go_purchase (next to purchase)
+//
 // Every step goes through lib/tracker.ts, which sends it only on mybusby.com,
 // and only for a visitor who is not staff and has not opted out. Anywhere else
 // each step is written to the browser console instead, so it can be checked
@@ -31,6 +40,24 @@ import { google, googleUserData, isLiveSite, meta, newEventId, tagsAllowed } fro
 export type TrackItem = OrderItem;
 
 type Params = Record<string, unknown>;
+
+/**
+ * Add what the product data says about an item: who makes it, which line it is
+ * in, and how far below its regular price it is selling. Pages hand over only
+ * the id, name, size and price; the server describes its copy of the step from
+ * the same data, so the two match. What a page did say is kept.
+ */
+function described(item: TrackItem): TrackItem {
+  const facts = itemFacts(item.id, item.variant);
+  if (!facts) return item;
+  const discount = item.discount ?? facts.discount;
+  return {
+    ...item,
+    brand: item.brand ?? facts.brand,
+    category: item.category ?? facts.category,
+    ...(discount ? { discount } : {}),
+  };
+}
 
 function googleCart(items: TrackItem[]): Params {
   return { currency: 'USD', value: itemsValue(items), items: gaItems(items) };
@@ -49,26 +76,28 @@ function serverCopy(event: 'ViewContent' | 'AddToCart', item: TrackItem, eventId
   }).catch(() => {});
 }
 
-export function trackViewItem(item: TrackItem) {
+export function trackViewItem(given: TrackItem) {
+  const item = described(given);
   const eventId = newEventId('view');
   google('view_item', googleCart([item]));
-  meta('ViewContent', { ...metaItemsData([item]), content_name: item.name }, { eventId });
+  meta('ViewContent', metaItemsData([item]), { eventId });
   serverCopy('ViewContent', item, eventId);
 }
 
-export function trackAddToCart(item: TrackItem) {
+export function trackAddToCart(given: TrackItem) {
+  const item = described(given);
   const eventId = newEventId('cart');
   google('add_to_cart', googleCart([item]));
-  meta('AddToCart', { ...metaItemsData([item]), content_name: item.name }, { eventId });
+  meta('AddToCart', metaItemsData([item]), { eventId });
   serverCopy('AddToCart', item, eventId);
 }
 
 export function trackRemoveFromCart(items: TrackItem[]) {
-  if (items.length) google('remove_from_cart', googleCart(items));
+  if (items.length) google('remove_from_cart', googleCart(items.map(described)));
 }
 
 export function trackViewCart(items: TrackItem[]) {
-  google('view_cart', googleCart(items));
+  google('view_cart', googleCart(items.map(described)));
 }
 
 /**
@@ -76,7 +105,8 @@ export function trackViewCart(items: TrackItem[]) {
  * /api/checkout request: the event id, so the server's copy matches this one,
  * and where the visitor came from, so the paid order can be tied to its ad.
  */
-export function trackBeginCheckout(items: TrackItem[], extra: Params = {}) {
+export function trackBeginCheckout(given: TrackItem[], extra: Params = {}) {
+  const items = given.map(described);
   const eventId = newEventId('checkout');
   google('begin_checkout', { ...googleCart(items), ...extra });
   meta('InitiateCheckout', metaItemsData(items), { eventId });
@@ -90,15 +120,20 @@ export interface ConfirmedOrder {
   ads?: { sendTo: string; userData?: Params };
 }
 
-/** Count a paid order once per browser, however often its page is reopened. */
-export function trackPurchase({ livemode, order, ads }: ConfirmedOrder) {
-  const key = `bb_order_${order.id}`;
+/** True the first time this browser is handed an order, false on every reload after. */
+function firstSight(orderId: string): boolean {
   try {
-    if (localStorage.getItem(key)) return;
-    localStorage.setItem(key, '1');
+    // Orders counted before this check moved to lib/tracker.ts were marked under this older name.
+    if (localStorage.getItem(`bb_order_${orderId}`)) return false;
   } catch {
     // Storage blocked: Google and Meta still drop a repeat of the same order number.
   }
+  return firstTime(`order_${orderId}`);
+}
+
+/** Count a paid order once per browser, however often its page is reopened. */
+export function trackPurchase({ livemode, order, ads }: ConfirmedOrder) {
+  if (!firstSight(order.id)) return;
   // A Stripe test order is not a sale, even on the live site.
   if (!livemode && isLiveSite()) return;
 
@@ -118,4 +153,28 @@ export function trackPurchase({ livemode, order, ads }: ConfirmedOrder) {
       transaction_id: order.id,
     });
   }
+
+  // Studio Go's own count of its sales. It rides on the order the server
+  // confirmed, not on the page address, so a reload, a test order or a typed-in
+  // link cannot add one. Only Studio Go orders say how they will be collected.
+  if (order.fulfillment === 'pickup' || order.fulfillment === 'delivery') {
+    google('grab_and_go_purchase', { fulfillment: order.fulfillment, transaction_id: order.id });
+  }
+}
+
+/** Studio Go: the shopper picked store pickup or delivery. */
+export function trackFulfillmentChoice(fulfillment: 'pickup' | 'delivery') {
+  google('grab_and_go_fulfillment_select', { fulfillment });
+}
+
+let abandonReported = false;
+
+/**
+ * Studio Go: the shopper came back from Stripe without paying. Counted once per
+ * page load, however many times the page draws the note that says so.
+ */
+export function trackCheckoutAbandon() {
+  if (abandonReported) return;
+  abandonReported = true;
+  google('grab_and_go_checkout_abandon');
 }

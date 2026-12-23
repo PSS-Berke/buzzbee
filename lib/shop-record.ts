@@ -1,8 +1,8 @@
 import 'server-only';
 import type Stripe from 'stripe';
 import type { ResolvedLineItem } from '@/data/products';
-import { channelLabel, creditedTouch, type Attribution } from './attribution';
 import { insertRefund, insertShopEvent, insertWebOrder } from './db';
+import type { RequestContext } from './request-context';
 import { stripeClient } from './stripe';
 
 // Keeps Busby's own copy of orders, refunds and the shopping steps before them
@@ -11,7 +11,9 @@ import { stripeClient } from './stripe';
 // None of this may ever get in a customer's way: a database that is slow or down
 // is logged and given up on. The nightly order check saves whatever was missed.
 //
-// Only the live site writes. Previews may share its database.
+// Only the live site writes. Previews may share its database. A shopping step
+// from a staff browser is left out as well: staff trying the checkout are not
+// shoppers. A paid order is always saved, whoever placed it.
 
 const GIVE_UP_MS = 4000;
 
@@ -117,15 +119,23 @@ export async function saveRefunds(which: Pick<Stripe.RefundListParams, 'payment_
   }
 }
 
-/** Save a product view, a cart add or a checkout started. */
+/**
+ * Save a product view, a cart add or a checkout started, with where the visitor
+ * behind `ctx` came from (lib/request-context.ts). The arrival credited and its
+ * plain name are the ones the order itself will carry, so the steps and the
+ * orders line up source by source. No id of the visitor is kept.
+ */
 export async function saveShopStep(step: {
   eventId: string;
   event: 'view' | 'add_to_cart' | 'checkout';
   items: ResolvedLineItem[];
   orderNumber?: string;
-  attribution: Attribution | undefined;
+  ctx: RequestContext;
 }): Promise<void> {
-  const from = creditedTouch(step.attribution);
+  const { ctx } = step;
+  // The live site under its real name only, and never a staff browser.
+  if (!ctx.live || ctx.internal) return;
+  const from = ctx.credited;
   await save(step.event, () =>
     insertShopEvent({
       event_id: step.eventId,
@@ -139,7 +149,7 @@ export async function saveShopStep(step: {
       })),
       value_cents: step.items.reduce((sum, i) => sum + Math.round(i.price * 100) * i.quantity, 0),
       order_number: step.orderNumber ?? null,
-      channel: from ? channelLabel(from) : null,
+      channel: ctx.channel ?? null,
       utm_source: from?.utm_source ?? null,
       utm_medium: from?.utm_medium ?? null,
       utm_campaign: from?.utm_campaign ?? null,

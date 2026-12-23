@@ -11,6 +11,7 @@ import {
   type GoogleAdsPurchase,
 } from './order-tracking';
 import type { TrackedOrder } from './event-shapes';
+import { isProduction } from './request-context';
 
 // This turns a paid Checkout Session into the internal "New order" email, one
 // counted sale in Google Analytics and Meta (lib/order-tracking.ts), and one row
@@ -24,8 +25,8 @@ import type { TrackedOrder } from './event-shapes';
 //
 // What is done is noted on the Stripe payment, so a later caller skips it. Two
 // callers arriving together are still safe: the email has a Resend idempotency
-// key per session, Google and Meta drop a repeat of the same order number, and
-// the orders table takes a session once.
+// key per session, the log of sends lets one of them report the sale to each of
+// Google and Meta (lib/send-once.ts), and the orders table takes a session once.
 
 function toOrderPayload(session: Stripe.Checkout.Session): OrderPayload {
   const customer = session.customer_details;
@@ -76,7 +77,15 @@ const ORDER_EXPAND = ['line_items.data.price.product', 'payment_intent'];
 
 export type OrderResult =
   | { status: 'unpaid' }
-  | { status: 'done'; livemode: boolean; order: TrackedOrder; ads?: GoogleAdsPurchase; emailed: boolean };
+  | {
+      status: 'done';
+      livemode: boolean;
+      order: TrackedOrder;
+      ads?: GoogleAdsPurchase;
+      emailed: boolean;
+      /** When the customer paid. The order-confirmed page only counts a fresh order. */
+      paidAt: Date;
+    };
 
 /**
  * Email, count and save a Checkout Session if it is paid. Safe to call any number of
@@ -109,7 +118,10 @@ export async function processOrder(sessionId: string): Promise<OrderResult> {
 
   const note: Record<string, string> = {};
   if (emailed && !done.order_emailed) note.order_emailed = new Date().toISOString();
-  if (tracked && !done.order_tracked) note.order_tracked = new Date().toISOString();
+  // Only the live site may say an order was counted. A preview can share this
+  // Stripe account, and it reports nothing: its word must not stop the live
+  // site from counting the order.
+  if (tracked && !done.order_tracked && isProduction()) note.order_tracked = new Date().toISOString();
   if (saved && !done.order_saved) note.order_saved = new Date().toISOString();
   if (payment && Object.keys(note).length) {
     await stripe.paymentIntents
@@ -123,19 +135,26 @@ export async function processOrder(sessionId: string): Promise<OrderResult> {
     order: toTrackedOrder(session),
     ads: googleAdsPurchase(session, paidAt),
     emailed,
+    paidAt,
   };
 }
 
-/** Take a refund (full or partial) made in Stripe off the reported revenue, and save it. */
-export async function processRefund(paymentIntentId: string, refundedCents: number): Promise<void> {
+/**
+ * Take a refund (full or partial) made in Stripe off the reported revenue, and
+ * save it. `newCents` is what this refund gave back, `totalCents` everything
+ * refunded on the payment so far. Safe to call again for the same refund: it is
+ * taken off once. False when it could not be taken off yet and another try may
+ * work, so the webhook can ask Stripe to send the notice again.
+ */
+export async function processRefund(
+  paymentIntentId: string,
+  refund: { newCents: number; totalCents: number }
+): Promise<boolean> {
   const stripe = stripeClient();
   await saveRefunds({ payment_intent: paymentIntentId });
   const { data } = await stripe.checkout.sessions.list({ payment_intent: paymentIntentId, limit: 1 });
-  if (!data[0]) return;
-  await trackRefund(
-    await stripe.checkout.sessions.retrieve(data[0].id, { expand: ORDER_EXPAND }),
-    refundedCents
-  );
+  if (!data[0]) return true;
+  return trackRefund(await stripe.checkout.sessions.retrieve(data[0].id, { expand: ORDER_EXPAND }), refund);
 }
 
 /**
