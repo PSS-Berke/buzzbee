@@ -1,5 +1,5 @@
 import AxeBuilder from '@axe-core/playwright';
-import type { Page } from '@playwright/test';
+import type { Locator, Page } from '@playwright/test';
 import { create as createQr } from 'qrcode';
 import {
   archiveShortLink,
@@ -29,6 +29,7 @@ import {
   qrSvg,
   randomSlug,
   reportDay,
+  savedSpendReport,
   shortUrl,
   shouldCountClick,
   siteOrigin,
@@ -37,6 +38,7 @@ import {
   spendDay,
   spendPeriod,
   spendPlatform,
+  spendReport,
   tagValue,
   validateDestination,
   type LinkForm,
@@ -534,6 +536,34 @@ test.describe('which clicks on a short link count', () => {
     for (const userAgent of notPeople) expect(shouldCountClick({ ...person, userAgent }), String(userAgent)).toBe(false);
   });
 
+  test('a program that fetches the address without being a browser does not count', () => {
+    // Uptime checks, link checkers and scripts. Every browser people use starts with "Mozilla/".
+    for (const userAgent of [
+      'curl/8.4.0',
+      'python-requests/2.31',
+      'Go-http-client/2.0',
+      'Wget/1.21.4',
+      'okhttp/4.12.0',
+      'axios/1.6.8',
+      'node',
+      'Java/17.0.9',
+      'PostmanRuntime/7.36.1',
+      'not Mozilla/5.0 at the start',
+    ]) {
+      expect(shouldCountClick({ ...person, userAgent }), userAgent).toBe(false);
+    }
+    // Phones, computers and the browsers inside apps all count.
+    for (const userAgent of [
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (X11; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
+      'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/22B83 Instagram 359.0.0.59.89',
+      `  ${IPHONE}  `,
+    ]) {
+      expect(shouldCountClick({ ...person, userAgent }), userAgent).toBe(true);
+    }
+  });
+
   test('a browser loading the page ahead of a click does not count', () => {
     for (const purposes of [
       ['prefetch', null, null, null],
@@ -784,11 +814,190 @@ test.describe('reading ad spend files', () => {
 
   test('text that is not a spend file reads as nothing, without failing', () => {
     for (const text of ['', '\n\n', 'hello', 'date,platform\n2026-12-01,google', 'Day,Cost\n2026-12-01,5', '"unclosed, quote\nDay,Campaign,Cost', '\u0000\u0001\u0002', 'a,b,c\n'.repeat(500)]) {
-      expect(parseSpendCsv(text), JSON.stringify(text.slice(0, 30))).toEqual({ shape: null, rows: [], skipped: [] });
+      expect(parseSpendCsv(text), JSON.stringify(text.slice(0, 30))).toEqual({ shape: null, rows: [], lines: [], skipped: [], notes: [] });
     }
     // A list with no platform column is recognised, and says what is missing on every row.
     const noPlatform = parseSpendCsv('date,campaign,cost\n2026-12-01,winter,5\n2026-12-02,winter,6');
-    expect(noPlatform).toEqual({ shape: 'simple', rows: [], skipped: [{ line: 2, reason: 'no_platform' }, { line: 3, reason: 'no_platform' }] });
+    expect(noPlatform).toEqual({
+      shape: 'simple',
+      rows: [],
+      lines: [],
+      skipped: [{ line: 2, reason: 'no_platform' }, { line: 3, reason: 'no_platform' }],
+      notes: [],
+    });
+  });
+
+  test('an amount typed with a thousands comma and no quotes is never read as its first part', () => {
+    // "12,000" without quotes is two cells, "12" and "000". Read as it stands, a $12,000 mailer would be saved as $12.
+    const typed = parseSpendCsv(
+      [
+        'date,platform,campaign,cost',
+        '2026-12-01,mailer,Winter Mailer,12,000',
+        '2026-12-01,google,winter-sale-2026,1,204.50',
+        '2026-12-01,google,winter-sale-2026,$1,204.50',
+        '2026-12-02,google,"Search | Mattress, Elmhurst","1,204.50"',
+        '2026-12-03,google,Search | Mattress, Elmhurst,45.12',
+        // Empty cells at the end are what a spreadsheet adds, not a fifth column.
+        '2026-12-04,google,winter-sale-2026,45.12,,',
+        'Total,,,13,254.12',
+      ].join('\n')
+    );
+    expect(typed.rows).toEqual([
+      { day: '2026-12-02', platform: 'google', campaign_key: 'search | mattress, elmhurst', campaign: 'Search | Mattress, Elmhurst', cost_cents: 120450, clicks: null, impressions: null },
+      { day: '2026-12-04', platform: 'google', campaign_key: 'winter-sale-2026', campaign: 'winter-sale-2026', cost_cents: 4512, clicks: null, impressions: null },
+    ]);
+    expect(typed.lines).toEqual([5, 7]);
+    expect(typed.skipped).toEqual([
+      { line: 2, reason: 'too_many_columns' },
+      { line: 3, reason: 'too_many_columns' },
+      { line: 4, reason: 'too_many_columns' },
+      { line: 6, reason: 'too_many_columns' },
+      { line: 8, reason: 'total' },
+    ]);
+
+    // With more columns after the cost, the split amount would also have pushed its second half into "clicks".
+    const wider = parseSpendCsv('Day,Campaign,Campaign ID,Cost,Clicks\n2026-12-01,Brand,215001,1,204.50,31\n2026-12-02,Brand,215001,"1,204.50",31');
+    expect(wider.rows).toEqual([
+      { day: '2026-12-02', platform: 'google', campaign_key: '215001', campaign: 'Brand', cost_cents: 120450, clicks: 31, impressions: null },
+    ]);
+    expect(wider.skipped).toEqual([{ line: 2, reason: 'too_many_columns' }]);
+    // A heading line with empty cells at its end does not make room for a split amount.
+    const padded = parseSpendCsv('date,platform,campaign,cost,,\n2026-12-01,mailer,Winter Mailer,12,000');
+    expect(padded.rows).toEqual([]);
+    expect(padded.skipped).toEqual([{ line: 2, reason: 'too_many_columns' }]);
+  });
+
+  test('a Meta export split by platform is all Meta spend, added up per campaign and day', () => {
+    const parsed = parseSpendCsv(
+      [
+        'Day,Campaign name,Platform,Amount spent (USD),Impressions,Link clicks,Campaign ID',
+        '2026-12-05,Sale Booking,facebook,100.00,1000,10,120215550000010001',
+        '2026-12-05,Sale Booking,instagram,60.00,600,6,120215550000010001',
+        '2026-12-05,Sale Booking,audience_network,40.00,400,4,120215550000010001',
+        '2026-12-05,Sale Booking,messenger,0.50,5,,120215550000010001',
+      ].join('\n')
+    );
+    expect(parsed.shape).toBe('meta');
+    // Nothing is filed under "other", where a later export without the split would not replace it.
+    expect(parsed.rows).toEqual([
+      { day: '2026-12-05', platform: 'meta', campaign_key: '120215550000010001', campaign: 'Sale Booking', cost_cents: 20050, clicks: 20, impressions: 2005 },
+    ]);
+    expect(parsed.skipped).toEqual([]);
+    // Every word Meta writes in that column, and an empty cell, is Meta. Only another ad platform named outright is not.
+    const mixed = parseSpendCsv(
+      [
+        'Day,Campaign name,Platform,Amount spent (USD)',
+        ...['facebook', 'instagram', 'audience_network', 'messenger', 'threads', 'whatsapp', 'unknown', ''].map((p, i) => `2026-12-05,Campaign ${i},${p},1.00`),
+        '2026-12-05,Brand Search,Google Ads,2.00',
+        '2026-12-05,Brand Search,Bing,3.00',
+      ].join('\n')
+    );
+    expect(mixed.rows.map((r) => r.platform)).toEqual(['meta', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta', 'meta', 'google', 'microsoft']);
+  });
+
+  test('a file is Google\'s only with a heading Google writes; a bare list must name the platform', () => {
+    // Typed by hand: this could be anybody's spend.
+    const bare = parseSpendCsv('day,campaign,cost\n2026-12-01,Winter Mailer,1200');
+    expect(bare.shape).toBe('simple');
+    expect(bare.rows).toEqual([]);
+    expect(bare.skipped).toEqual([{ line: 2, reason: 'no_platform' }]);
+    // Google's own download with the columns it shows by default: no "Campaign ID", so the name is the key.
+    const google = parseSpendCsv('Day,Campaign,Currency code,Cost,Clicks,Impr.\n2026-12-05,Brand Search,USD,45.12,31,"1,204"');
+    expect(google.shape).toBe('google');
+    expect(google.rows).toEqual([
+      { day: '2026-12-05', platform: 'google', campaign_key: 'brand search', campaign: 'Brand Search', cost_cents: 4512, clicks: 31, impressions: 1204 },
+    ]);
+    for (const heading of ['Day,Campaign,Cost,Impr.', 'Day,Campaign,Campaign ID,Cost', 'Day,Campaign,Currency code,Cost']) {
+      expect(parseSpendCsv(`${heading}\n`).shape, heading).toBe('google');
+    }
+    // With a platform column, each row says whose spend it is.
+    expect(parseSpendCsv('Day,Platform,Campaign,Campaign ID,Cost\n2026-12-01,Bing,Brand,77,5').rows[0]).toMatchObject({ platform: 'microsoft', campaign_key: '77' });
+  });
+
+  test('a campaign id a spreadsheet has rounded is not used: the name is the key, and the report says so', () => {
+    const parsed = parseSpendCsv(
+      [
+        'Day,Campaign name,Amount spent (USD),Impressions,Link clicks,Campaign ID',
+        '2026-12-05,Sale Booking,100.00,1000,10,1.20216E+17',
+        '2026-12-05,Holiday Reels,50.00,500,5,1.20216E+17',
+        '2026-12-06,Sale Booking,30.00,300,3,1.20216e17',
+        '2026-12-06,,20.00,200,2,1.20216E+17',
+        '2026-12-06,Quiz,10.00,100,1,120215550000010002',
+      ].join('\n')
+    );
+    // Two campaigns that came back with the same rounded id stay two campaigns.
+    expect(parsed.rows.map((r) => [r.day, r.campaign_key, r.cost_cents])).toEqual([
+      ['2026-12-05', 'sale booking', 10000],
+      ['2026-12-05', 'holiday reels', 5000],
+      ['2026-12-06', 'sale booking', 3000],
+      ['2026-12-06', '120215550000010002', 1000],
+    ]);
+    expect(parsed.notes).toEqual([
+      { line: 2, reason: 'rounded_id' },
+      { line: 3, reason: 'rounded_id' },
+      { line: 4, reason: 'rounded_id' },
+    ]);
+    // With no name either, nothing is left to tell the campaign by.
+    expect(parsed.skipped).toEqual([{ line: 5, reason: 'no_campaign' }]);
+    expect(groupSkips(parsed.notes, 2)).toEqual([{ reason: 'rounded_id', count: 3, lines: [2, 3] }]);
+    // Real ids, short or long, are left alone.
+    expect(parseSpendCsv(GOOGLE_EXPORT).notes).toEqual([]);
+    expect(parseSpendCsv(META_EXPORT).notes).toEqual([]);
+  });
+
+  test('the report of an import: rows the database left out move from read to skipped, with their lines', () => {
+    const parsed = parseSpendCsv(
+      [
+        'Day,Campaign,Currency code,Cost,Clicks,Impr.',
+        '2026-12-05,Brand Search,USD,45.12,31,"1,204"',
+        '2026-12-06,Brand Search,USD,30.00,20,900',
+        '2026-12-07,Brand Search,USD,10.00,5,100',
+        'Total: Account,--,USD,85.12,56,"2,204"',
+      ].join('\n')
+    );
+    const before = spendReport(parsed);
+    expect(before).toEqual({
+      shape: 'google',
+      read: 3,
+      written: null,
+      period: { from: '2026-12-05', to: '2026-12-07' },
+      skipped: [{ reason: 'total', count: 1, lines: [5] }],
+      noted: [],
+    });
+    // Everything saved.
+    expect(savedSpendReport(parsed, { written: 3, held: [] })).toEqual({ ...before, status: 'saved', written: 3 });
+    // Two days already hold this campaign under its id: those rows were not saved, and the report names their lines.
+    const held = [
+      { day: '2026-12-05', platform: 'google', campaign_key: 'brand search' },
+      { day: '2026-12-06', platform: 'google', campaign_key: 'brand search' },
+    ];
+    expect(savedSpendReport(parsed, { written: 1, held })).toEqual({
+      ...before,
+      status: 'saved',
+      read: 1,
+      written: 1,
+      skipped: [
+        { reason: 'has_ids', count: 2, lines: [2, 3] },
+        { reason: 'total', count: 1, lines: [5] },
+      ],
+    });
+    // Every row left out: nothing was imported, and the report does not say "saved".
+    const all = [...held, { day: '2026-12-07', platform: 'google', campaign_key: 'brand search' }];
+    expect(savedSpendReport(parsed, { written: 0, held: all })).toMatchObject({ status: 'no_rows', read: 0, written: 0 });
+  });
+
+  test('line ends of any kind, old Mac files included', () => {
+    const rows = [
+      { day: '2026-12-01', platform: 'google', campaign_key: 'x', campaign: 'x', cost_cents: 100, clicks: null, impressions: null },
+      { day: '2026-12-02', platform: 'meta', campaign_key: 'two lines', campaign: 'Two lines', cost_cents: 200, clicks: null, impressions: null },
+    ];
+    for (const end of ['\n', '\r\n', '\r']) {
+      const parsed = parseSpendCsv(['date,platform,campaign,cost', '2026-12-01,google,x,1', `2026-12-02,facebook,"Two${end}lines",2`, 'oops,google,x,1', ''].join(end));
+      expect(parsed.shape, JSON.stringify(end)).toBe('simple');
+      expect(parsed.rows, JSON.stringify(end)).toEqual(rows);
+      // The line number counts the break inside the quoted cell once, whatever kind it is.
+      expect(parsed.skipped, JSON.stringify(end)).toEqual([{ line: 5, reason: 'no_date' }]);
+    }
   });
 
   test('a cell can hold a line break, and line numbers still match the file', () => {
@@ -841,6 +1050,13 @@ test.describe('reading ad spend files', () => {
     expect(['Meta', 'facebook', 'Instagram', 'fb', 'IG'].map(spendPlatform)).toEqual(['meta', 'meta', 'meta', 'meta', 'meta']);
     expect(['Microsoft Advertising', 'bing', 'MSN'].map(spendPlatform)).toEqual(['microsoft', 'microsoft', 'microsoft']);
     expect(['tiktok', 'Mailer', 'radio', 'figs', ''].map(spendPlatform)).toEqual(['other', 'other', 'other', 'other', 'other']);
+    // Whole words only, however they are joined.
+    expect(['google_ads', 'Google-Ads', 'GoogleAds', 'google / cpc', 'FB/IG', 'facebook.com', 'Bing Ads', 'BingAds'].map(spendPlatform)).toEqual([
+      'google', 'google', 'google', 'google', 'meta', 'meta', 'microsoft', 'microsoft',
+    ]);
+    expect(['Metal signs', 'metadata', 'Bingo night', 'figure', 'big sign', 'Ads', 'pads', 'constructor', 'toString'].map(spendPlatform)).toEqual([
+      'other', 'other', 'other', 'other', 'other', 'other', 'other', 'other', 'other',
+    ]);
   });
 });
 
@@ -958,9 +1174,9 @@ test.describe('links and spend in the database', () => {
 
   test('imported spend is saved, and importing the same file again changes nothing', async () => {
     const { rows } = parseSpendCsv(GOOGLE_EXPORT);
-    expect(await upsertSpend(db.q, rows)).toBe(4);
-    expect(await upsertSpend(db.q, rows)).toBe(4);
-    expect(await upsertSpend(db.q, [])).toBe(0);
+    expect(await upsertSpend(db.q, rows)).toEqual({ written: 4, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, rows)).toEqual({ written: 4, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, [])).toEqual({ written: 0, replaced: 0, held: [] });
 
     const saved = await listSpend(db.q, '2026-12-01', '2026-12-31');
     expect(saved).toEqual([...GOOGLE_ROWS].sort((a, b) => b.day.localeCompare(a.day) || a.campaign_key.localeCompare(b.campaign_key)));
@@ -974,7 +1190,7 @@ test.describe('links and spend in the database', () => {
       { ...GOOGLE_ROWS[0], cost_cents: 4000, clicks: 28, impressions: null, campaign: 'Search | Mattress (renamed)' },
       { day: '2026-12-03', platform: 'google', campaign_key: '21500000001', campaign: 'Search | Mattress (renamed)', cost_cents: 2500, clicks: 9, impressions: 400 },
     ];
-    expect(await upsertSpend(db.q, corrected)).toBe(2);
+    expect((await upsertSpend(db.q, corrected)).written).toBe(2);
 
     const saved = await listSpend(db.q, '2026-12-01', '2026-12-03');
     expect(saved).toHaveLength(5);
@@ -990,7 +1206,7 @@ test.describe('links and spend in the database', () => {
       { day: '2026-12-01', platform: 'meta', campaign_key: '21500000001', campaign: null, cost_cents: 100, clicks: null, impressions: null },
       { day: '2026-12-01', platform: 'other', campaign_key: "x'); drop table ad_spend; --", campaign: '<script>alert(1)</script>', cost_cents: 1, clicks: null, impressions: null },
     ];
-    expect(await upsertSpend(db.q, odd)).toBe(2);
+    expect((await upsertSpend(db.q, odd)).written).toBe(2);
     const back = await db.q<SpendRow>`
       select to_char(day, 'YYYY-MM-DD') as day, platform, campaign_key, campaign, cost_cents, clicks, impressions
         from ad_spend where platform in ('meta', 'other') order by platform
@@ -1010,8 +1226,8 @@ test.describe('links and spend in the database', () => {
       clicks: i,
       impressions: null,
     }));
-    expect(await upsertSpend(db.q, many)).toBe(1250);
-    expect(await upsertSpend(db.q, many)).toBe(1250);
+    expect(await upsertSpend(db.q, many)).toEqual({ written: 1250, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, many)).toEqual({ written: 1250, replaced: 0, held: [] });
     const sum = await db.q<{ n: number; cents: number }>`
       select count(*)::int as n, sum(cost_cents)::int as cents from ad_spend where platform = 'microsoft'
     `;
@@ -1171,6 +1387,139 @@ test.describe('links and spend in the database', () => {
     expect(all.map((r) => r.campaign_key)).not.toContain('paused');
     expect(all).toHaveLength(11);
   });
+
+  // The same days, exported twice with different columns, must still be counted once.
+
+  /** What the table holds for a range of days, as [day, platform, key, cents]. */
+  async function inTable(from: string, to: string): Promise<Array<[string, string, string, number]>> {
+    const rows = await listSpend(db.q, from, to);
+    return rows.map((r): [string, string, string, number] => [r.day, r.platform, r.campaign_key, r.cost_cents]).sort();
+  }
+
+  // Google's download with the columns it shows by default, and the same days with "Campaign ID" added.
+  const googleByName = (days: string[]) =>
+    parseSpendCsv(['Day,Campaign,Currency code,Cost,Clicks,Impr.', ...days.map((d) => `${d},Brand Search,USD,45.12,31,"1,204"`)].join('\n')).rows;
+  const googleById = (days: string[]) =>
+    parseSpendCsv(['Day,Campaign,Campaign ID,Currency code,Cost,Clicks,Impr.', ...days.map((d) => `${d},Brand Search,215001,USD,45.12,31,"1,204"`)].join('\n')).rows;
+
+  test('a Google export without campaign ids, then the same days with them: each day is counted once', async () => {
+    await db.q`delete from ad_spend`;
+    const days = ['2026-12-05', '2026-12-06'];
+    // The same campaign name on another platform is somebody else's spend and stays.
+    await upsertSpend(db.q, [{ day: '2026-12-05', platform: 'meta', campaign_key: 'brand search', campaign: 'Brand Search', cost_cents: 700, clicks: null, impressions: null }]);
+
+    expect(googleByName(days).map((r) => r.campaign_key)).toEqual(['brand search', 'brand search']);
+    expect(await upsertSpend(db.q, googleByName(days))).toEqual({ written: 2, replaced: 0, held: [] });
+    // The rows filed under the name give way to the same campaign under its id.
+    expect(await upsertSpend(db.q, googleById(days))).toEqual({ written: 2, replaced: 2, held: [] });
+    const once: Array<[string, string, string, number]> = [
+      ['2026-12-05', 'google', '215001', 4512],
+      ['2026-12-05', 'meta', 'brand search', 700],
+      ['2026-12-06', 'google', '215001', 4512],
+    ];
+    expect(await inTable('2026-12-01', '2026-12-31')).toEqual(once);
+
+    // Importing either file again, in any order, changes nothing.
+    expect(await upsertSpend(db.q, googleById(days))).toEqual({ written: 2, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, googleByName(days))).toEqual({
+      written: 0,
+      replaced: 0,
+      held: [
+        { day: '2026-12-05', platform: 'google', campaign_key: 'brand search' },
+        { day: '2026-12-06', platform: 'google', campaign_key: 'brand search' },
+      ],
+    });
+    expect(await inTable('2026-12-01', '2026-12-31')).toEqual(once);
+  });
+
+  test('the other way round: with ids first, a later file without them adds only the days that are new', async () => {
+    await db.q`delete from ad_spend`;
+    expect(await upsertSpend(db.q, googleById(['2026-12-05', '2026-12-06']))).toEqual({ written: 2, replaced: 0, held: [] });
+    // The campaign's name in other capitals is still the same campaign.
+    const later = googleByName(['2026-12-05', '2026-12-06', '2026-12-07']).map((r) => ({ ...r, campaign: 'BRAND SEARCH' }));
+    expect(await upsertSpend(db.q, later)).toEqual({
+      written: 1,
+      replaced: 0,
+      held: [
+        { day: '2026-12-05', platform: 'google', campaign_key: 'brand search' },
+        { day: '2026-12-06', platform: 'google', campaign_key: 'brand search' },
+      ],
+    });
+    expect(await inTable('2026-12-01', '2026-12-31')).toEqual([
+      ['2026-12-05', 'google', '215001', 4512],
+      ['2026-12-06', 'google', '215001', 4512],
+      ['2026-12-07', 'google', 'brand search', 4512],
+    ]);
+    const total = await db.q<{ cents: number }>`select sum(cost_cents)::int as cents from ad_spend`;
+    expect(total[0].cents).toBe(3 * 4512);
+  });
+
+  test('two campaigns that share a name replace the one row their name was filed under', async () => {
+    await db.q`delete from ad_spend`;
+    const day = '2026-12-05';
+    // Without ids the two could not be told apart and were added up.
+    await upsertSpend(db.q, [{ day, platform: 'google', campaign_key: 'brand search', campaign: 'Brand Search', cost_cents: 7000, clicks: null, impressions: null }]);
+    const apart: SpendRow[] = [
+      { day, platform: 'google', campaign_key: '215001', campaign: 'Brand Search', cost_cents: 4500, clicks: null, impressions: null },
+      { day, platform: 'google', campaign_key: '215002', campaign: 'Brand Search', cost_cents: 2500, clicks: null, impressions: null },
+      // No name: nothing to look for, nothing removed.
+      { day, platform: 'google', campaign_key: '215003', campaign: null, cost_cents: 100, clicks: null, impressions: null },
+    ];
+    expect(await upsertSpend(db.q, apart)).toEqual({ written: 3, replaced: 1, held: [] });
+    expect(await inTable(day, day)).toEqual([
+      [day, 'google', '215001', 4500],
+      [day, 'google', '215002', 2500],
+      [day, 'google', '215003', 100],
+    ]);
+  });
+
+  test('a Meta export split by platform and the plain one of the same days, in either order, are one day of spend', async () => {
+    const split = parseSpendCsv(
+      [
+        'Day,Campaign name,Platform,Amount spent (USD),Impressions,Link clicks,Campaign ID',
+        '2026-12-05,Sale Booking,facebook,100.00,1000,10,120215550000010001',
+        '2026-12-05,Sale Booking,audience_network,40.00,400,4,120215550000010001',
+      ].join('\n')
+    ).rows;
+    const plain = parseSpendCsv(
+      ['Day,Campaign name,Amount spent (USD),Impressions,Link clicks,Campaign ID', '2026-12-05,Sale Booking,140.00,1400,14,120215550000010001'].join('\n')
+    ).rows;
+    for (const order of [[split, plain], [plain, split]]) {
+      await db.q`delete from ad_spend`;
+      for (const rows of order) expect(await upsertSpend(db.q, rows)).toEqual({ written: 1, replaced: 0, held: [] });
+      expect(await inTable('2026-12-01', '2026-12-31')).toEqual([['2026-12-05', 'meta', '120215550000010001', 14000]]);
+    }
+  });
+
+  test('a file that holds a campaign with an id and one of the same name without is saved as it stands, every time', async () => {
+    await db.q`delete from ad_spend`;
+    const day = '2026-12-05';
+    const withId: SpendRow = { day, platform: 'meta', campaign_key: '120215550000010001', campaign: 'Sale Booking', cost_cents: 100, clicks: null, impressions: null };
+    const noId: SpendRow = { day, platform: 'meta', campaign_key: 'sale booking', campaign: 'Sale Booking', cost_cents: 50, clicks: null, impressions: null };
+    // Enough other rows to put the two in different parts of a large import, in both orders.
+    const filler = (n: number): SpendRow[] =>
+      Array.from({ length: n }, (_, i) => ({
+        day: new Date(Date.UTC(2021, 0, 1 + i)).toISOString().slice(0, 10),
+        platform: 'meta',
+        campaign_key: '120215550000010009',
+        campaign: 'Filler',
+        cost_cents: 1,
+        clicks: null,
+        impressions: null,
+      }));
+    const both: Array<[string, string, string, number]> = [
+      [day, 'meta', '120215550000010001', 100],
+      [day, 'meta', 'sale booking', 50],
+    ];
+    for (const rows of [[withId, noId], [noId, ...filler(1000), withId], [withId, ...filler(1000), noId]]) {
+      // Twice: the second run must not let one push the other out either.
+      for (let run = 0; run < 2; run++) {
+        expect(await upsertSpend(db.q, rows), `${rows.length} rows, run ${run}`).toEqual({ written: rows.length, replaced: 0, held: [] });
+        expect(await inTable(day, day), `${rows.length} rows, run ${run}`).toEqual(both);
+      }
+    }
+    await db.q`delete from ad_spend`;
+  });
 });
 
 // ── The addresses, on the test server ───────────────────────────────────────
@@ -1271,13 +1620,48 @@ test.describe('the QR code file', () => {
 
 const SEVERE = new Set(['critical', 'serious']);
 
-/** The accessibility scan of tests/a11y.spec.ts, for a page that is already open. */
-async function expectNoSevereViolations(page: Page): Promise<void> {
-  const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
-  const severe = results.violations.filter((v) => SEVERE.has(v.impact ?? ''));
-  const report = severe.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.slice(0, 5).map((n) => n.html) }));
-  expect(severe, JSON.stringify(report, null, 2)).toEqual([]);
+const LINKS_TITLE = 'Links and QR · Admin · Busby';
+const SPEND_TITLE = 'Ad spend · Admin · Busby';
+
+/**
+ * The accessibility scan of tests/a11y.spec.ts, for a page that is already open.
+ *
+ * After a button that runs on the server, the page is drawn again, and for a
+ * fraction of a second its <title> is taken out and put back. A scan that lands
+ * in that gap reports a page without a title, which no visitor ever sees. So
+ * the scan waits for the title, and when "no title" is the only thing it found
+ * it looks again. Anything else it finds fails at once, and a title that stays
+ * away fails too.
+ */
+async function expectNoSevereViolations(page: Page, title: string): Promise<void> {
+  for (let attempt = 1; ; attempt++) {
+    await expect(page).toHaveTitle(title);
+    const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
+    const severe = results.violations.filter((v) => SEVERE.has(v.impact ?? ''));
+    const titleBlinked = severe.length > 0 && severe.every((v) => v.id === 'document-title');
+    if (titleBlinked && attempt < 5) continue;
+    const report = severe.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.slice(0, 5).map((n) => n.html) }));
+    expect(severe, JSON.stringify(report, null, 2)).toEqual([]);
+    return;
+  }
 }
+
+/**
+ * Press a button that runs on the server, and come back once the server's whole
+ * answer has arrived. What the page shows next is then the answer, not the
+ * moment before it.
+ */
+async function pressAndWait(page: Page, button: Locator): Promise<void> {
+  const answer = page.waitForResponse((r) => r.request().method() === 'POST' && r.request().headers()['next-action'] !== undefined);
+  await button.click();
+  await (await answer).finished();
+}
+
+/** How far the page reaches past the right edge of the screen, in pixels. Zero on a page that fits. */
+const sidewaysOverflow = (page: Page) =>
+  page.evaluate(() => document.documentElement.scrollWidth - document.documentElement.clientWidth);
+
+const PHONE = { width: 390, height: 844 };
 
 const NOT_LIVE = 'Not saved: this is not the live site';
 const PASTE_BOX = 'Paste a Google Ads or Meta export, by day';
@@ -1324,7 +1708,25 @@ test.describe('the Links and QR page', () => {
     await expect(rows.nth(4)).toContainText('Archived Oct 31, 2026');
     await expect(rows.nth(4).getByRole('button', { name: 'Restore short link fall-open-house' })).toBeVisible();
 
-    await expectNoSevereViolations(page);
+    // Each link has two things to copy: the short link, and the long address with its tags for an ad.
+    await expect(table.getByRole('button', { name: /^Copy short link / })).toHaveCount(5);
+    await expect(table.getByRole('button', { name: /^Copy link with tags / })).toHaveCount(5);
+    await expect(first.getByRole('button', { name: 'Copy link with tags winter-sale' })).toHaveText('Copy link with tags winter-sale');
+
+    await expectNoSevereViolations(page, LINKS_TITLE);
+  });
+
+  test('on a phone the page is no wider than the screen; the table scrolls inside its own box', async ({ page }) => {
+    await page.setViewportSize(PHONE);
+    for (const address of ['/admin/marketing/links?demo=1', '/admin/marketing/links', '/admin/marketing/links?done=archived&demo=1']) {
+      await page.goto(address);
+      await expect(page.getByRole('heading', { level: 1, name: 'Links and QR' })).toBeVisible();
+      expect(await sidewaysOverflow(page), address).toBe(0);
+    }
+    // The wide table is still all there, reached by scrolling its own box.
+    const table = page.getByRole('region', { name: 'Links table' });
+    expect(await table.evaluate((box) => box.scrollWidth > box.clientWidth)).toBe(true);
+    await expectNoSevereViolations(page, LINKS_TITLE);
   });
 
   test('sample data only when asked for', async ({ page }) => {
@@ -1341,7 +1743,7 @@ test.describe('the Links and QR page', () => {
     await expect(page.getByText('The links could not be loaded. Try again in a minute.')).toBeVisible();
     await expect(page.getByRole('heading', { name: 'Links (not loaded)' })).toBeVisible();
     await expect(page.getByRole('button', { name: 'Make short link and QR code' })).toBeEnabled();
-    await expectNoSevereViolations(page);
+    await expectNoSevereViolations(page, LINKS_TITLE);
   });
 
   test('the form shows the finished link and its channel as it is filled in, without asking the server', async ({ page }) => {
@@ -1363,7 +1765,7 @@ test.describe('the Links and QR page', () => {
     const countsAs = page.getByTestId('counts-as');
     await expect(tagged).toHaveText('Shown once the page is filled in');
     await expect(countsAs).toHaveText('Shown once source and medium are chosen');
-    await expect(page.getByRole('button', { name: 'Copy link with tags' })).toBeDisabled();
+    await expect(page.getByRole('button', { name: 'Copy link with tags', exact: true })).toBeDisabled();
 
     await page.getByLabel('Page on this site').fill('/sale-booking');
     await expect(tagged).toHaveText(`${SITE}/sale-booking`);
@@ -1396,7 +1798,7 @@ test.describe('the Links and QR page', () => {
       await expect(tagged, elsewhere).toHaveText('Shown once the page is filled in');
     }
     await expect(page.getByText('Staff pages and short links cannot be used')).toBeVisible();
-    await expectNoSevereViolations(page);
+    await expectNoSevereViolations(page, LINKS_TITLE);
 
     expect(asked).toEqual([]);
   });
@@ -1409,7 +1811,7 @@ test.describe('the Links and QR page', () => {
     await page.getByLabel('Medium', { exact: true }).selectOption('qr');
     await page.getByLabel('Campaign').fill('bed-tags');
     await page.getByLabel('Short name (optional)').fill('Bed Tags');
-    await page.getByRole('button', { name: 'Make short link and QR code' }).click();
+    await pressAndWait(page, page.getByRole('button', { name: 'Make short link and QR code' }));
     await expect(page.getByRole('status').filter({ hasText: NOT_LIVE })).toBeVisible();
     // What was typed and chosen is still there, to try again or change.
     await expect(page.getByLabel('Page on this site')).toHaveValue('/sale-booking');
@@ -1420,7 +1822,7 @@ test.describe('the Links and QR page', () => {
     await expect(page.getByTestId('tagged-link')).toHaveText(
       `${SITE}/sale-booking?utm_source=showroom&utm_medium=qr&utm_campaign=bed-tags`
     );
-    await expectNoSevereViolations(page);
+    await expectNoSevereViolations(page, LINKS_TITLE);
   });
 
   test('the server checks the form again, whatever the browser let through', async ({ page }) => {
@@ -1431,11 +1833,11 @@ test.describe('the Links and QR page', () => {
     await page.getByLabel('Medium', { exact: true }).selectOption('cpc');
     await page.getByLabel('Campaign').fill('winter');
     await page.getByLabel('Short name (optional)').fill('x!');
-    await page.getByRole('button', { name: 'Make short link and QR code' }).click();
+    await pressAndWait(page, page.getByRole('button', { name: 'Make short link and QR code' }));
     await expect(page.getByRole('alert').filter({ hasText: 'Not saved: check the marked field' })).toBeVisible();
     await expect(page.getByLabel('Short name (optional)')).toHaveAttribute('aria-invalid', 'true');
     await expect(page.getByText('3 to 40 letters, digits or hyphens')).toBeVisible();
-    await expectNoSevereViolations(page);
+    await expectNoSevereViolations(page, LINKS_TITLE);
   });
 
   test('a copy button puts the link on the clipboard and says so', async ({ page, context }) => {
@@ -1447,6 +1849,13 @@ test.describe('the Links and QR page', () => {
     await expect(page.getByRole('button', { name: 'Copied short link winter-sale' })).toBeVisible();
     await expect(page.getByRole('status').filter({ hasText: 'Copied to the clipboard' })).toHaveCount(1);
     expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(`${SITE}/go/winter-sale`);
+
+    // The long address with its tags, for an ad that should lead straight to the page.
+    await page.getByRole('button', { name: 'Copy link with tags winter-sale' }).click();
+    await expect(page.getByRole('button', { name: 'Copied link with tags winter-sale' })).toBeVisible();
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(
+      `${SITE}/sale-booking?utm_source=busby&utm_medium=direct_mail&utm_campaign=winter-sale-2026&utm_content=postcard-a`
+    );
   });
 
   test('archive answers "not saved" off the live site, and sample mode stays on', async ({ page }) => {
@@ -1457,6 +1866,18 @@ test.describe('the Links and QR page', () => {
     await expect(page).toHaveURL(/\/admin\/marketing\/links\?done=not_live&demo=1$/);
     await expect(page.getByText('Sample data', { exact: true })).toBeVisible();
     await expect(page.getByRole('region', { name: 'Links table' }).locator('tbody tr')).toHaveCount(5);
+  });
+
+  test('the word after a button press is one the page knows, or nothing is shown', async ({ page }) => {
+    const box = page.locator('p[role="status"], p[role="alert"]');
+    await page.goto('/admin/marketing/links?done=archived');
+    await expect(box).toHaveText('Link archived. It now leads to the home page.');
+    // Words every object answers to, and plain nonsense: no box at all, not an empty one.
+    for (const word of ['constructor', '__proto__', 'toString', 'hasOwnProperty', 'nonsense', '']) {
+      await page.goto(`/admin/marketing/links?done=${word}`);
+      await expect(page.getByRole('heading', { level: 1, name: 'Links and QR' })).toBeVisible();
+      await expect(box, word).toHaveCount(0);
+    }
   });
 
   test('the page reports nothing to Google or Meta', async ({ page }) => {
@@ -1502,7 +1923,7 @@ test.describe('the Ad spend page', () => {
     await expect(unmatched.locator('tbody tr').nth(0)).toContainText('$482.10');
     await expect(unmatched.locator('tbody tr').nth(1)).toContainText('Dec 1, 2026');
 
-    await expectNoSevereViolations(page);
+    await expectNoSevereViolations(page, SPEND_TITLE);
   });
 
   test('sample data only when asked for', async ({ page }) => {
@@ -1518,14 +1939,14 @@ test.describe('the Ad spend page', () => {
     await expect(page.getByText('Spend could not be loaded. Try again in a minute.')).toBeVisible();
     await expect(page.getByText('This could not be loaded. Try again in a minute.')).toBeVisible();
     await expect(page.getByRole('button', { name: 'Import' })).toBeEnabled();
-    await expectNoSevereViolations(page);
+    await expectNoSevereViolations(page, SPEND_TITLE);
   });
 
   test('a pasted Google Ads export: what was read, what was skipped and why, and the days covered', async ({ page }) => {
     await page.goto('/admin/marketing/spend');
     await hydrated(page);
     await page.getByLabel(PASTE_BOX).fill(GOOGLE_EXPORT);
-    await page.getByRole('button', { name: 'Import' }).click();
+    await pressAndWait(page, page.getByRole('button', { name: 'Import' }));
 
     const report = page.getByTestId('import-report');
     // The file is read and reported on; saving is for the live site.
@@ -1540,7 +1961,52 @@ test.describe('the Ad spend page', () => {
     await expect(skipped).toHaveCount(2);
     await expect(skipped.nth(0)).toHaveText('Total line29, 10');
     await expect(skipped.nth(1)).toHaveText('No cost18');
-    await expectNoSevereViolations(page);
+    await expectNoSevereViolations(page, SPEND_TITLE);
+  });
+
+  test('a list typed by hand: a split amount, a missing platform and a rounded id are each named', async ({ page }) => {
+    await page.goto('/admin/marketing/spend');
+    await hydrated(page);
+    await page.getByLabel(PASTE_BOX).fill(
+      [
+        'date,platform,campaign,campaign id,cost',
+        '2026-12-01,mailer,Winter Mailer,,12,000',
+        '2026-12-01,,Winter Sale,,10',
+        '2026-12-02,facebook,Sale Booking,1.20216E+17,35.20',
+        '2026-12-02,facebook,Holiday Reels,1.20216E+17,10.00',
+        '2026-12-03,mailer,Winter Mailer,,"12,000"',
+      ].join('\n')
+    );
+    await pressAndWait(page, page.getByRole('button', { name: 'Import' }));
+
+    const report = page.getByTestId('import-report');
+    await expect(report.getByRole('status')).toHaveText(NOT_LIVE);
+    await expect(report.locator('dl > div').nth(0)).toHaveText('Rows read3');
+    await expect(report.locator('dl > div').nth(1)).toHaveText('Rows skipped2');
+    // The $12,000 mailer typed without quotes is refused with the way to fix it, never saved as $12.
+    const skipped = report.getByRole('table', { name: 'Skipped rows, by reason' }).locator('tbody tr');
+    await expect(skipped).toHaveText([
+      'Too many columns: put quotes around a value with a comma12',
+      'No platform: name it in a platform column13',
+    ]);
+    const noted = report.getByRole('table', { name: 'Rows read with a change, by reason' }).locator('tbody tr');
+    await expect(noted).toHaveText(['Campaign id damaged by a spreadsheet: matched by campaign name instead24, 5']);
+    await expectNoSevereViolations(page, SPEND_TITLE);
+  });
+
+  test('on a phone the page is no wider than the screen, with an import report on it too', async ({ page }) => {
+    await page.setViewportSize(PHONE);
+    for (const address of ['/admin/marketing/spend?demo=1', '/admin/marketing/spend']) {
+      await page.goto(address);
+      await expect(page.getByRole('heading', { level: 1, name: 'Ad spend' })).toBeVisible();
+      expect(await sidewaysOverflow(page), address).toBe(0);
+    }
+    await hydrated(page);
+    await page.getByLabel(PASTE_BOX).fill(GOOGLE_EXPORT);
+    await pressAndWait(page, page.getByRole('button', { name: 'Import' }));
+    await expect(page.getByTestId('import-report').locator('tbody tr')).toHaveCount(2);
+    expect(await sidewaysOverflow(page)).toBe(0);
+    await expectNoSevereViolations(page, SPEND_TITLE);
   });
 
   test('an uploaded Meta export is read the same way, and a chosen file wins over pasted text', async ({ page }) => {
@@ -1552,7 +2018,7 @@ test.describe('the Ad spend page', () => {
       mimeType: 'text/csv',
       buffer: Buffer.from('\ufeff' + META_EXPORT, 'utf8'),
     });
-    await page.getByRole('button', { name: 'Import' }).click();
+    await pressAndWait(page, page.getByRole('button', { name: 'Import' }));
 
     const report = page.getByTestId('import-report');
     await expect(report.getByRole('status')).toHaveText(NOT_LIVE);
@@ -1565,21 +2031,22 @@ test.describe('the Ad spend page', () => {
   test('text that is not a spend file, and an empty form, each get a plain answer', async ({ page }) => {
     await page.goto('/admin/marketing/spend');
     await hydrated(page);
-    await page.getByRole('button', { name: 'Import' }).click();
+    const importButton = page.getByRole('button', { name: 'Import' });
+    await pressAndWait(page, importButton);
     await expect(page.getByTestId('import-report').getByRole('alert')).toHaveText('Nothing to import: paste a file or choose one');
 
     await page.getByLabel(PASTE_BOX).fill('<script>alert(1)</script>\nhello,world');
-    await page.getByRole('button', { name: 'Import' }).click();
+    await pressAndWait(page, importButton);
     await expect(page.getByTestId('import-report').getByRole('alert')).toHaveText(
       'No heading line found. It needs a date, a campaign and a cost column.'
     );
     await expect(page.getByTestId('import-report').locator('dl')).toHaveCount(0);
 
     await page.getByLabel(PASTE_BOX).fill('date,platform,campaign,cost\nTotal,,,5\n');
-    await page.getByRole('button', { name: 'Import' }).click();
+    await pressAndWait(page, importButton);
     await expect(page.getByTestId('import-report').getByRole('alert')).toHaveText('No rows to import');
     await expect(page.getByTestId('import-report').locator('dl > div').nth(3)).toHaveText('FileSimple list');
-    await expectNoSevereViolations(page);
+    await expectNoSevereViolations(page, SPEND_TITLE);
   });
 
   test('a file over the size limit is stopped in the browser, with the reason', async ({ page }) => {

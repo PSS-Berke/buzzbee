@@ -18,36 +18,147 @@ import { REPORT_TZ } from './tracking-config';
 /** How many rows go to the database in one statement. Keeps each request small. */
 const BATCH = 1000;
 
+/** A row that was not saved, by what names it in the table. */
+export interface SpendHeldRow {
+  /** YYYY-MM-DD. */
+  day: string;
+  platform: string;
+  campaign_key: string;
+}
+
+/** How saving spend rows went. */
+export interface SpendSaveResult {
+  /** Rows written: new ones, and ones that replaced what was there. */
+  written: number;
+  /** Rows saved earlier under a campaign's name that gave way to the same campaign under its id. */
+  replaced: number;
+  /**
+   * Rows left out: they name their campaign by name only, and their day already
+   * holds that campaign saved under its id. Saving them would count the day twice.
+   */
+  held: SpendHeldRow[];
+}
+
+/** One row on its way to the database, with what `upsertSpend` worked out about it. */
+interface SpendRowOut extends SpendRow {
+  /** For a row keyed by its campaign id: the key the same campaign has in a file without ids. Null: remove nothing. */
+  name_key: string | null;
+  /** For a row keyed by its campaign name: leave it out when the day already holds the campaign under an id. */
+  hold: boolean;
+}
+
+/** The same day, platform and campaign key. */
+const sameSpot = (row: { day: string; platform: string }, key: string) => `${row.day}\u0001${row.platform}\u0001${key}`;
+
 /**
- * Save spend rows. A row for a day, platform and campaign that is already there
- * is replaced, never added to, so importing the same file twice (or a corrected
- * one) leaves each day's cost counted once. Returns how many rows were written.
+ * Save spend rows. Importing the same days again, from the same file, a
+ * corrected one, or the same export laid out differently, leaves each day's
+ * cost counted once:
+ *
+ * - A row for a day, platform and campaign that is already there is replaced,
+ *   never added to.
+ * - The same campaign can arrive under two keys. An export with the "Campaign
+ *   ID" column files it under the id, one without files it under the name. So
+ *   a row that carries an id and a name first removes that day's row filed
+ *   under the name (`replaced`).
+ * - The other way round, a row with a name only is left out when its day
+ *   already holds a campaign of that name filed under an id (`held`). The id
+ *   is the better key: it still matches after the campaign is renamed.
+ *
+ * What this cannot see: a campaign that was renamed between a file without
+ * ids and a file with them. Exports with the "Campaign ID" column never have
+ * that problem.
  *
  * The rows must not hold the same day, platform and campaign twice
  * (`parseSpendCsv` adds those up beforehand); the database refuses that.
  */
-export async function upsertSpend(q: Q, rows: readonly SpendRow[]): Promise<number> {
-  let written = 0;
-  for (let i = 0; i < rows.length; i += BATCH) {
-    const batch = rows.slice(i, i + BATCH);
+export async function upsertSpend(q: Q, rows: readonly SpendRow[]): Promise<SpendSaveResult> {
+  // Which rows are filed under an id, which under the name. `parseSpendCsv`
+  // makes the key from the id when there is one, else from the name in lower
+  // case, so a key that is not the name in lower case is an id.
+  const nameOf = (row: SpendRow) => (row.campaign === null ? null : row.campaign.toLowerCase());
+  const byName = new Set<string>();
+  const byId = new Set<string>();
+  for (const row of rows) {
+    const name = nameOf(row);
+    if (name === null) continue;
+    (name === row.campaign_key ? byName : byId).add(sameSpot(row, name));
+  }
+  // A file can hold both kinds for one name on one day (two campaigns that
+  // share a name, one without an id). Then both are what the file says, and
+  // neither pushes the other out, on this import or the next.
+  const out: SpendRowOut[] = rows.map((row) => {
+    const name = nameOf(row);
+    const mixed = name !== null && byName.has(sameSpot(row, name)) && byId.has(sameSpot(row, name));
+    const keyedById = name !== null && name !== row.campaign_key;
+    return {
+      ...row,
+      name_key: keyedById && !mixed ? name : null,
+      hold: name !== null && !keyedById && !mixed,
+    };
+  });
+
+  const result: SpendSaveResult = { written: 0, replaced: 0, held: [] };
+  for (let i = 0; i < out.length; i += BATCH) {
+    const batch = out.slice(i, i + BATCH);
     // The rows travel as one value and are unpacked by the database, so the
-    // statement is the same whether there is one row or a thousand.
-    const done = await q<{ n: number }>`
-      with done as (
-        insert into ad_spend (day, platform, campaign_key, campaign, cost_cents, clicks, impressions)
-        select r.day, r.platform, r.campaign_key, r.campaign, r.cost_cents, r.clicks, r.impressions
+    // statement is the same whether there is one row or a thousand. One
+    // statement also means the old row goes and the new one comes together or
+    // not at all.
+    const done = await q<{ written: number; replaced: number; held: SpendHeldRow[] | string }>`
+      with incoming as (
+        select r.day, r.platform, r.campaign_key, r.campaign, r.cost_cents, r.clicks, r.impressions, r.name_key, r.hold
           from jsonb_to_recordset(${JSON.stringify(batch)}::jsonb)
-               as r(day date, platform text, campaign_key text, campaign text, cost_cents int, clicks int, impressions int)
+               as r(day date, platform text, campaign_key text, campaign text, cost_cents int, clicks int,
+                    impressions int, name_key text, hold boolean)
+      ), held as (
+        select i.day, i.platform, i.campaign_key
+          from incoming i
+         where i.hold
+           and exists (
+             select 1 from ad_spend a
+              where a.day = i.day and a.platform = i.platform
+                and a.campaign_key <> i.campaign_key
+                and lower(a.campaign) in (i.campaign_key, lower(i.campaign))
+           )
+      ), gone as (
+        delete from ad_spend a
+         using incoming i
+         where a.day = i.day and a.platform = i.platform
+           and i.name_key is not null and a.campaign_key = i.name_key
+           and not exists (
+             select 1 from incoming k
+              where k.day = a.day and k.platform = a.platform and k.campaign_key = a.campaign_key
+           )
+        returning 1
+      ), done as (
+        insert into ad_spend (day, platform, campaign_key, campaign, cost_cents, clicks, impressions)
+        select i.day, i.platform, i.campaign_key, i.campaign, i.cost_cents, i.clicks, i.impressions
+          from incoming i
+         where not exists (
+           select 1 from held h
+            where h.day = i.day and h.platform = i.platform and h.campaign_key = i.campaign_key
+         )
         on conflict (day, platform, campaign_key) do update
           set campaign = excluded.campaign, cost_cents = excluded.cost_cents,
               clicks = excluded.clicks, impressions = excluded.impressions
         returning 1
       )
-      select count(*)::int as n from done
+      select (select count(*)::int from done) as written,
+             (select count(*)::int from gone) as replaced,
+             (select coalesce(jsonb_agg(jsonb_build_object(
+                       'day', to_char(h.day, 'YYYY-MM-DD'), 'platform', h.platform, 'campaign_key', h.campaign_key)
+                       order by h.day, h.platform, h.campaign_key), '[]'::jsonb)
+                from held h) as held
     `;
-    written += Number(done[0]?.n ?? 0);
+    const answer = done[0];
+    result.written += Number(answer?.written ?? 0);
+    result.replaced += Number(answer?.replaced ?? 0);
+    // The driver hands jsonb over already read. Text is read here, in case another driver does not.
+    const held = typeof answer?.held === 'string' ? (JSON.parse(answer.held) as SpendHeldRow[]) : (answer?.held ?? []);
+    result.held.push(...held);
   }
-  return written;
+  return result;
 }
 
 /** Every spend row from `from` to `to` (YYYY-MM-DD, both included), newest day first. */

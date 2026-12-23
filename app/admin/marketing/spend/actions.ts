@@ -6,9 +6,9 @@ import {
   SPEND_MAX_CHARS,
   SPEND_MAX_ROWS,
   decodeCsvBytes,
-  groupSkips,
   parseSpendCsv,
-  spendPeriod,
+  savedSpendReport,
+  spendReport,
   type SpendImportState,
 } from '@/lib/link-shapes';
 import { saveSpend } from '@/lib/spend';
@@ -21,6 +21,11 @@ import { saveSpend } from '@/lib/spend';
 // The answer goes back to the form, which shows how many rows were read and
 // saved, which were skipped and why, and the days covered. Off the live site
 // the file is still read and reported on, and nothing is saved.
+//
+// Some rows are only found out when saving: a row that names its campaign by
+// name, on a day that already holds the same campaign under its id, is left
+// out so the day is not counted twice. Those rows join the skipped ones in the
+// report (lib/link-shapes.ts `savedSpendReport`).
 
 const PATH = '/admin/marketing/spend';
 
@@ -31,6 +36,7 @@ const nothing = (status: NonNullable<SpendImportState>['status']): SpendImportSt
   written: null,
   period: null,
   skipped: [],
+  noted: [],
 });
 
 export async function importSpendAction(_before: SpendImportState, form: FormData): Promise<SpendImportState> {
@@ -54,13 +60,7 @@ export async function importSpendAction(_before: SpendImportState, form: FormDat
   if (!text.trim()) return nothing('nothing');
 
   const parsed = parseSpendCsv(text);
-  const report = {
-    shape: parsed.shape,
-    read: parsed.rows.length,
-    written: null,
-    period: spendPeriod(parsed.rows),
-    skipped: groupSkips(parsed.skipped),
-  };
+  const report = spendReport(parsed);
   if (!parsed.shape) return { ...report, status: 'no_heading' };
   if (!parsed.rows.length) return { ...report, status: 'no_rows' };
   if (parsed.rows.length > SPEND_MAX_ROWS) return { ...report, status: 'too_many' };
@@ -68,5 +68,5 @@ export async function importSpendAction(_before: SpendImportState, form: FormDat
   const saved = await saveSpend(parsed.rows);
   if (saved.status !== 'saved') return { ...report, status: saved.status };
   revalidatePath(PATH);
-  return { ...report, status: 'saved', written: saved.written };
+  return savedSpendReport(parsed, saved);
 }

@@ -29,12 +29,15 @@ function copyTheOldWay(text: string): boolean {
 export default function CopyButton({
   text,
   what,
+  shown,
   disabled = false,
 }: {
   /** What lands on the clipboard. */
   text: string;
   /** Read out after "Copy", so two buttons on one page can be told apart: "short link winter-sale". */
   what: string;
+  /** Words shown after "Copy", for a place with two copy buttons side by side: "link with tags". Read out before `what`. */
+  shown?: string;
   disabled?: boolean;
 }) {
   const [state, setState] = useState<'idle' | 'copied' | 'failed'>('idle');
@@ -70,7 +73,7 @@ export default function CopyButton({
         className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white border border-gray-200 text-navy rounded-full text-xs font-medium hover:bg-gray-50 disabled:opacity-50 disabled:cursor-not-allowed whitespace-nowrap"
       >
         {state === 'copied' ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-        <span>{word}</span>
+        <span>{shown ? `${word} ${shown}` : word}</span>
         <span className="sr-only"> {what}</span>
       </button>
       {/* Outside the button, so the announcement is not read as part of its name. */}

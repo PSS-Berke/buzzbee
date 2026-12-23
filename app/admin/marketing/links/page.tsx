@@ -1,7 +1,7 @@
 import { Archive, Download, RotateCcw } from 'lucide-react';
 import type { ShortLinkWithClicks } from '@/lib/link-queries';
 import { SAMPLE_LINKS, sampleMode } from '@/lib/link-samples';
-import { QR_MARGIN, linkChannel, shortUrl, validateDestination } from '@/lib/link-shapes';
+import { QR_MARGIN, buildTaggedUrl, linkChannel, shortUrl, siteOrigin, validateDestination } from '@/lib/link-shapes';
 import { listLinks } from '@/lib/links';
 import { qrFor } from '@/lib/qr';
 import { REPORT_TZ } from '@/lib/tracking-config';
@@ -75,6 +75,8 @@ function LinkRow({ link, demo }: { link: ShortLinkWithClicks; demo: boolean }) {
   const name = link.label || link.utm_campaign || link.slug;
   // A row saved by anything but this page could point somewhere it must not. Such a link leads home; say so.
   const pointsHome = !validateDestination(link.path).ok;
+  // The long address, for an ad: it leads straight to the page, with no stop at the short link on the way.
+  const tagged = pointsHome ? '' : `${siteOrigin()}${buildTaggedUrl(link)}`;
   return (
     <tr className={`border-b border-gray-100 last:border-0 align-top ${archived ? 'bg-gray-50' : ''}`}>
       <td className="px-4 py-3 max-w-xs">
@@ -85,7 +87,13 @@ function LinkRow({ link, demo }: { link: ShortLinkWithClicks; demo: boolean }) {
             .filter(Boolean)
             .join(' / ')}
         </div>
-        {pointsHome && <div className="text-xs text-red-700 mt-0.5">Page not allowed: leads to the home page</div>}
+        {pointsHome ? (
+          <div className="text-xs text-red-700 mt-0.5">Page not allowed: leads to the home page</div>
+        ) : (
+          <div className="mt-2">
+            <CopyButton text={tagged} shown="link with tags" what={link.slug} />
+          </div>
+        )}
       </td>
       <td className="px-4 py-3 text-gray-600">
         <div className="font-medium text-navy whitespace-nowrap">{channel.group}</div>
@@ -141,7 +149,8 @@ export default async function MarketingLinksPage({
 }) {
   const params = await searchParams;
   const demo = sampleMode(params.demo);
-  const done = typeof params.done === 'string' ? DONE[params.done] : undefined;
+  // Only a word this page knows. Looked up plainly, "constructor" would find something every object has.
+  const done = typeof params.done === 'string' && Object.hasOwn(DONE, params.done) ? DONE[params.done] : undefined;
   const links = demo ? SAMPLE_LINKS : await listLinks();
 
   return (
@@ -169,11 +178,13 @@ export default async function MarketingLinksPage({
           <h2 className="text-xl font-serif text-navy mb-3">
             Links <span className="text-gray-600 text-base">({links ? links.length : 'not loaded'})</span>
           </h2>
+          {/* "relative" keeps the texts for screen readers inside this scrolling box. Without it they
+              sit where the wide table would end and stretch the whole page sideways on a phone. */}
           <div
             tabIndex={0}
             role="region"
             aria-label="Links table"
-            className="bg-white rounded-xl border border-gray-200 overflow-x-auto"
+            className="relative bg-white rounded-xl border border-gray-200 overflow-x-auto"
           >
             <table className="w-full text-sm">
               <thead className="bg-gray-50 border-b border-gray-200 text-left">

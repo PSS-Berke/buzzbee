@@ -136,11 +136,12 @@ export default async function MarketingSpendPage({
 
         <section className="mb-12">
           <h2 className="text-xl font-serif text-navy mb-3">Spend by month, last {MONTHS_SHOWN} months</h2>
+          {/* "relative" keeps the texts for screen readers inside this scrolling box, so they cannot widen the page. */}
           <div
             tabIndex={0}
             role="region"
             aria-label="Spend by month table"
-            className="bg-white rounded-xl border border-gray-200 overflow-x-auto"
+            className="relative bg-white rounded-xl border border-gray-200 overflow-x-auto"
           >
             <table className="w-full text-sm">
               <thead className="bg-gray-50 border-b border-gray-200 text-left">
@@ -191,7 +192,7 @@ export default async function MarketingSpendPage({
             tabIndex={0}
             role="region"
             aria-label="Campaigns with spend and no booking, order or signup table"
-            className="bg-white rounded-xl border border-gray-200 overflow-x-auto"
+            className="relative bg-white rounded-xl border border-gray-200 overflow-x-auto"
           >
             <table className="w-full text-sm">
               <thead className="bg-gray-50 border-b border-gray-200 text-left">

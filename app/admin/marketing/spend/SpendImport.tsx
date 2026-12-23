@@ -5,14 +5,17 @@ import { Upload } from 'lucide-react';
 import {
   SPEND_MAX_CHARS,
   SPEND_MAX_ROWS,
+  type SpendGroup,
   type SpendImportState,
+  type SpendNoteReason,
   type SpendShape,
   type SpendSkipReason,
 } from '@/lib/link-shapes';
 
 // The import form of the "Ad spend" page: paste a spend file or choose one,
 // press Import, and see what happened to every line of it: how many rows were
-// read and saved, which were skipped and why, and the days covered.
+// read and saved, which were skipped and why, which were read differently from
+// how they were written, and the days covered.
 
 const SHAPES: Record<SpendShape, string> = {
   simple: 'Simple list',
@@ -23,12 +26,18 @@ const SHAPES: Record<SpendShape, string> = {
 const REASONS: Record<SpendSkipReason, string> = {
   total: 'Total line',
   no_date: 'No date',
-  no_platform: 'No platform',
+  no_platform: 'No platform: name it in a platform column',
   no_campaign: 'No campaign',
   no_cost: 'No cost',
   several_days: 'Covers several days: export it by day',
   currency: 'Not in US dollars',
   repeat: 'Same line twice',
+  too_many_columns: 'Too many columns: put quotes around a value with a comma',
+  has_ids: 'Already imported with campaign ids: export with the Campaign ID column',
+};
+
+const NOTES: Record<SpendNoteReason, string> = {
+  rounded_id: 'Campaign id damaged by a spreadsheet: matched by campaign name instead',
 };
 
 const MAX_KB = Math.floor(SPEND_MAX_CHARS / 1000);
@@ -110,32 +119,50 @@ function ImportReport({ state }: { state: NonNullable<SpendImportState> }) {
           </div>
         </dl>
       )}
-      {state.skipped.length > 0 && (
-        <div className="mt-3 bg-white border border-gray-200 rounded-lg overflow-hidden">
-          <table className="w-full text-sm">
-            <caption className="sr-only">Skipped rows, by reason</caption>
-            <thead className="bg-gray-50 border-b border-gray-200 text-left">
-              <tr>
-                <th scope="col" className="px-4 py-2 font-semibold text-navy">Skipped because</th>
-                <th scope="col" className="px-4 py-2 font-semibold text-navy text-right">Rows</th>
-                <th scope="col" className="px-4 py-2 font-semibold text-navy">Lines</th>
-              </tr>
-            </thead>
-            <tbody>
-              {state.skipped.map((group) => (
-                <tr key={group.reason} className="border-b border-gray-100 last:border-0">
-                  <td className="px-4 py-2 text-navy">{REASONS[group.reason]}</td>
-                  <td className="px-4 py-2 text-gray-600 text-right">{group.count.toLocaleString('en-US')}</td>
-                  <td className="px-4 py-2 text-gray-600">
-                    {group.lines.join(', ')}
-                    {group.count > group.lines.length ? ' and more' : ''}
-                  </td>
-                </tr>
-              ))}
-            </tbody>
-          </table>
-        </div>
-      )}
+      <ReasonTable caption="Skipped rows, by reason" heading="Skipped because" groups={state.skipped} labels={REASONS} />
+      <ReasonTable caption="Rows read with a change, by reason" heading="Read with a change" groups={state.noted} labels={NOTES} />
+    </div>
+  );
+}
+
+/** Rows of the import gathered by what happened to them, with the lines to find them by. */
+function ReasonTable<Reason extends string>({
+  caption,
+  heading,
+  groups,
+  labels,
+}: {
+  caption: string;
+  heading: string;
+  groups: SpendGroup<Reason>[];
+  labels: Record<Reason, string>;
+}) {
+  if (!groups.length) return null;
+  return (
+    // "relative" keeps the hidden caption inside this box. Without it the caption can widen the whole page.
+    <div className="relative mt-3 bg-white border border-gray-200 rounded-lg overflow-hidden">
+      <table className="w-full text-sm">
+        <caption className="sr-only">{caption}</caption>
+        <thead className="bg-gray-50 border-b border-gray-200 text-left">
+          <tr>
+            <th scope="col" className="px-4 py-2 font-semibold text-navy">{heading}</th>
+            <th scope="col" className="px-4 py-2 font-semibold text-navy text-right">Rows</th>
+            <th scope="col" className="px-4 py-2 font-semibold text-navy">Lines</th>
+          </tr>
+        </thead>
+        <tbody>
+          {groups.map((group) => (
+            <tr key={group.reason} className="border-b border-gray-100 last:border-0">
+              <td className="px-4 py-2 text-navy">{labels[group.reason]}</td>
+              <td className="px-4 py-2 text-gray-600 text-right">{group.count.toLocaleString('en-US')}</td>
+              <td className="px-4 py-2 text-gray-600">
+                {group.lines.join(', ')}
+                {group.count > group.lines.length ? ' and more' : ''}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

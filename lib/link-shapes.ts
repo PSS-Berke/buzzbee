@@ -394,6 +394,9 @@ export function reportDay(at: Date = new Date()): string {
  * only these are counted. Not counted:
  * - anything off the live site (previews, local runs, the vercel.app address)
  * - robots, and requests that name no browser
+ * - programs that fetch an address without being a browser: uptime checks,
+ *   link checkers, scripts (curl, python-requests and the like). Every browser
+ *   people use, on a phone or a computer, introduces itself with "Mozilla/".
  * - apps that open a link to draw its preview card (a text message, a chat)
  * - a browser loading the page ahead of time, before anyone clicked
  * - staff browsers
@@ -407,7 +410,9 @@ export function shouldCountClick(f: {
   cookie: string | null | undefined;
 }): boolean {
   if (!f.production || !hostIsLive(f.host)) return false;
-  if (isBotUserAgent(f.userAgent) || LINK_PREVIEW_UA_RE.test(f.userAgent ?? '')) return false;
+  const userAgent = (f.userAgent ?? '').trim();
+  if (isBotUserAgent(userAgent) || LINK_PREVIEW_UA_RE.test(userAgent)) return false;
+  if (!/^Mozilla\//.test(userAgent)) return false;
   if (f.purposes.some((p) => p && /prefetch|prerender|preview/i.test(p))) return false;
   if (parseCookies(f.cookie)[COOKIES.internal] === '1') return false;
   return true;
@@ -483,7 +488,19 @@ export type SpendSkipReason =
   /** Not in US dollars. */
   | 'currency'
   /** The very same line a second time. */
-  | 'repeat';
+  | 'repeat'
+  /**
+   * More cells than the heading line has columns. Nearly always an amount typed
+   * with a thousands comma and no quotes (12,000), which splits into two cells
+   * and would be read as $12.
+   */
+  | 'too_many_columns'
+  /**
+   * Found when saving, not when reading: the row names its campaign by name
+   * only, and that day already holds the same campaign saved under its id.
+   * Saving both would count the day twice (lib/spend-queries.ts `upsertSpend`).
+   */
+  | 'has_ids';
 
 export interface SpendSkip {
   /** The line of the file or the pasted text, counted from 1. */
@@ -491,11 +508,27 @@ export interface SpendSkip {
   reason: SpendSkipReason;
 }
 
+/** Something about a row that was read and kept, which the person importing should know. */
+export type SpendNoteReason =
+  /**
+   * A spreadsheet rewrote the campaign id as 1.20216E+17, which is no longer
+   * the id and is the same for many campaigns. The campaign's name is the key.
+   */
+  'rounded_id';
+
+export interface SpendNote {
+  line: number;
+  reason: SpendNoteReason;
+}
+
 export interface SpendParse {
   /** Which kind of file this was, or null when no heading line was recognised. */
   shape: SpendShape | null;
   rows: SpendRow[];
+  /** For each of `rows`, in the same order: the first line of the file that went into it. */
+  lines: number[];
   skipped: SpendSkip[];
+  notes: SpendNote[];
 }
 
 /** No import takes more rows than this at once. About three years of ten campaigns. */
@@ -576,6 +609,8 @@ interface SpendColumns {
   shape: SpendShape;
   /** False when the file's amounts are not US dollars. */
   dollars: boolean;
+  /** How many columns the heading line names. A row with more cells than this does not line up with it. */
+  width: number;
   date: number;
   ends: number;
   platform: number;
@@ -609,11 +644,24 @@ function spendColumns(cells: string[]): SpendColumns | undefined {
   if (cost === -1 || date === -1 || (campaign === -1 && campaignId === -1)) return undefined;
 
   const platform = find('platform');
-  const shape: SpendShape = platform !== -1 ? 'simple' : metaCost !== -1 ? 'meta' : names[date] === 'day' ? 'google' : 'simple';
+  // Whose file is it?
+  // - "Amount spent" is Meta's own heading, so the file is Meta's whatever else
+  //   it holds. Split by "Platform" its rows say facebook, instagram,
+  //   audience_network, messenger: all of them are Meta spend, and filing some
+  //   under another platform would let a later plain export count them twice.
+  // - A file is Google's only when it carries a heading Google writes and a
+  //   hand-typed list does not ("Impr.", "Currency code", "Campaign ID").
+  //   "day, campaign, cost" alone could be anybody's spend.
+  // - Everything else is a simple list and must say the platform on each row.
+  const googleOwn = names[date] === 'day' && find('impr', 'currency code', 'campaign id') !== -1;
+  const shape: SpendShape = metaCost !== -1 ? 'meta' : platform === -1 && googleOwn ? 'google' : 'simple';
   const metaCurrency = metaCost !== -1 ? /\(([a-z]{3})\)$/.exec(names[metaCost])?.[1] : undefined;
+  let width = names.length;
+  while (width > 0 && names[width - 1] === '') width -= 1;
   return {
     shape,
     dollars: !metaCurrency || metaCurrency === 'usd',
+    width,
     date,
     ends: day === -1 ? find('reporting ends') : -1,
     platform,
@@ -688,16 +736,44 @@ function spendCount(text: string | undefined): number | null {
   return n <= MAX_INT ? n : null;
 }
 
-const PLATFORM_WORDS: Array<[RegExp, SpendPlatform]> = [
-  [/google|adwords|youtube/, 'google'],
-  [/meta|facebook|instagram|^fb$|^ig$/, 'meta'],
-  [/microsoft|bing|msn/, 'microsoft'],
-];
+const PLATFORM_WORDS: Record<string, SpendPlatform> = {
+  google: 'google',
+  adwords: 'google',
+  youtube: 'google',
+  meta: 'meta',
+  facebook: 'meta',
+  instagram: 'meta',
+  fb: 'meta',
+  ig: 'meta',
+  microsoft: 'microsoft',
+  bing: 'microsoft',
+  msn: 'microsoft',
+};
 
-/** The ad platform a word names: "Google Ads" and "adwords" are google, "Facebook" is meta, "Bing" is microsoft. */
+/**
+ * The ad platform a word names: "Google Ads" and "adwords" are google,
+ * "Facebook" is meta, "Bing" is microsoft. Whole words only: "Metal signs" and
+ * "Bingo night" name no platform. "GoogleAds" written as one word still counts.
+ */
 export function spendPlatform(text: string): SpendPlatform {
-  const word = text.trim().toLowerCase();
-  return PLATFORM_WORDS.find(([re]) => re.test(word))?.[1] ?? 'other';
+  for (const word of text.toLowerCase().split(/[^a-z]+/)) {
+    const platform = Object.hasOwn(PLATFORM_WORDS, word)
+      ? PLATFORM_WORDS[word]
+      : word.endsWith('ads') && Object.hasOwn(PLATFORM_WORDS, word.slice(0, -3))
+        ? PLATFORM_WORDS[word.slice(0, -3)]
+        : undefined;
+    if (platform) return platform;
+  }
+  return 'other';
+}
+
+/**
+ * True for a campaign id a spreadsheet has damaged. Opened in a spreadsheet and
+ * saved again, an 18-digit id comes back as "1.20216E+17". That is no longer
+ * the id, and every campaign of the account now carries the same one.
+ */
+function roundedId(id: string): boolean {
+  return /^\d(?:\.\d+)?e\+?\d+$/i.test(id);
 }
 
 function tidy(text: string | undefined): string {
@@ -730,22 +806,33 @@ function findHeading(text: string): { columns: SpendColumns; records: CsvRecord[
  *   Meta        Day (or Reporting starts), Campaign name, Campaign ID,
  *               Amount spent (USD), Link clicks, Impressions
  *
+ * Meta's file is known by "Amount spent" and Google's by a heading only Google
+ * writes ("Impr.", "Currency code", "Campaign ID"). Their rows need no platform
+ * column. Any other list must name the platform on each row.
+ *
  * The exports are taken as they come: a title line and a date range above the
  * heading, "Total" lines, quoted cells with commas in them, "$" and thousands
- * separators, extra columns, columns in any order. Each row that is not used is
- * listed in `skipped` with its line number and the reason.
+ * separators, extra columns, columns in any order, line ends of any kind. Each
+ * row that is not used is listed in `skipped` with its line number and the
+ * reason.
+ *
+ * A row with more cells than the heading line is never used. That is what a
+ * hand-typed "12,000" without quotes looks like: two cells, "12" and "000", and
+ * every cell after them one place off. Read as it stands it would be $12.
  *
  * Rows for the same day, platform and campaign are added up, since an export
- * split by ad set or by device has several. A line that is there twice, letter
- * for letter, is counted once.
+ * split by ad set, by device or by placement has several. A line that is there
+ * twice, letter for letter, is counted once.
  */
 export function parseSpendCsv(text: string): SpendParse {
-  const found = findHeading(text.replace(/^\ufeff/, ''));
-  if (!found) return { shape: null, rows: [], skipped: [] };
+  // A lone "carriage return" ends a line too: old Mac spreadsheets save that way.
+  const found = findHeading(text.replace(/^\ufeff/, '').replace(/\r\n?/g, '\n'));
+  if (!found) return { shape: null, rows: [], lines: [], skipped: [], notes: [] };
   const { columns: c, records, at } = found;
 
-  const merged = new Map<string, SpendRow>();
+  const merged = new Map<string, { row: SpendRow; line: number }>();
   const skipped: SpendSkip[] = [];
+  const notes: SpendNote[] = [];
   const seen = new Set<string>();
 
   for (const record of records.slice(at + 1)) {
@@ -754,8 +841,16 @@ export function parseSpendCsv(text: string): SpendParse {
     const skip = (reason: SpendSkipReason) => skipped.push({ line: record.line, reason });
 
     const day = spendDay(cells[c.date] ?? '');
+    if (!day && cells.some((cell) => /^(?:grand )?total\b/i.test(cell))) {
+      skip('total');
+      continue;
+    }
+    if (cells.some((cell, i) => i >= c.width && cell !== '')) {
+      skip('too_many_columns');
+      continue;
+    }
     if (!day) {
-      skip(cells.some((cell) => /^(?:grand )?total\b/i.test(cell)) ? 'total' : 'no_date');
+      skip('no_date');
       continue;
     }
     if (c.ends !== -1 && cells[c.ends] && spendDay(cells[c.ends]) !== day) {
@@ -769,15 +864,23 @@ export function parseSpendCsv(text: string): SpendParse {
 
     let platform: SpendPlatform;
     if (c.shape === 'google') platform = 'google';
-    else if (c.shape === 'meta') platform = 'meta';
-    else if (c.platform !== -1 && cells[c.platform]) platform = spendPlatform(cells[c.platform]);
+    else if (c.shape === 'meta') {
+      // Meta's own "Platform" column says where inside Meta an ad ran. Only a
+      // row that names another ad platform outright (a sheet somebody put
+      // together under Meta's headings) is filed under that one.
+      const named = c.platform === -1 ? 'meta' : spendPlatform(cells[c.platform] ?? '');
+      platform = named === 'other' ? 'meta' : named;
+    } else if (c.platform !== -1 && cells[c.platform]) platform = spendPlatform(cells[c.platform]);
     else {
       skip('no_platform');
       continue;
     }
 
     const name = tidy(c.campaign === -1 ? '' : cells[c.campaign]);
-    const id = tidy(c.campaignId === -1 ? '' : cells[c.campaignId]).replace(/^--$/, '');
+    let id = tidy(c.campaignId === -1 ? '' : cells[c.campaignId]).replace(/^--$/, '');
+    const rounded = roundedId(id);
+    // A damaged id would file different campaigns under one key that matches nothing. The name still tells them apart.
+    if (rounded) id = '';
     const key = (id || name).toLowerCase();
     if (!key || key === '--') {
       skip('no_campaign');
@@ -796,11 +899,12 @@ export function parseSpendCsv(text: string): SpendParse {
       continue;
     }
     seen.add(whole);
+    if (rounded) notes.push({ line: record.line, reason: 'rounded_id' });
 
     const clicks = c.clicks === -1 ? null : spendCount(cells[c.clicks]);
     const impressions = c.impressions === -1 ? null : spendCount(cells[c.impressions]);
     const mergeKey = `${day}\u0001${platform}\u0001${key}`;
-    const before = merged.get(mergeKey);
+    const before = merged.get(mergeKey)?.row;
     if (before) {
       before.cost_cents = Math.min(before.cost_cents + cost, MAX_INT);
       if (clicks !== null) before.clicks = Math.min((before.clicks ?? 0) + clicks, MAX_INT);
@@ -808,18 +912,14 @@ export function parseSpendCsv(text: string): SpendParse {
       if (!before.campaign && name) before.campaign = name;
     } else {
       merged.set(mergeKey, {
-        day,
-        platform,
-        campaign_key: key,
-        campaign: name || null,
-        cost_cents: cost,
-        clicks,
-        impressions,
+        line: record.line,
+        row: { day, platform, campaign_key: key, campaign: name || null, cost_cents: cost, clicks, impressions },
       });
     }
   }
 
-  return { shape: c.shape, rows: [...merged.values()], skipped };
+  const kept = [...merged.values()];
+  return { shape: c.shape, rows: kept.map((k) => k.row), lines: kept.map((k) => k.line), skipped, notes };
 }
 
 /** The first and last day a set of rows covers, or null for no rows. */
@@ -856,17 +956,24 @@ export type LinkSaveState =
   /** "taken": the short name is in use. "not_live": nothing is saved off the live site. */
   | { status: 'taken' | 'not_live' | 'failed' };
 
-/** Skipped rows of one import, gathered by reason. */
-export interface SpendSkipGroup {
-  reason: SpendSkipReason;
+/** Rows of one import that share a reason: skipped rows, or rows kept with a note. */
+export interface SpendGroup<Reason extends string> {
+  reason: Reason;
   count: number;
   /** The first few line numbers, enough to find them in the file. */
   lines: number[];
 }
 
-export function groupSkips(skipped: readonly SpendSkip[], show = 5): SpendSkipGroup[] {
-  const groups = new Map<SpendSkipReason, SpendSkipGroup>();
-  for (const { line, reason } of skipped) {
+/** Skipped rows of one import, gathered by reason. */
+export type SpendSkipGroup = SpendGroup<SpendSkipReason>;
+
+/** Gather rows by reason, the most frequent reason first. */
+export function groupSkips<Reason extends string>(
+  items: ReadonlyArray<{ line: number; reason: Reason }>,
+  show = 5
+): SpendGroup<Reason>[] {
+  const groups = new Map<Reason, SpendGroup<Reason>>();
+  for (const { line, reason } of items) {
     const group = groups.get(reason) ?? { reason, count: 0, lines: [] };
     group.count += 1;
     if (group.lines.length < show) group.lines.push(line);
@@ -889,4 +996,44 @@ export type SpendImportState = null | {
   written: number | null;
   period: { from: string; to: string } | null;
   skipped: SpendSkipGroup[];
+  /** Rows that were read and kept, with something the person importing should know. */
+  noted: SpendGroup<SpendNoteReason>[];
 };
+
+type SpendReport = NonNullable<SpendImportState>;
+
+/** What an import has to say before anything is saved: rows read, rows skipped and why, the days covered. */
+export function spendReport(parsed: SpendParse): Omit<SpendReport, 'status'> {
+  return {
+    shape: parsed.shape,
+    read: parsed.rows.length,
+    written: null,
+    period: spendPeriod(parsed.rows),
+    skipped: groupSkips(parsed.skipped),
+    noted: groupSkips(parsed.notes),
+  };
+}
+
+/**
+ * The report of an import once its rows are saved. `held` are the rows the
+ * database left out because their day already holds the same campaign under its
+ * id (lib/spend-queries.ts `upsertSpend`). They move from "read" to "skipped",
+ * each with the line of the file it came from. When every row was left out,
+ * nothing was imported and the report says so.
+ */
+export function savedSpendReport(
+  parsed: SpendParse,
+  saved: { written: number; held: ReadonlyArray<{ day: string; platform: string; campaign_key: string }> }
+): SpendReport {
+  const spot = (row: { day: string; platform: string; campaign_key: string }) =>
+    `${row.day}\u0001${row.platform}\u0001${row.campaign_key}`;
+  const lineOf = new Map(parsed.rows.map((row, i) => [spot(row), parsed.lines[i]]));
+  const held: SpendSkip[] = saved.held.map((row) => ({ line: lineOf.get(spot(row)) ?? 0, reason: 'has_ids' }));
+  return {
+    ...spendReport(parsed),
+    status: saved.written > 0 ? 'saved' : 'no_rows',
+    read: parsed.rows.length - held.length,
+    written: saved.written,
+    skipped: groupSkips([...parsed.skipped, ...held].sort((a, b) => a.line - b.line)),
+  };
+}

@@ -7,6 +7,7 @@ import {
   unmatchedSpend,
   upsertSpend,
   type SpendCoverageRow,
+  type SpendHeldRow,
   type SpendMonthRow,
   type UnmatchedSpendRow,
 } from './spend-queries';
@@ -25,17 +26,19 @@ import {
 
 /**
  * Save imported spend rows. A day that was imported before is replaced, so the
- * same file can be imported again, or a corrected one, without counting any
- * day's cost twice.
+ * same file can be imported again, or a corrected one, or the same days exported
+ * with other columns, without counting any day's cost twice. `held` lists the
+ * rows that were left out for that reason (lib/spend-queries.ts `upsertSpend`).
  *
  * Large imports are saved in parts. If one part fails the answer is "failed"
  * and the parts before it stay saved; importing the file again finishes the job.
  */
 export async function saveSpend(
   rows: readonly SpendRow[]
-): Promise<{ status: 'saved'; written: number } | { status: 'not_live' | 'failed' }> {
+): Promise<{ status: 'saved'; written: number; held: SpendHeldRow[] } | { status: 'not_live' | 'failed' }> {
   const outcome = await saving('ad spend', () => upsertSpend(writeDb, rows));
-  return outcome.status === 'saved' ? { status: 'saved', written: outcome.result } : outcome;
+  if (outcome.status !== 'saved') return outcome;
+  return { status: 'saved', written: outcome.result.written, held: outcome.result.held };
 }
 
 /** Spend by month and platform, or null when it could not be loaded. */
