@@ -16,7 +16,8 @@ import {
   Plus,
   X,
 } from 'lucide-react';
-import { comparableProducts, compareHref, MAX_COMPARE } from '@/lib/compare';
+import { comparableProducts, MAX_COMPARE } from '@/lib/compare';
+import { dropComparison, holdComparison } from '@/app/compare/heldComparison';
 import LineTag from '@/components/product/LineTag';
 import StudioGoNudge from '@/components/studio-go/StudioGoNudge';
 import type { Product } from '@/data/products';
@@ -206,6 +207,11 @@ export default function ShopByFeelPage() {
   // Clicks on this page are counted by a fixed name per link and nothing else.
   // What someone picked ("My back bothers me") and which beds it matched say
   // something about their body, so neither is ever part of a name.
+  //
+  // For the same reason the beds are never put in an address. Both links that
+  // carry a list to Compare open plain /compare and leave the list in memory
+  // for it (app/compare/heldComparison.ts): "/compare?m=..." would be sent to
+  // Google and Meta as the address of the page that opens.
   return (
     <div data-track-zone="shop_by_feel" className="min-h-screen bg-[#faf8f5] linen-texture relative">
       {/* Warm ambient glow - like soft lamplight */}
@@ -358,7 +364,8 @@ export default function ShopByFeelPage() {
                 <p className="mt-4 text-sm text-gray-600">
                   {matches.length - RESULTS_SHOWN} more also fit.{' '}
                   <Link
-                    href={compareHref(matches.slice(0, MAX_COMPARE).map((m) => m.product.slug))}
+                    href="/compare"
+                    onClick={() => holdComparison(matches.slice(0, MAX_COMPARE).map((m) => m.product.slug))}
                     data-track="shop_by_feel_compare_top"
                     className="font-semibold text-navy underline"
                   >
@@ -382,8 +389,11 @@ export default function ShopByFeelPage() {
         <div className="text-center pt-4">
           <p className="text-gray-600 mb-6">Not sure yet? That&apos;s okay too.</p>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-6">
+            {/* "Your own" starts from Compare's usual pair, not from a list left
+                for it by an earlier press on this page. */}
             <Link
               href="/compare"
+              onClick={dropComparison}
               data-track="shop_by_feel_build_comparison"
               className="inline-flex items-center gap-2 px-6 py-3 bg-navy text-white rounded-full font-medium hover:bg-navy-light transition-colors"
             >
@@ -440,7 +450,8 @@ export default function ShopByFeelPage() {
               </span>
             ) : (
               <Link
-                href={compareHref(compare)}
+                href="/compare"
+                onClick={() => holdComparison(compare)}
                 data-track="shop_by_feel_compare"
                 className="inline-flex min-h-11 items-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-white hover:bg-navy-dark"
               >

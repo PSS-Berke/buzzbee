@@ -5,7 +5,7 @@ import type { Page } from '@playwright/test';
 import { sale } from '../data/sale';
 import { comparableProducts } from '../lib/compare';
 import { calculateResult, productDetails, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
-import { test, expect, watch, names, hydrated, withGpc, LIVE, type Sent } from './helpers';
+import { test, expect, watch, names, hydrated, withGpc, LIVE, LOCAL, type Sent } from './helpers';
 
 /**
  * What visitors do outside the booking form and the cart: the sleep quiz, Shop
@@ -15,8 +15,11 @@ import { test, expect, watch, names, hydrated, withGpc, LIVE, type Sent } from '
  * Two things are checked everywhere. Each press is reported under a fixed name
  * and the part of the page it sits in, so a booking or a shop visit can be
  * traced back to the button it began with. And nothing a visitor told us about
- * their body (a quiz answer, a Shop by Feel pick, the mattress either one led
- * to) is in any event or any address.
+ * their body (a quiz answer, a Shop by Feel pick, the beds either one led to)
+ * is in any event, or in the part of any address after the "?".
+ *
+ * One thing an address does still show, as it must: a visitor who opens a
+ * matched bed's own page from a result is on /products/<that bed>.
  *
  * Run with: npm run build && npm run test:tracking
  */
@@ -38,6 +41,15 @@ function addresses(page: Page): string[] {
   page.on('request', (request) => seen.push(request.url()));
   page.on('framenavigated', (frame) => seen.push(frame.url()));
   return seen;
+}
+
+/** The address of every page this tab showed, in order: full loads and moves made by the site's own links alike. */
+function pagesShown(page: Page): string[] {
+  const shown: string[] = [];
+  page.on('framenavigated', (frame) => {
+    if (frame === page.mainFrame()) shown.push(frame.url());
+  });
+  return shown;
 }
 
 /** Let the site see each click, then stop the browser from acting on it (leaving the page, opening a new tab). */
@@ -245,14 +257,73 @@ test.describe('the sleep quiz', () => {
 
 // ── Shop by Feel and Compare ────────────────────────────────────────────────
 
+// The cards on Shop by Feel (app/shop-by-feel/page.tsx), by the words on each:
+// one sleep style at most, and any number of concerns.
+const POSITIONS = ['Side Sleeper', 'Back Sleeper', 'Stomach Sleeper', 'I move around!'];
+const CONCERNS = ['I sleep hot', 'Sharing the bed', 'My back bothers me', 'I wake up easily'];
+
 // The beds either page can show, by address and by name, and every Shop by Feel
-// pick (app/shop-by-feel/page.tsx), by its id and by the words on its card.
+// pick, by its id and by the words on its card.
 const BED_WORDS = comparableProducts.flatMap((p) => [p.slug, p.name, p.name.replace(/^Busby /, '')]);
 const FEEL_WORDS = [
   ...['side-sleeper', 'back-sleeper', 'stomach-sleeper', 'combination', 'hot-sleeper', 'couples', 'back-pain', 'light-sleeper'],
-  ...['Side Sleeper', 'Back Sleeper', 'Stomach Sleeper', 'I move around', 'I sleep hot', 'Sharing the bed', 'My back bothers me', 'I wake up easily'],
-  ...['back', 'pain', 'hot', 'side', 'stomach'],
+  ...POSITIONS,
+  ...CONCERNS,
+  ...['I move around', 'back', 'pain', 'hot', 'side', 'stomach'],
 ];
+
+const bedName = (slug: string) => comparableProducts.find((p) => p.slug === slug)!.name;
+// What Compare shows when nothing was picked for it (app/compare/CompareClient.tsx).
+const USUAL_PAIR = ['dream', 'studio-hybrid'].map(bedName);
+
+const matchedBeds = (page: Page) => page.getByRole('region', { name: 'Your matches' }).getByRole('heading', { level: 3 });
+// The beds on Compare, left to right.
+const columns = (page: Page) => page.locator('thead [data-track="compare_product_name"]');
+const withQuery = (urls: string[]) => urls.filter((url) => new URL(url).search !== '');
+
+/**
+ * Pick exactly `want` on Shop by Feel and say what the page then shows: the
+ * cards picked, the beds matched and where every link on it goes.
+ *
+ * The cards are pressed from inside the page, all in one go. The test that
+ * walks every set of picks would otherwise spend a minute on presses alone.
+ * (The first test below presses cards the way a visitor does.)
+ */
+async function pick(page: Page, want: string[]) {
+  const state = await page.locator('[data-track-zone="shop_by_feel"]').evaluate(
+    async (zone, { want, positions, concerns }) => {
+      const cards = () => [...zone.querySelectorAll<HTMLElement>('section:not([aria-live]) button[aria-pressed]')];
+      const called = (card: HTMLElement) => [...positions, ...concerns].find((words) => (card.textContent ?? '').startsWith(words));
+      const picked = () => cards().filter((card) => card.getAttribute('aria-pressed') === 'true').map(called);
+      const press = (words: string) => cards().find((card) => called(card) === words)?.click();
+
+      const now = picked();
+      // A sleep style is one of four: pressing another swaps it, pressing it again clears it.
+      const had = positions.find((words) => now.includes(words));
+      const wanted = positions.find((words) => want.includes(words));
+      if (wanted !== had) press((wanted ?? had)!);
+      for (const words of concerns) if (now.includes(words) !== want.includes(words)) press(words);
+
+      // Give the page a moment to redraw before it is read.
+      const settled = () => [...picked()].sort().join() === [...want].sort().join();
+      for (let tries = 0; tries < 200 && !settled(); tries++) await new Promise((done) => setTimeout(done, 10));
+
+      return {
+        picked: picked(),
+        beds: [...zone.querySelectorAll('section[aria-live] h3')].map((h) => h.textContent ?? ''),
+        links: [...zone.querySelectorAll('a[href]')].map((a) => a.getAttribute('href') ?? ''),
+        top: zone.querySelector('[data-track="shop_by_feel_compare_top"]')?.getAttribute('href') ?? null,
+      };
+    },
+    { want, positions: POSITIONS, concerns: CONCERNS }
+  );
+  expect([...state.picked].sort()).toEqual([...want].sort());
+  return state;
+}
+
+// The list of beds these four give comes up only when all four are picked. Its
+// old address, /compare?m=..., therefore told Google and Meta each of them.
+const FOUR_PICKS = ['Stomach Sleeper', 'Sharing the bed', 'My back bothers me', 'I wake up easily'];
 
 test.describe('Shop by Feel and Compare', () => {
   test('Shop by Feel counts its links by name, never by what was picked or matched', async ({ page }) => {
@@ -284,6 +355,163 @@ test.describe('Shop by Feel and Compare', () => {
       press('shop_by_feel_quiz', 'shop_by_feel'),
     ]);
     for (const line of lines) expect(wordsIn(line, [...FEEL_WORDS, ...BED_WORDS]), line).toEqual([]);
+  });
+
+  test('whatever is picked, no link on Shop by Feel has a bed in its address, and "Compare your top 4" opens plain /compare', async ({ page }) => {
+    test.setTimeout(180_000);
+    const shown = pagesShown(page);
+    await open(page, '/shop-by-feel');
+
+    // Every way to fill the page in: no sleep style or one of the four, with
+    // every set of concerns.
+    const lists = new Map<string, string[]>(); // the beds matched, and the first picks that gave them
+    let offered = 0;
+    for (const position of [null, ...POSITIONS]) {
+      for (let n = 0; n < 2 ** CONCERNS.length; n++) {
+        const set = n ^ (n >> 1); // so one concern changes at a time
+        const want = [...(position ? [position] : []), ...CONCERNS.filter((_, i) => set & (1 << i))];
+        const state = await pick(page, want);
+        const picks = want.join(' + ') || 'nothing picked';
+        // No link on the page has anything after a "?": not a bed, not a pick.
+        expect(state.links.filter((href) => href.includes('?')), picks).toEqual([]);
+        if (state.top === null) continue;
+        expect(state.top, picks).toBe('/compare');
+        offered++;
+        const beds = state.beds.join(' | ');
+        if (!lists.has(beds)) lists.set(beds, want);
+      }
+    }
+    // The link is offered for most sets of picks, and different picks give different beds.
+    expect(offered).toBeGreaterThan(20);
+    expect(lists.size).toBeGreaterThan(3);
+
+    // Each different list of beds once: pressed, it opens Compare showing those
+    // beds, at an address that says nothing.
+    for (const [beds, want] of lists) {
+      await pick(page, want);
+      await expect(matchedBeds(page)).toHaveText(beds.split(' | '));
+      await page.getByRole('link', { name: 'Compare your top 4' }).click();
+      await expect(columns(page), want.join(' + ')).toHaveText(beds.split(' | '));
+      expect(page.url(), want.join(' + ')).toBe(`${LOCAL}/compare`);
+      await page.goBack();
+      await expect(page.getByRole('heading', { name: 'Your matches' })).toBeVisible();
+    }
+    // Every page this tab showed was one of these two, with nothing after its name.
+    expect([...new Set(shown)].sort()).toEqual([`${LOCAL}/compare`, `${LOCAL}/shop-by-feel`]);
+  });
+
+  test('a list from Shop by Feel stays out of every address on Compare, also once it is changed', async ({ page }) => {
+    const sent = await watch(page);
+    const lines = rawLines(page);
+    const shown = pagesShown(page);
+    await open(page, '/shop-by-feel');
+    await pick(page, FOUR_PICKS);
+    const beds = await matchedBeds(page).allTextContents();
+    expect(beds).toHaveLength(4);
+
+    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await expect(columns(page)).toHaveText(beds);
+    expect(page.url()).toBe(`${LOCAL}/compare`);
+    // The address does not hold this list, so the page does not offer it as a way to share.
+    await expect(page.getByText('Share the link')).toHaveCount(0);
+    // "?try=" on the booking link would name the same beds.
+    const showroom = page.getByRole('link', { name: 'Try these in the showroom' });
+    await expect(showroom).toHaveAttribute('href', '/appointment#book');
+
+    // One bed out, another in: most of the list still follows from the picks.
+    const other = comparableProducts.find((p) => !beds.includes(p.name))!;
+    const changed = [...beds.slice(1), other.name];
+    await page.getByRole('button', { name: `Remove ${beds[0]}`, exact: true }).click();
+    await expect(columns(page)).toHaveText(beds.slice(1));
+    await page
+      .getByRole('region', { name: 'Choose mattresses' })
+      .getByRole('button', { name: other.name.replace(/^Busby /, ''), exact: true })
+      .click();
+    await expect(columns(page)).toHaveText(changed);
+    expect(page.url()).toBe(`${LOCAL}/compare`);
+    await expect(showroom).toHaveAttribute('href', '/appointment#book');
+
+    // To a bed's own page and back: the list is still there, still not in the address.
+    await page.getByRole('link', { name: /^View details/ }).first().click();
+    await page.waitForURL('**/products/*');
+    await page.goBack();
+    await expect(columns(page)).toHaveText(changed);
+    expect(page.url()).toBe(`${LOCAL}/compare`);
+
+    // On to the booking form, whose address names no bed either.
+    await showroom.click();
+    await page.waitForURL('**/appointment#book');
+
+    expect(only(sent, 'cta_click')).toEqual([
+      press('shop_by_feel_compare_top', 'shop_by_feel'),
+      press('compare_view_details', 'compare'),
+      press('compare_book_visit', 'compare'),
+    ]);
+    for (const line of lines.filter((l) => l.includes(' cta_click '))) {
+      expect(wordsIn(line, [...FEEL_WORDS, ...BED_WORDS]), line).toEqual([]);
+    }
+    expect(shown).toContain(`${LOCAL}/compare`);
+    expect(withQuery(shown)).toEqual([]);
+  });
+
+  test('the compare tray hands its beds over the same way, and "Build your own comparison" starts afresh', async ({ page }) => {
+    const shown = pagesShown(page);
+    await open(page, '/shop-by-feel');
+    await pick(page, ['Stomach Sleeper']);
+    const beds = (await matchedBeds(page).allTextContents()).slice(0, 2);
+    const matches = page.getByRole('region', { name: 'Your matches' });
+    for (const bed of beds) await matches.getByRole('button', { name: `Compare ${bed}`, exact: true }).click();
+    const go = page.getByRole('region', { name: 'Compare tray' }).getByRole('link', { name: /^Compare 2/ });
+    await expect(go).toHaveAttribute('href', '/compare');
+    await go.click();
+    await expect(columns(page)).toHaveText(beds);
+    expect(page.url()).toBe(`${LOCAL}/compare`);
+
+    // "Your own" is not the list left over from the press before.
+    await page.goBack();
+    await page.getByRole('link', { name: 'Build your own comparison' }).click();
+    await expect(columns(page)).toHaveText(USUAL_PAIR);
+    await expect(page.getByText('Share the link')).toBeVisible();
+    expect(page.url()).toBe(`${LOCAL}/compare`);
+    expect(withQuery(shown)).toEqual([]);
+  });
+
+  test('a comparison built on Compare itself still lives in its address, so it can be shared', async ({ page }) => {
+    await open(page, '/compare');
+    await expect(columns(page)).toHaveText(USUAL_PAIR);
+    await expect(page.getByText('Share the link')).toBeVisible();
+    const added = comparableProducts.find((p) => !USUAL_PAIR.includes(p.name))!;
+    await page
+      .getByRole('region', { name: 'Choose mattresses' })
+      .getByRole('button', { name: added.name.replace(/^Busby /, ''), exact: true })
+      .click();
+    await expect(columns(page)).toHaveText([...USUAL_PAIR, added.name]);
+    expect(page.url()).toBe(`${LOCAL}/compare?m=dream,studio-hybrid,${added.slug}`);
+    // Opened from that address, by whoever it was sent to, it shows the same beds.
+    await open(page, `/compare?m=dream,studio-hybrid,${added.slug}`);
+    await expect(columns(page)).toHaveText([...USUAL_PAIR, added.name]);
+    await expect(page.getByRole('link', { name: 'Try these in the showroom' })).toHaveAttribute('href', /^\/appointment\?try=/);
+  });
+
+  test('on the live site the tags find no bed in the address Compare opens at from Shop by Feel', async ({ page }) => {
+    const shown = pagesShown(page);
+    await open(page, LIVE + '/shop-by-feel');
+    await pick(page, FOUR_PICKS);
+    const beds = await matchedBeds(page).allTextContents();
+    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await expect(columns(page)).toHaveText(beds);
+
+    // The address is what both tags read for themselves when a page opens.
+    expect(await page.evaluate(() => window.location.href)).toBe(`${LIVE}/compare`);
+    expect(withQuery(shown)).toEqual([]);
+    expect((await googleEvents(page)).filter((e) => e.name === 'cta_click')).toEqual([
+      { name: 'cta_click', params: { cta: 'shop_by_feel_compare_top', placement: 'shop_by_feel' } },
+    ]);
+    // And nothing handed to the Google tag names a bed or a pick.
+    const handed = await page.evaluate(() =>
+      JSON.stringify((window.dataLayer ?? []).map((entry) => Array.from(entry as ArrayLike<unknown>)))
+    );
+    expect(wordsIn(handed, [...FEEL_WORDS, ...BED_WORDS])).toEqual([]);
   });
 
   test('Compare counts the showroom button and a watched video, never which beds', async ({ page }) => {
@@ -319,39 +547,68 @@ test.describe('Shop by Feel and Compare', () => {
 // ── The product page's video ────────────────────────────────────────────────
 
 test.describe("a product page's video", () => {
+  // The clip plays by itself, silently, for most visitors. video_start
+  // "product_explainer" is only ever a visitor starting a clip that had not
+  // played: see components/product/ProductVideo.tsx for what the number means.
   const starts = (sent: Sent[]) => only(sent, 'video_start', 'video_complete');
+  const START: Sent = { to: 'google', name: 'video_start', params: { video_id: 'product_explainer', placement: 'product_page' } };
+  const clip = (page: Page) => page.locator('video[aria-label="Busby Dream video"]');
+  const button = (page: Page) => page.getByRole('button', { name: /the Busby Dream video$/ });
+  const playing = (page: Page) => clip(page).evaluate((el: HTMLVideoElement) => !el.paused && el.currentTime > 0);
 
-  test('is counted when the visitor presses play, once', async ({ page }) => {
+  test('is counted when a visitor starts a clip that had not played, once it is playing, and only once', async ({ page }) => {
     // A visitor who asked for less motion gets a still picture and starts the video themselves.
     await page.emulateMedia({ reducedMotion: 'reduce' });
     const sent = await watch(page);
     const lines = rawLines(page);
     await open(page, '/products/dream');
-    const button = page.getByRole('button', { name: /the Busby Dream video$/ });
-    await button.scrollIntoViewIfNeeded();
+    await button(page).scrollIntoViewIfNeeded();
     await page.waitForTimeout(300);
+    expect(await clip(page).evaluate((el: HTMLVideoElement) => el.paused)).toBe(true);
     expect(starts(sent)).toEqual([]);
 
-    await button.click();
-    await expect
-      .poll(() => starts(sent))
-      .toEqual([{ to: 'google', name: 'video_start', params: { video_id: 'product_explainer', placement: 'product_page' } }]);
+    await button(page).click();
+    await expect.poll(() => playing(page)).toBe(true);
+    await expect.poll(() => starts(sent)).toEqual([START]);
     // Paused and played again is the same watch.
-    await button.click();
-    await button.click();
-    await button.click();
+    for (const name of ['Play', 'Pause', 'Play']) {
+      await button(page).click();
+      await expect(button(page)).toHaveAccessibleName(`${name} the Busby Dream video`);
+    }
     await page.waitForTimeout(300);
-    expect(starts(sent)).toHaveLength(1);
+    expect(starts(sent)).toEqual([START]);
     for (const line of lines.filter((l) => l.includes('video_'))) expect(wordsIn(line, BED_WORDS), line).toEqual([]);
   });
 
-  test('is not counted when it starts by itself', async ({ page }) => {
+  test('is not counted when the clip started by itself, also when it is then paused and played again', async ({ page }) => {
     const sent = await watch(page);
     await open(page, '/products/dream');
-    const video = page.locator('video[aria-label="Busby Dream video"]');
     // Scrolled into view it starts on its own, silent and on a loop.
-    await video.scrollIntoViewIfNeeded();
-    await video.evaluate((el) => el.dispatchEvent(new Event('play')));
+    await clip(page).scrollIntoViewIfNeeded();
+    await expect.poll(() => playing(page)).toBe(true);
+    expect(starts(sent)).toEqual([]);
+
+    // The only Play there is to press comes after a pause. It carries on a clip
+    // nobody chose to start, so it is not a start either.
+    await expect(button(page)).toHaveAccessibleName('Pause the Busby Dream video');
+    await button(page).click();
+    await expect(button(page)).toHaveAccessibleName('Play the Busby Dream video');
+    await button(page).click();
+    await expect(button(page)).toHaveAccessibleName('Pause the Busby Dream video');
+    await expect.poll(() => clip(page).evaluate((el: HTMLVideoElement) => el.paused)).toBe(false);
+    await page.waitForTimeout(500);
+    expect(starts(sent)).toEqual([]);
+  });
+
+  test('is not counted when the browser will not play it', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.addInitScript(() => {
+      HTMLMediaElement.prototype.play = () => Promise.reject(new DOMException('not allowed', 'NotAllowedError'));
+    });
+    const sent = await watch(page);
+    await open(page, '/products/dream');
+    await button(page).click();
+    await button(page).click();
     await page.waitForTimeout(500);
     expect(starts(sent)).toEqual([]);
   });
@@ -656,9 +913,55 @@ function codeFiles(folder: string): string[] {
 // event counter by itself. Such a call skips the live-site check, the opt-out,
 // the staff check and the preview line every test reads: it goes through
 // lib/events.ts, lib/track.ts or lib/tracker.ts instead.
-const DIRECT_CALLS = [/window\.gtag/, /window\.fbq/, /from\s+['"]@vercel\/analytics['"]/];
+//
+// So outside lib/ their names may not appear at all. That is stricter than
+// looking for the shape of a call, on purpose: a call can be written many ways
+// (window.gtag, globalThis.gtag, a copy kept under another name, a push onto
+// the tag's queue), and a file that sends nothing itself has no reason to name
+// them. Each rule lists lines it must catch and lines it must let through,
+// and the test below checks the rule against both.
+const DIRECT_CALLS: Array<{ what: string; pattern: RegExp; caught: string[]; letThrough: string[] }> = [
+  {
+    what: 'the Google tag',
+    pattern: /\b(gtag|dataLayer)\b/,
+    caught: [
+      `window.gtag('event', 'cta_click', { cta: 'hero_book' });`,
+      `window.gtag?.('event', 'quiz_start');`,
+      `globalThis.gtag('event', 'quiz_start');`,
+      `const { gtag } = window; gtag('event', 'quiz_start');`,
+      `const send = (window as unknown as Tagged)['gtag'];`,
+      `window.dataLayer.push({ event: 'quiz_start' });`,
+    ],
+    letThrough: [`trackCta({ cta: 'hero_book', placement: 'hero' });`, `<a href="/quiz" data-track="home_quiz">`],
+  },
+  {
+    what: 'the Meta pixel',
+    pattern: /\b_?fbq\b/,
+    caught: [
+      `window.fbq('track', 'Lead');`,
+      `window.fbq?.('trackCustom', 'SaleBooking');`,
+      `(window as unknown as Tagged).fbq('track', 'Contact');`,
+      `const { fbq } = window; fbq('track', 'Lead');`,
+      `window._fbq.push(['track', 'Lead']);`,
+    ],
+    letThrough: [`meta('Contact', params);`, `trackDirections({ placement });`],
+  },
+  {
+    what: "Vercel's event counter",
+    pattern: /@vercel\/analytics/,
+    caught: [
+      `import { track } from '@vercel/analytics';`,
+      `import { track } from "@vercel/analytics/react";`,
+      `import { Analytics, track as count } from '@vercel/analytics/next';`,
+      `import * as vercel from '@vercel/analytics/react';`,
+      `const { track } = await import('@vercel/analytics');`,
+    ],
+    letThrough: [`import { track } from '@/lib/track';`, `import { google } from '@/lib/tracker';`],
+  },
+];
 
-// The root layout mounts Vercel's page-view counter, which is not an event call.
+// The root layout mounts Vercel's page-view counter, which is not an event call,
+// and writes the snippet that loads the tags.
 const ALLOWED = ['app/layout.tsx'];
 
 // Files other parts of this upgrade are rewriting at the same time: the booking
@@ -677,20 +980,24 @@ const BEING_REWRITTEN = [
   'components/virtual/VirtualConsultForm.tsx',
 ];
 
-test('no page or component calls the Google tag, the Meta pixel or Vercel events directly', () => {
-  const files = [...codeFiles('app'), ...codeFiles('components')];
+test('the check for direct calls catches each way of writing one', () => {
+  for (const { what, pattern, caught, letThrough } of DIRECT_CALLS) {
+    for (const line of caught) expect(pattern.test(line), `${what}: ${line}`).toBe(true);
+    for (const line of letThrough) expect(pattern.test(line), `${what}: ${line}`).toBe(false);
+  }
+  // The one sender is where the real calls are, and the check sees them there.
+  const sender = readFileSync(path.join(ROOT, 'lib/tracker.ts'), 'utf8');
+  expect(DIRECT_CALLS.slice(0, 2).every(({ pattern }) => pattern.test(sender))).toBe(true);
+});
+
+test('no page, component, context or hook calls the Google tag, the Meta pixel or Vercel events directly', () => {
+  const files = ['app', 'components', 'contexts', 'hooks'].flatMap(codeFiles);
   expect(files.length).toBeGreaterThan(100);
   const skip = new Set([...ALLOWED, ...BEING_REWRITTEN]);
-  const offenders = files.filter((file) => {
-    if (skip.has(file)) return false;
+  const offenders = files.flatMap((file) => {
+    if (skip.has(file)) return [];
     const text = readFileSync(path.join(ROOT, file), 'utf8');
-    return DIRECT_CALLS.some((call) => call.test(text));
+    return DIRECT_CALLS.filter(({ pattern }) => pattern.test(text)).map(({ what }) => `${file} names ${what}`);
   });
   expect(offenders).toEqual([]);
-
-  // The check must be able to see a call when there is one. The one sender has the first two.
-  const sender = readFileSync(path.join(ROOT, 'lib/tracker.ts'), 'utf8');
-  expect(DIRECT_CALLS.slice(0, 2).every((call) => call.test(sender))).toBe(true);
-  expect(DIRECT_CALLS[2].test(`import { track } from '@vercel/analytics';`)).toBe(true);
-  expect(DIRECT_CALLS[2].test(`import { Analytics } from "@vercel/analytics/next";`)).toBe(false);
 });
