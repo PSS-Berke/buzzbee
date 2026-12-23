@@ -396,7 +396,8 @@ test.describe('the visitor behind a request', () => {
   test('an opted-out visitor leaves no ids behind', () => {
     const cookie =
       '_ga=GA1.1.1234567890.1733400000; _fbp=fb.1.1766000000000.1116446470; _fbc=fb.1.1766000000001.IwAR-Mixed_Case; _gcl_aw=GCL.1733400000.Cj0-from_tag';
-    for (const over of [{ secGpc: '1' }, { cookie: `${cookie}; bb_optout=1` }, { country: 'FR' }] as Array<Partial<RequestFacts>>) {
+    // The last one is the page itself saying so: a device on a European time zone, connecting from elsewhere.
+    for (const over of [{ secGpc: '1' }, { cookie: `${cookie}; bb_optout=1` }, { country: 'FR' }, { browserOptedOut: true }] as Array<Partial<RequestFacts>>) {
       const ctx = contextFrom(facts({ cookie, ...over }));
       expect(ctx.optedOut).toBe(true);
       expect(ctx.ga).toEqual({});

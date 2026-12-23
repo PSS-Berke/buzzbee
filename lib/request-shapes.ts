@@ -206,6 +206,13 @@ export interface RequestFacts {
   ga: { clientId?: string; sessionId?: string };
   /** What the form sent as `attribution`. Untrusted; cleaned here. */
   attribution: unknown;
+  /**
+   * The page itself treated this visitor as opted out and says so in what it
+   * sent (`optedOut: true`). Its rule for Europe reads the device's time zone,
+   * the server's reads the country of the connection, and a traveller or a VPN
+   * makes the two disagree. It can only switch reporting off, never on.
+   */
+  browserOptedOut?: boolean;
   /** The time, passed in so tests can fix the clock. */
   nowMs?: number;
 }
@@ -295,7 +302,9 @@ export function contextFrom(f: RequestFacts): RequestContext {
 
   const live = f.production && hostIsLive(host);
   const internal = cookies[COOKIES.internal] === '1';
-  const optedOut = optedOutFromRequest({ cookie: f.cookie, secGpc: f.secGpc, country: f.country });
+  // The page loaded no Google or Meta tag for a visitor it held to be opted
+  // out, so the server must not report for them instead.
+  const optedOut = f.browserOptedOut === true || optedOutFromRequest({ cookie: f.cookie, secGpc: f.secGpc, country: f.country });
   const bot = isBotUserAgent(userAgent);
 
   const sent = sanitizeAttribution(f.attribution);

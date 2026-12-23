@@ -86,8 +86,13 @@ export interface RequestContext {
   clickIds: Record<string, string>;
 }
 
-/** Read the visitor behind `req`. `body.attribution` is what the form sent (lib/attribution.ts); it is cleaned here. */
-export function requestContext(req: NextRequest, body?: { attribution?: unknown }): RequestContext {
+/**
+ * Read the visitor behind `req`. `body.attribution` is what the form sent
+ * (lib/attribution.ts); it is cleaned here. `body.optedOut` is the page saying
+ * it treated the visitor as opted out (lib/privacy.ts `optOutNote`): only the
+ * value `true` counts, and it can only switch reporting off.
+ */
+export function requestContext(req: NextRequest, body?: { attribution?: unknown; optedOut?: unknown }): RequestContext {
   const h = req.headers;
   const cookie = h.get('cookie');
   return contextFrom({
@@ -105,6 +110,7 @@ export function requestContext(req: NextRequest, body?: { attribution?: unknown 
     ip: getClientIp(req),
     ga: gaIdsFromCookies(cookie),
     attribution: body?.attribution,
+    browserOptedOut: body?.optedOut === true,
   });
 }
 

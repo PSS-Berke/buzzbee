@@ -88,6 +88,17 @@ export function isOptedOut(): boolean {
   return bbState().optedOut;
 }
 
+/**
+ * What a form adds to whatever it sends our own server: `{ optedOut: true }`
+ * when this page treated the visitor as opted out, and nothing for everybody
+ * else. The server's rule for Europe reads the country of the connection, the
+ * page's reads the device's time zone, and this is how the server hears of it
+ * when only the page could tell (lib/request-context.ts).
+ */
+export function optOutNote(): { optedOut?: true } {
+  return isOptedOut() ? { optedOut: true } : {};
+}
+
 /** True when the browser sends Global Privacy Control. */
 export function hasGpc(): boolean {
   return bbState().gpc;
