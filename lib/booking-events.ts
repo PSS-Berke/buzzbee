@@ -2,6 +2,7 @@ import 'server-only';
 import { findOwnRecentBooking, savedBookingEventId } from './booking-queries';
 import {
   reportBookingWith,
+  startReport,
   whoHoldsSlotWith,
   type BookingReportInput,
   type SlotHolder,
@@ -17,11 +18,12 @@ import type { Q } from './sql-types';
 
 // The tracking side of a booking, for app/api/reserve/route.ts.
 //
-// When a booking is saved the route answers the customer first. Then, with the
-// customer already on their way to the confirmation page, `reportBooking` keeps
-// our own record of where the booking came from and tells Google Analytics
-// (`generate_lead`) and Meta (`Schedule`) about it. A slow or broken Google or
-// Meta can therefore never hold a booking up, and nothing here can throw.
+// The moment a booking is saved, `reportBooking` starts keeping our own record
+// of where the booking came from and telling Google Analytics (`generate_lead`)
+// and Meta (`Schedule`) about it. Nobody waits for that: the route goes on to
+// the Teams meeting, the emails and the customer's answer, and the report is
+// seen through after the answer is sent. A slow or broken Google or Meta can
+// therefore never hold a booking up, and nothing here can throw.
 //
 // Why from the server at all: the browser's own copy on /appointment/confirmed
 // only arrives if the visitor's browser lets the tags load and stays long enough
@@ -104,11 +106,8 @@ export function serverOwnsLead(ctx: RequestContext): boolean {
   return ctx.live && gaConfigured();
 }
 
-/**
- * Keep our record of the booking and report it to Google Analytics and Meta.
- * Call it inside `after()`. Never throws.
- */
-export async function reportBooking(input: BookingReportInput): Promise<void> {
+/** Keep our record of the booking and report it to Google Analytics and Meta. Never throws. */
+async function report(input: BookingReportInput): Promise<void> {
   try {
     await reportBookingWith(
       { recordContext, sendOnce, recordSkip, sendGa, sendMeta, gaConfigured, metaConfigured, value: bookingValueUsd() },
@@ -117,4 +116,16 @@ export async function reportBooking(input: BookingReportInput): Promise<void> {
   } catch (err) {
     console.error(`${TAG} ${input.eid} not reported`, err instanceof Error ? err.name : 'error');
   }
+}
+
+/**
+ * Keep our record of the booking and report it to Google Analytics and Meta,
+ * starting now. Call it the moment the booking is saved, with Next's `after`
+ * as `later`: the report runs while the route gets on with the Teams meeting
+ * and the emails, and `after` sees it through once the customer has their
+ * answer (lib/booking-report.ts `startReport` says why it must not start any
+ * later). Nothing waits for it, and it never throws.
+ */
+export function reportBooking(input: BookingReportInput, later: (work: () => Promise<void>) => void): void {
+  startReport(() => report(input), later);
 }

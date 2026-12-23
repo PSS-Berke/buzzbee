@@ -249,6 +249,12 @@ export function leadDecision(o: {
  * The "Lead" event for one new signup, as lib/meta-server.ts `sendMeta` takes
  * it. The email goes as a hash, never as typed. The only other word in it is
  * which form the signup came from.
+ *
+ * `sourceUrl` is the page the form was on, as the request gave it. The footer
+ * form is on the senior page too, and a hashed email must never travel with
+ * that page's address. That is seen to where the event is put together for
+ * Meta (lib/server-event-shapes.ts `metaEventBody`), for this event and every
+ * other, so there is no rule to remember here.
  */
 export function leadEvent(o: {
   id: number;

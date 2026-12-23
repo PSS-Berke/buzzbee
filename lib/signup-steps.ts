@@ -1,5 +1,6 @@
 // The steps of one email signup, in order: turn a robot away, check the
-// address, save it, send the email that form promised, and say what happened.
+// address, save it, send the email that form promised (the quiz's at most
+// three times a day to one inbox), and say what happened.
 // Then, once the customer has their answer, save where they came from and tell
 // Meta if that is switched on.
 //
@@ -56,6 +57,11 @@ export interface SignupSteps {
   insert(row: { email: string; source: SignupSource | 'unknown' } & SignupTags): Promise<{ inserted: boolean; id: number | null }>;
   /** True the first time ever for this inbox, false every time after (lib/db.ts). */
   claimWelcome(emailCanonical: string): Promise<boolean>;
+  /**
+   * May this inbox be sent one more "your match" email today? Counts the
+   * asking, so ask only when one is about to be sent (lib/rate-limit.ts `quizEmail`).
+   */
+  quizEmailAllowed(emailCanonical: string): Promise<boolean>;
   /** The "your match" email for a quiz signup (lib/email.ts). */
   sendQuizMatch(match: { email: string } & QuizMatch): Promise<void>;
   /** The sleep guide email (lib/email.ts). */
@@ -92,6 +98,29 @@ function readContext(steps: SignupSteps, body: SignupBody): RequestContext | und
   } catch (err) {
     console.error(`${TAG} could not read the request context`, err instanceof Error ? err.name : 'error');
     return undefined;
+  }
+}
+
+/**
+ * May one more "your match" email go to this inbox today? Never throws.
+ *
+ * Why there is a limit: that email is sent each time it is asked for, and the
+ * form takes any address. Without one, a stranger could have the site write to
+ * somebody else's inbox over and over, from the same sending name that carries
+ * booking confirmations. Three a day covers anyone retaking the quiz.
+ *
+ * The inbox is counted in its canonical form, so the same Gmail inbox written
+ * with dots or a plus tag is one inbox, as for the guide. A count that cannot
+ * be read lets the email through, like every other limit on the site
+ * (lib/rate-limit.ts): the signup has just been saved, so the database is up.
+ */
+async function mayEmailMatch(steps: SignupSteps, email: string): Promise<boolean> {
+  try {
+    return await steps.quizEmailAllowed(canonicalizeEmail(email));
+  } catch (err) {
+    // Only the kind of failure: the details could hold the customer's address.
+    console.error(`${TAG} quiz match email limit not checked`, err instanceof Error ? err.name : 'error');
+    return true;
   }
 }
 
@@ -193,8 +222,16 @@ export async function signupWith(
   // asked for their result twice. The once-ever guide welcome is deliberately
   // left unclaimed here, so a quiz taker can still request the guide later and
   // actually receive it.
+  //
+  // It IS held to three a day for one inbox (`mayEmailMatch`). Past that the
+  // signup is saved and answered exactly as below; only the email is left out.
   if (quiz) {
-    await steps.sendQuizMatch({ email, ...quiz }).catch((err) => console.error(`${TAG} quiz match email failed`, err));
+    if (await mayEmailMatch(steps, email)) {
+      await steps.sendQuizMatch({ email, ...quiz }).catch((err) => console.error(`${TAG} quiz match email failed`, err));
+    } else {
+      // No address here: logs are no place for a customer's email.
+      console.warn(`${TAG} quiz match email limit reached for one inbox; signup saved without the email`);
+    }
   } else if (shouldWelcome) {
     // Welcome email fires at most once per inbox, ever. Failures are logged, not fatal.
     await steps.sendGuide(email).catch((err) => console.error(`${TAG} user email failed`, err));

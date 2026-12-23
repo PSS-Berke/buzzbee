@@ -4,6 +4,7 @@
 // password. Pure functions: the same input always gives the same output.
 
 import { createHash } from 'node:crypto';
+import { metaPageAddress } from './booking-shapes';
 // A type only, so nothing from the server-only sender is loaded here.
 import type { MetaVisitor } from './meta-server';
 
@@ -101,7 +102,10 @@ export interface MetaEventInput {
   at?: Date;
   /** Where it happened. A showroom sale is `physical_store`. Default `website`. */
   actionSource?: MetaActionSource;
-  /** The page it happened on, origin and path only. Website events need it. */
+  /**
+   * The page it happened on, origin and path only. Website events need it.
+   * With `contact`, the senior page goes out as the front page (`metaEventBody`).
+   */
   sourceUrl?: string;
   /** What the visitor's browser told us (lib/request-context.ts `requestContext`). */
   visitor?: MetaVisitor;
@@ -130,6 +134,26 @@ export function metaEventTooOld(opts: Pick<MetaEventInput, 'at' | 'actionSource'
 }
 
 /**
+ * The page address Meta is given with an event.
+ *
+ * An event that carries the customer's hashed contact details never names the
+ * senior page: that page is for guests 65 and older, and the two together
+ * would give a customer's age away (the rule is written out in
+ * lib/booking-shapes.ts, above `metaPageAddress`). Such an event gives the
+ * site's front page instead. An event with no contact details keeps its page.
+ *
+ * It is applied here, where every event to Meta is put together, and not by
+ * each sender: a signup made in the footer of the senior page once went out
+ * with its real address because its sender had no such rule of its own. A new
+ * sender cannot forget a rule it never has to know.
+ */
+function metaSourceUrl(opts: Pick<MetaEventInput, 'sourceUrl' | 'contact'>): string | undefined {
+  if (!opts.sourceUrl) return undefined;
+  const withContact = Object.keys(opts.contact ?? {}).length > 0;
+  return withContact ? metaPageAddress(opts.sourceUrl) : opts.sourceUrl;
+}
+
+/**
  * The body of one Conversions API request: always exactly one event, so one bad
  * event can never take others down with it.
  */
@@ -137,6 +161,7 @@ export function metaEventBody(opts: MetaEventInput, nowMs: number = Date.now()):
   const website = (opts.actionSource ?? 'website') === 'website';
   const { fbp, fbc, ip, userAgent } = opts.visitor ?? {};
   const atMs = metaEventMs(opts.at, nowMs);
+  const sourceUrl = website ? metaSourceUrl(opts) : undefined;
   return {
     data: [
       {
@@ -144,7 +169,7 @@ export function metaEventBody(opts: MetaEventInput, nowMs: number = Date.now()):
         event_time: Math.floor(atMs / 1000),
         event_id: opts.eventId,
         action_source: website ? 'website' : 'physical_store',
-        ...(website && opts.sourceUrl ? { event_source_url: opts.sourceUrl } : {}),
+        ...(sourceUrl ? { event_source_url: sourceUrl } : {}),
         user_data: {
           ...opts.contact,
           ...(fbp ? { fbp } : {}),

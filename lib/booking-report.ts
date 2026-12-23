@@ -1,7 +1,8 @@
 // What the server does about tracking once a booking is saved: keep our own
 // record of where it came from, and tell Google Analytics and Meta about it,
-// each exactly once and only for a visitor who may be reported. And what it
-// answers when a booking is refused because its time slot is already held.
+// each exactly once and only for a visitor who may be reported. When that
+// starts (`startReport`). And what the server answers when a booking is
+// refused because its time slot is already held.
 //
 // lib/booking-events.ts is the door the booking route uses; it hands these
 // steps the real database and the real senders. They live here, with those
@@ -89,6 +90,11 @@ export function skipReason(ctx: RequestContext): 'internal' | 'bot' | 'opted_out
  *   reloaded page, another tab or device), or one whose form we cannot name.
  *   They are told they are booked. That booking was counted when it was made,
  *   so this time nothing is.
+ *
+ * A booking with no record of its form is never taken for this very form: that
+ * would count a booking twice whenever a record was lost. So the record has to
+ * be there by the time a second press can arrive, which is why it is written
+ * the moment the booking is saved (`startReport`).
  */
 export type SlotHolder = 'someone_else' | 'this_form' | 'this_visitor';
 
@@ -168,7 +174,8 @@ async function safely(what: string, eid: string, step: () => Promise<unknown>): 
 
 /**
  * Save where the booking came from and send it to Google Analytics and Meta.
- * Runs after the customer has their answer. Never throws.
+ * Started the moment the booking is saved and waited for by nobody
+ * (`startReport`). Never throws.
  *
  * - Our own record (`tracking_context`) is kept for every booking made on the
  *   live site, with the ids left out for a visitor who opted out.
@@ -226,6 +233,9 @@ export async function reportBookingWith(deps: BookingReportDeps, b: BookingRepor
         eventId: eid,
         // The page the booking was made on. The senior page is not named here,
         // because this event carries the customer's hashed contact details.
+        // Every event to Meta is held to that by its address
+        // (lib/server-event-shapes.ts `metaEventBody`). A booking is also held
+        // to it by its offer, whatever page the request says it came from.
         sourceUrl: metaPageAddress(ctx.pageUrl, b.offer),
         visitor: ctx.meta,
         contact: metaContact(b.record),
@@ -235,4 +245,41 @@ export async function reportBookingWith(deps: BookingReportDeps, b: BookingRepor
   };
 
   await Promise.all([safely('our record', eid, ours), safely('generate_lead', eid, google), safely('Schedule', eid, meta)]);
+}
+
+// ── When the report starts ──────────────────────────────────────────────────
+
+/**
+ * Start a saved booking's report now, and have it seen through once the
+ * customer has their answer.
+ *
+ * `report` begins the moment this is called, and the booking route calls it as
+ * soon as the booking is saved. Our own record of the booking, which says
+ * which form made it, is then one database call behind the booking itself.
+ *
+ * It used to be written only after the Teams meeting and the emails, seconds
+ * later. A visitor whose answer was lost on the way, and who pressed again
+ * inside those seconds, found no record yet. They were told "duplicate"
+ * (`whoHoldsSlotWith`), and their browser counted nothing for a real booking.
+ *
+ * Nothing here waits for the report, so the customer waits no longer than
+ * before. `later` is Next's `after`: it keeps the server going, once the
+ * answer is sent, until the report is done. Never throws.
+ */
+export function startReport(report: () => Promise<void>, later: (work: () => Promise<void>) => void): void {
+  let reporting: Promise<void>;
+  try {
+    // A report that fails logs that itself. It is caught here as well: while
+    // the customer still waits, nobody else is there to catch it.
+    reporting = report().catch(() => undefined);
+  } catch {
+    return;
+  }
+  try {
+    later(() => reporting);
+  } catch (err) {
+    // The booking is saved and its report is on its way. Failing to line up
+    // the wait for it must not undo either.
+    console.error(`${TAG} report not seen through`, err instanceof Error ? err.name : 'error');
+  }
 }

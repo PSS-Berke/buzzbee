@@ -22,7 +22,8 @@ import { createVideoMeeting } from '@/lib/teams';
 
 export const runtime = 'nodejs';
 // The customer has their answer in a second or two. The reports to Google and
-// Meta run after it, and this gives them room to finish when one is slow.
+// Meta start when the booking is saved and may still be going after that
+// answer, and this gives them room to finish when one is slow.
 export const maxDuration = 60;
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -315,19 +316,28 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  // The booking is saved. Reporting it to Google and Meta, and keeping our own
-  // record of where it came from, happens after the customer has their answer
-  // (lib/booking-events.ts), so a slow Google or Meta never keeps them waiting.
+  // The booking is saved. Keeping our own record of where it came from, and
+  // reporting it to Google and Meta, starts right here and is waited for by
+  // nobody (lib/booking-events.ts): a slow Google or Meta never keeps the
+  // customer waiting, and `after` sees the report through once they have their
+  // answer.
+  //
+  // It starts now, and not after that answer, because our record is how a
+  // second press of this same form is recognised (`whoHoldsSlot` above). The
+  // Teams meeting and the emails below take seconds. A visitor who lost their
+  // signal and pressed again inside those seconds used to find no record yet,
+  // and then their browser counted nothing for the booking.
   if (ctx) {
-    after(() =>
-      reportBooking({
+    reportBooking(
+      {
         ctx,
         eid,
         reservationId,
         record: { email: record.email, phone: record.phone, name: record.name },
         offer,
         mode,
-      })
+      },
+      (work) => after(work)
     );
   }
 

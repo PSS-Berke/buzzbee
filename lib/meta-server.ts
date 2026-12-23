@@ -49,11 +49,16 @@ export interface MetaVisitor {
   fbc?: string;
   ip?: string;
   userAgent?: string;
-  /** Browser sent Global Privacy Control: no contact details, limited data use. */
+  /**
+   * Read by nothing, and on its way out. lib/request-shapes.ts `contextFrom`
+   * still sets it for a visitor who opted out, and it can only be taken off
+   * here together with that line. It changes nothing that is sent: an
+   * opted-out visitor's event never goes to Meta at all (`sendMeta` below).
+   */
   optedOut?: boolean;
 }
 
-/** Sends run after the customer has their answer, so waiting for a slow reply costs them nothing. */
+/** No customer waits for a send (each runs beside their answer or after it), so waiting for a slow reply costs them nothing. */
 const SEND_TIMEOUT_MS = 10_000;
 
 /** True when the Conversions API token is set, so the server can report to Meta. */
