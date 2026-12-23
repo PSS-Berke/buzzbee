@@ -7,20 +7,14 @@
 // request, so tests can check every rule with plain values: no server, no
 // network. Pure functions: the same input always gives the same output.
 
-import { clickIds, sanitizeAttribution, withoutClickIds, type Attribution, type Touch } from './attribution';
+import { clickIds, sameArrival, sanitizeAttribution, withoutClickIds, type Attribution, type Touch } from './attribution';
 import { channelGroup, channelLabel, standsBack } from './channels';
 // Types only, so nothing from the server-only modules is loaded here.
 import type { ContextKind, TrackingContextInput } from './marketing-db';
 import type { MetaVisitor } from './meta-server';
 import type { RequestContext } from './request-context';
 import { optedOutFromRequest } from './privacy';
-import {
-  BOT_UA_RE,
-  CONSENT_COUNTRIES,
-  COOKIES,
-  LIVE_HOST_RE,
-  MAX_PATH_TOUCHES,
-} from './tracking-config';
+import { BOT_UA_RE, COOKIES, LIVE_HOST_RE, MAX_PATH_TOUCHES } from './tracking-config';
 
 // ── Small readers ───────────────────────────────────────────────────────────
 
@@ -52,11 +46,19 @@ export function parseCookies(header: string | null | undefined): Record<string, 
  * Phone, tablet or desktop, from the browser's name for itself. An Android
  * phone says "Mobile" and an Android tablet does not. A newer iPad calls itself
  * a Mac, so it counts as a desktop: nothing in the request tells them apart.
+ *
+ * Four questions, in this order. "Mobile" is asked before "Android" with no
+ * "Mobile" because the browsers inside the Instagram, Threads, Pinterest and
+ * Snapchat apps write "Android" a second time, after the word "Mobile"
+ * ("... Mobile Safari/537.36 Instagram 309.1 Android (33/13; ...)"). Asked the
+ * other way round, that second "Android" made every Android phone inside
+ * those apps a tablet.
  */
 export function deviceClass(userAgent: string | null | undefined): 'phone' | 'tablet' | 'desktop' {
   const ua = userAgent ?? '';
-  if (/ipad|tablet|playbook|silk|android(?!.*mobile)/i.test(ua)) return 'tablet';
-  if (/mobi|iphone|ipod|android/i.test(ua)) return 'phone';
+  if (/ipad|tablet|playbook|silk/i.test(ua)) return 'tablet';
+  if (/mobi|iphone|ipod/i.test(ua)) return 'phone';
+  if (/android/i.test(ua)) return 'tablet';
   return 'desktop';
 }
 
@@ -70,13 +72,6 @@ export function regionFrom(country: string | null | undefined, region: string | 
   if (!c || !r) return undefined;
   if (!/^[A-Z]{2}$/.test(c) || !/^[A-Z0-9]{1,3}$/.test(r)) return undefined;
   return `${c}-${r}`;
-}
-
-const CONSENT_COUNTRY_SET = new Set<string>(CONSENT_COUNTRIES);
-
-/** True for a country in Europe, where a visitor must say yes before any ad tracking. */
-export function isConsentCountry(country: string | null | undefined): boolean {
-  return Boolean(country && CONSENT_COUNTRY_SET.has(country.trim().toUpperCase()));
 }
 
 /**
@@ -225,10 +220,6 @@ export interface RequestFacts {
   nowMs?: number;
 }
 
-function sameArrival(a: Touch, b: Touch): boolean {
-  return a.at === b.at && a.landing === b.landing;
-}
-
 /**
  * The arrivals a conversion came with, oldest first: the full list when the
  * browser sent one, else the first and the latest it remembers (a page opened
@@ -316,8 +307,9 @@ export function contextFrom(f: RequestFacts): RequestContext {
 
   const sent = sanitizeAttribution(f.attribution);
   const creditedAsSent = creditedArrival(sent);
-  // The names are read now, while the arrivals still hold their click ids: a
-  // Meta click id is what tells "Instagram ad" from "Instagram (not an ad)".
+  // The name and the bucket are read here, once, from the arrival as it was
+  // sent. They would read the same after its click ids are taken out below
+  // (lib/channels.ts reads the kind of an id as it reads the id).
   const channel = creditedAsSent ? channelLabel(creditedAsSent) : undefined;
   const group = channelGroup(creditedAsSent);
 
@@ -464,7 +456,9 @@ export function contextRowFrom(
     opted_out: ctx.optedOut,
     internal: ctx.internal,
     ga_client_id: ctx.optedOut ? null : cut(ctx.ga.clientId, 64),
-    ga_session_id: ctx.optedOut ? null : cut(ctx.ga.sessionId, 32),
+    // Never saved. It is an id for this visit in this browser, and nothing reads
+    // it back: the booking and order events carry it straight from the request.
+    ga_session_id: null,
     fbp: ctx.optedOut ? null : (ctx.meta.fbp ?? null),
     fbc: ctx.optedOut ? null : (ctx.meta.fbc ?? null),
     click_ids: ctx.optedOut ? {} : ctx.clickIds,

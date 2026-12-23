@@ -7,7 +7,8 @@ import { sendAdminReservationEmail, sendUserReservationEmail } from '@/lib/email
 import { bookingDateError, isValidSlot } from '@/lib/slots';
 import { isOpenSlot } from '@/lib/availability';
 import { getClientIp, rateLimit } from '@/lib/rate-limit';
-import { describeAttribution, sanitizeAttribution } from '@/lib/attribution';
+import { sanitizeAttribution } from '@/lib/attribution';
+import { describeAttribution } from '@/lib/attribution-describe';
 import {
   bookingIdFromKey,
   bookingMatch,

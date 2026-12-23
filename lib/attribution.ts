@@ -12,7 +12,7 @@
  * is never sent. Every booking form, checkout and signup sends all three
  * (`readAttribution`). The server cleans them (`sanitizeAttribution`), saves
  * them next to the booking, order or signup, and shows a "Came from" row in the
- * team email (`describeAttribution`).
+ * team email (lib/attribution-describe.ts `describeAttribution`).
  *
  * What is kept: ad tags, the referring site, the landing page path (no query
  * string), and ad click ids. A click id is the ad platform's own id for one
@@ -27,9 +27,15 @@
  * kinds it had (`click_kinds`, e.g. "fbclid"), never a value: an ad whose link
  * carried nothing but a click id is then still known to be an ad
  * (`withoutClickIds`). Nothing the visitor typed is kept here.
+ *
+ * Every public page loads this file, so it must stay small: it asks its few
+ * questions of lib/touch-checks.ts and must not load lib/channels.ts, which
+ * holds the naming rules and Google's long lists of sites. The words for
+ * people ("Instagram ad") are put together on the server
+ * (lib/attribution-describe.ts).
  */
 
-import { channelLabel, isDirect, isPaymentReferrer } from './channels';
+import { isDirect, isPaymentReferrer, isUntaggedMetaLink } from './touch-checks';
 import {
   CLICK_ID_KEYS,
   CLICK_KINDS_KEY,
@@ -119,8 +125,8 @@ const MAX_LEN = 200;
 // Click ids run long, and a cut-off one matches no click.
 const MAX_CLICK_ID_LEN = 500;
 
-// The list lives in lib/tracking-config.ts so lib/channels.ts can read it
-// without loading this file (this file loads channels.ts).
+// The list lives in lib/tracking-config.ts so lib/touch-checks.ts and
+// lib/channels.ts can read it without loading this file.
 export { CLICK_ID_KEYS };
 // Every key in that list must be a text field of Touch.
 CLICK_ID_KEYS satisfies readonly TouchTextKey[];
@@ -450,13 +456,17 @@ function recordArrival(): void {
       // A tagged link on one of our own pages (the Instagram bio page tags its
       // buttons). The visitor is already here, so this is not a new arrival and
       // must not replace the ad that brought them. It only says where the visit
-      // came from when nothing else does.
+      // came from when nothing else does: after a visit with no source, and
+      // after a link clicked in Facebook or Instagram that carried nothing but
+      // Meta's click id. Instagram adds that id to the link in our profile, so
+      // without this a visitor from the bio page would be saved as an
+      // "untagged link" although the button they pressed says where they were.
       if (!owned) {
         if (!last) {
           last = touch;
           path = [...path, touch];
           lastChanged = pathChanged = true;
-        } else if (isDirect(last)) {
+        } else if (isDirect(last) || isUntaggedMetaLink(last)) {
           const before = last;
           const filled: Touch = { ...last };
           for (const k of UTM_KEYS) if (tags[k]) filled[k] = tags[k];
@@ -492,7 +502,8 @@ let arrivalRecorded = false;
  * - an address with ad tags or a click id, or a referrer from another site
  * - never a referrer from a payment page, by itself
  * - never a reload or the back button
- * - a tagged link on our own pages only fills in a visit that had no source
+ * - a tagged link on our own pages only fills in a visit that had no source,
+ *   or one that came with Meta's click id and nothing else to say what it was
  * - one of our own links (utm_source=busby) joins the path but never becomes "last"
  * - for a visitor who has opted out, the click id is left out and only its
  *   kind is kept ("gclid"). An address with a click id and nothing else is
@@ -507,11 +518,6 @@ export function captureArrival(): void {
   } catch {
     /* attribution is best effort and must never break a page */
   }
-}
-
-/** The older name for `captureArrival`. */
-export function captureTouch(): void {
-  captureArrival();
 }
 
 /**
@@ -565,11 +571,6 @@ export function stripClickIds(): void {
 
 // ── Server side: store it ───────────────────────────────────────────────────
 
-/** The arrival a step or an order is credited to: the latest one that came from somewhere. */
-export function creditedTouch(attr: Attribution | undefined): Touch | undefined {
-  return attr?.last ?? attr?.first;
-}
-
 /**
  * The latest value of each ad click id across every arrival. A visitor who came
  * from a Google ad last week and a Meta ad today has both.
@@ -589,53 +590,9 @@ export function clickIds(attr: Attribution | undefined): Record<string, string> 
   return out;
 }
 
-// ── Server side: describe it for people ─────────────────────────────────────
+// ── Shared ──────────────────────────────────────────────────────────────────
 
-// The plain names ("Instagram ad", "Google search (not an ad)") live in
-// lib/channels.ts. Exported from here too, so older imports keep working.
-export { channelLabel };
-
-function touchDetail(t: Touch): string {
-  const parts: string[] = [];
-  if (t.utm_campaign) parts.push(`campaign "${t.utm_campaign}"`);
-  if (t.utm_content) parts.push(`ad "${t.utm_content}"`);
-  if (t.utm_term) parts.push(`keyword "${t.utm_term}"`);
-  if (t.landing) parts.push(`landed on ${t.landing}`);
-  if (t.at) {
-    const d = new Date(t.at);
-    if (!Number.isNaN(d.getTime())) {
-      parts.push(
-        d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'America/Chicago' })
-      );
-    }
-  }
-  return parts.join(', ');
-}
-
-function sameArrival(a: Touch, b: Touch): boolean {
+/** The same arrival, stored twice: the browser keeps its latest arrival apart and in the path. */
+export function sameArrival(a: Touch, b: Touch): boolean {
   return a.at === b.at && a.landing === b.landing;
-}
-
-/**
- * Human summary of a booking's attribution: `lines` for the team email,
- * `oneLine` for the reservation notes. Undefined when nothing was sent (an
- * old cached page, or storage blocked).
- */
-export function describeAttribution(
-  attr: Attribution | undefined
-): { lines: string[]; oneLine: string } | undefined {
-  if (!attr || (!attr.first && !attr.last)) return undefined;
-  const { first, last } = attr;
-  const lines: string[] = [];
-  const say = (prefix: string, t: Touch) => {
-    const detail = touchDetail(t);
-    return `${prefix}${channelLabel(t)}${detail ? ` (${detail})` : ''}`;
-  };
-  if (last && (!first || !sameArrival(first, last))) {
-    lines.push(say('Latest visit: ', last));
-    if (first) lines.push(say('First visit: ', first));
-  } else if (first) {
-    lines.push(say('', first));
-  }
-  return { lines, oneLine: lines.join('; ') };
 }

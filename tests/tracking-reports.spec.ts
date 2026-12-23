@@ -677,8 +677,10 @@ test.describe('who gets the credit', () => {
   });
 
   test('a record cleaned of its click ids from now on sorts right by itself: every arrival keeps the kind of id it had', () => {
-    // The same visitor as above: an Instagram ad with no tags, then a Google ad that got the booking.
-    const metaAd: Touch = { fbclid: 'click-f-2', referrer: 'https://l.instagram.com/', landing: '/sale-booking', at: '2026-08-01T15:00:00.000Z' };
+    // The same visitor as above: an Instagram ad, then a Google ad that got the booking. The Instagram
+    // ad's link has no medium. Its campaign id beside Meta's click id is what makes it an ad: Meta adds
+    // the click id to every link, so without the campaign id it would be counted with the posts.
+    const metaAd: Touch = { fbclid: 'click-f-2', campaign_id: '120210000000009', referrer: 'https://l.instagram.com/', landing: '/sale-booking', at: '2026-08-01T15:00:00.000Z' };
     const laterAd: Touch = { ...googleAd, at: '2026-08-01T15:30:00.000Z' };
     const booking = (touches: Touch[]): BookingReportRow => ({
       ...record(laterAd, 'Paid Search', 'Google ad', { touches }),
@@ -690,7 +692,7 @@ test.describe('who gets the credit', () => {
     const [fresh] = toConversions({ bookings: [booking([metaAd, laterAd])] });
     // As the nightly clean-up and an opted-out browser leave it.
     const cleaned = [metaAd, laterAd].map(withoutClickIds);
-    expect(cleaned[0]).toEqual({ click_kinds: 'fbclid', referrer: 'https://l.instagram.com/', landing: '/sale-booking', at: '2026-08-01T15:00:00.000Z' });
+    expect(cleaned[0]).toEqual({ click_kinds: 'fbclid', campaign_id: '120210000000009', referrer: 'https://l.instagram.com/', landing: '/sale-booking', at: '2026-08-01T15:00:00.000Z' });
     const [kept] = toConversions({ bookings: [booking(cleaned)] });
 
     // The earlier ad is not the credited arrival, so nothing saved speaks for it. Its own record does.
@@ -721,6 +723,14 @@ test.describe('who gets the credit', () => {
     for (const c of CREDITS) expect(groups(withKind, c.key), c.key).toEqual(groups(emailed([bareAd, email]), c.key));
     // How such a record read before: the email took all of it, under every rule.
     for (const c of CREDITS) expect(groups(withoutKind, c.key), c.key).toEqual([['Email', 1]]);
+
+    // Meta's click id and nothing else is a post, a profile link or an ad nobody tagged. It is counted
+    // with the posts, and its kind keeps it from being taken for a typed address all the same.
+    const untagged: Touch = { fbclid: 'click-f-9', landing: '/linkinbio', at: '2026-06-03T15:00:00.000Z' };
+    const untaggedKept = emailed([withoutClickIds(untagged), email]);
+    expect(groups(untaggedKept, 'first')).toEqual([['Organic Social', 1]]);
+    expect(groups(untaggedKept, 'linear')).toEqual([['Organic Social', 0.5], ['Email', 0.5]]);
+    for (const c of CREDITS) expect(groups(untaggedKept, c.key), c.key).toEqual(groups(emailed([untagged, email]), c.key));
   });
 
   test('an ad visit whose link had no tags is still the credited one once its click id is gone', () => {

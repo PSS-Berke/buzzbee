@@ -1,6 +1,7 @@
 import type { Touch } from './attribution';
 import { SEARCH_SOURCES, SHOPPING_SOURCES, SOCIAL_SOURCES, VIDEO_SOURCES } from './source-categories';
-import { CLICK_ID_KEYS, PAYMENT_HOSTS, UTM_VOCAB } from './tracking-config';
+import { hasAdIds, hasClickId, isDirect, isPaymentReferrer, withItsClickIds } from './touch-checks';
+import { CLICK_ID_KEYS, UTM_VOCAB } from './tracking-config';
 
 /**
  * Names for where a visitor came from.
@@ -12,12 +13,18 @@ import { CLICK_ID_KEYS, PAYMENT_HOSTS, UTM_VOCAB } from './tracking-config';
  * The buckets follow Google Analytics' own "default channel group" rules, in
  * Google's order, so our numbers can be laid next to Google's. Where we know
  * more than a tagged link says, we use it:
- * - an ad platform's click id proves an ad, whatever the tags say
+ * - an ad platform's click id proves an ad, whatever the tags say. All but
+ *   Meta's: see the next point
+ * - Meta adds its click id (fbclid) to every link clicked in Facebook or
+ *   Instagram: ads, ordinary posts, the link in a profile and links in
+ *   messages alike. So that id proves an ad only on a link that is tagged as a
+ *   Meta ad, or that carries a Meta ad's own ids. Anywhere else it only says
+ *   the link was clicked there, and the tags decide (`isMetaAdClick`)
  * - so does the name of a click id that was taken out. An opted-out visitor's
  *   arrivals, and our own records after 100 days, hold no click id, only which
  *   kinds there were (`click_kinds`). Every rule here reads that name exactly
  *   as it reads the id, so an arrival keeps its name, its bucket and its
- *   credit when its ids go (`withItsClickIds` below)
+ *   credit when its ids go (lib/touch-checks.ts `withItsClickIds`)
  * - so do the two marks Google Ads adds to every ad's landing address
  *   (gad_source, gad_campaignid)
  * - our own emails and printed pieces get a bucket of their own ("Own")
@@ -38,9 +45,17 @@ import { CLICK_ID_KEYS, PAYMENT_HOSTS, UTM_VOCAB } from './tracking-config';
  * from before this upgrade are kept although they sit oddly in their bucket,
  * because bookings are saved under them: see `channelLabel`.)
  *
- * This file must not load lib/attribution.ts (that file loads this one). It
- * takes the type from there and every list from lib/tracking-config.ts.
+ * This file is for the server and the admin screens. A public page must not
+ * load it: with Google's lists of sites it is some 25 kB that no visitor's
+ * browser has a use for. The few questions a public page does ask ("is this
+ * arrival direct?") live in lib/touch-checks.ts, which loads none of this, and
+ * are handed on from here under the same names. This file must not load
+ * lib/attribution.ts either. It takes the type from there and every list from
+ * lib/tracking-config.ts.
  */
+
+// The small checks, handed on so server code can ask for them here as before.
+export { cameWithClickId, isDirect, isPaymentReferrer, type ClickIdKey } from './touch-checks';
 
 // ── The broad buckets ───────────────────────────────────────────────────────
 
@@ -84,6 +99,11 @@ const SOCIAL_AD_MEDIUMS = new Set(['paid_social', 'paid-social', 'paidsocial', '
 /** Things off the internet: a QR code, a mailer, a TV spot. One list, shared with the link builder. */
 const OFFLINE_MEDIUMS = new Set<string>(UTM_VOCAB.offlineMediums);
 
+/** A medium that says the click was paid for. "ads" and "ad" are not in Google's pattern, but `channelLabel` has always read them as paid. */
+function isPaidMedium(medium: string): boolean {
+  return PAID_MEDIUM_RE.test(medium) || medium === 'ads' || medium === 'ad';
+}
+
 /**
  * AI assistants, by the exact address a visit comes from. Only the chat
  * products: openai.com, anthropic.com and google.com are company sites or plain
@@ -123,7 +143,20 @@ const EXTRA_SOCIAL = [
   'msg',
   'th',
 ];
-const EXTRA_SEARCH = ['brave', 'search.brave.com', 'startpage', 'startpage.com', 'kagi', 'kagi.com'];
+/**
+ * The last one is the Google app on an Android phone: a search made in the app
+ * arrives from this name, not from google.com. Without it those searches would
+ * be counted as links on another site.
+ */
+const EXTRA_SEARCH = [
+  'brave',
+  'search.brave.com',
+  'startpage',
+  'startpage.com',
+  'kagi',
+  'kagi.com',
+  'com.google.android.googlequicksearchbox',
+];
 
 type SourceKind = 'search' | 'social' | 'shopping' | 'video';
 
@@ -228,6 +261,142 @@ function hostOf(url: string | undefined): string | undefined {
   }
 }
 
+// ── Meta's click id ─────────────────────────────────────────────────────────
+
+/** What a link's utm_source says when it names one of Meta's sites, and the plain name of each. */
+const META_SOURCES = new Map<string, string>([
+  ['ig', 'Instagram'],
+  ['instagram', 'Instagram'],
+  ['fb', 'Facebook'],
+  ['facebook', 'Facebook'],
+  ['meta', 'Meta'],
+  ['an', 'Meta Audience Network'],
+  ['msg', 'Messenger'],
+  ['messenger', 'Messenger'],
+]);
+
+/** One of Meta's sites written out as an address, as some links have it in utm_source. */
+const META_ADDRESS_RE = /(^|\.)(facebook\.com|instagram\.com|messenger\.com|threads\.net|threads\.com|fb\.com|fb\.me)$/;
+
+/**
+ * Meta's sites, and the other places people buy ads, as the first word of a
+ * source somebody wrote by hand: "facebook_ads", "FacebookAds", "meta ads",
+ * "google_ads". Only words that can hardly mean anything else.
+ */
+const META_WORDS = new Set(['facebook', 'fb', 'instagram', 'ig', 'meta', 'messenger', 'threads']);
+const OTHER_AD_WORDS = new Set([
+  'google',
+  'gads',
+  'adwords',
+  'bing',
+  'microsoft',
+  'tiktok',
+  'youtube',
+  'pinterest',
+  'nextdoor',
+  'yelp',
+  'linkedin',
+  'snapchat',
+  'snap',
+  'reddit',
+  'twitter',
+]);
+
+/**
+ * Is the first word of this source (lower case) one of these? As it stands, or
+ * without an "ad" or "ads" written onto its end. ("threads" is asked as it
+ * stands first: it ends in "ads" by itself.)
+ */
+function beginsWithOneOf(words: ReadonlySet<string>, source: string): boolean {
+  const first = source.split(/[\s_+|/-]/, 1)[0];
+  return words.has(first) || words.has(first.replace(/ads?$/, ''));
+}
+
+/** Does this utm_source (lower case) name one of Meta's sites? "th" is what Meta's own ad links write for Threads. */
+function namesMetaSite(source: string): boolean {
+  return META_SOURCES.has(source) || source === 'th' || META_ADDRESS_RE.test(source) || beginsWithOneOf(META_WORDS, source);
+}
+
+/**
+ * Does this utm_source (lower case) name a place we know that is not Meta's:
+ * another ad platform, a search engine, an AI assistant, an email, or one of
+ * the link builder's own sources? "google_ads" does, by its first word. A word
+ * nobody knows ("spring-push") names no such place.
+ */
+function namesAnotherPlace(source: string): boolean {
+  if (!source || namesMetaSite(source)) return false;
+  return (
+    UTM_VOCAB.sources.some((known) => known.value === source) ||
+    source === 'microsoft' ||
+    source === 'sms' ||
+    EMAIL_VALUES.has(source) ||
+    AI_ASSISTANTS.has(source.replace(/^www\./, '')) ||
+    beginsWithOneOf(OTHER_AD_WORDS, source) ||
+    sourceKind(source) !== undefined
+  );
+}
+
+/**
+ * Did a Meta ad bring this arrival? Ask it of an arrival that has been through
+ * `withItsClickIds`.
+ *
+ * Meta adds its click id to every link clicked in Facebook or Instagram, so
+ * the id alone proves nothing. It proves an ad only when two things hold for
+ * the link itself:
+ * - it says "ad": its medium is a paid one or a banner, or it has no medium and
+ *   carries a Meta ad's own ids (campaign, ad set, ad, or utm_id)
+ * - its source does not say it was somebody else's ad: the source is empty,
+ *   names one of Meta's sites ("facebook", or "facebook_ads" in somebody's own
+ *   words), or is a word nobody knows ("spring-push") on a link that carries a
+ *   Meta ad's own ids. The source is judged the same with a medium and
+ *   without, so a link that says more about itself is never taken for less.
+ * On any other link the id only says somebody clicked it there: a link tagged
+ * as a Google or TikTok ad that was passed on in Facebook is still that ad, a
+ * tagged post is a post, and a link with no tags at all cannot be told from a
+ * post. So every ad on Facebook and Instagram has to be tagged to be counted
+ * as one (the health screen asks for it and counts the links that are not).
+ */
+function isMetaAdClick(t: Touch): boolean {
+  if (!t.fbclid) return false;
+  const source = t.utm_source?.trim().toLowerCase() ?? '';
+  const medium = t.utm_medium?.trim().toLowerCase() ?? '';
+  const ids = hasAdIds(t);
+  const saysAd = medium ? isPaidMedium(medium) || DISPLAY_MEDIUMS.has(medium) : ids;
+  return saysAd && (!source || namesMetaSite(source) || (ids && !namesAnotherPlace(source)));
+}
+
+/**
+ * The arrival as the bucket and the name read it: with a stand-in for every
+ * click id that was taken out (`withItsClickIds`), and without a Meta click id
+ * that proves no ad (`isMetaAdClick`). Every rule further down can then treat
+ * a Meta click id like any other platform's: where one is left, an ad brought
+ * the visitor.
+ *
+ * `passedOn` says such an id was there and was left out: the link was clicked
+ * in Facebook or Instagram, and nothing more is known from the id.
+ *
+ * With it goes the id Google puts on its free product listings (srsltid). It is
+ * no ad's mark, and it stays in an address that is copied from a listing and
+ * shared. Beside Meta's click id it says where the address was copied, not
+ * where the visitor clicked, so such a link is read as the same link without
+ * it. (`isUntaggedMetaLink` in lib/touch-checks.ts looks past it too.)
+ */
+function asRead(touch: Touch): { t: Touch; passedOn: boolean } {
+  const t = withItsClickIds(touch);
+  if (!t.fbclid || isMetaAdClick(t)) return { t, passedOn: false };
+  const rest = { ...t };
+  delete rest.fbclid;
+  delete rest.srsltid;
+  return { t: rest, passedOn: true };
+}
+
+/** Where a link with Meta's click id was clicked, as far as the site it came from says. */
+function metaPlace(ref: string | undefined): 'Instagram' | 'Facebook' | 'Facebook or Instagram' {
+  if (ref?.includes('instagram')) return 'Instagram';
+  if (ref?.includes('facebook') || ref === 'fb.me' || ref === 'm.facebook.com') return 'Facebook';
+  return 'Facebook or Instagram';
+}
+
 /**
  * The bucket a touch belongs to. The first rule that fits decides, so the order
  * below is the order of trust: what we know for certain first, a guess from the
@@ -235,7 +404,7 @@ function hostOf(url: string | undefined): string | undefined {
  */
 export function channelGroup(touch?: Touch): ChannelGroup {
   if (!touch) return 'Direct';
-  const t = withItsClickIds(touch);
+  const { t, passedOn } = asRead(touch);
 
   // A link in our own email or on our own printed piece. First, because such a
   // touch never takes the credit (lib/attribution-models.ts), whatever else its
@@ -244,8 +413,7 @@ export function channelGroup(touch?: Touch): ChannelGroup {
 
   const source = t.utm_source?.trim().toLowerCase() ?? '';
   const medium = t.utm_medium?.trim().toLowerCase() ?? '';
-  // "ads" and "ad" are not in Google's pattern, but `channelLabel` has always read them as paid.
-  const paid = PAID_MEDIUM_RE.test(medium) || medium === 'ads' || medium === 'ad';
+  const paid = isPaidMedium(medium);
   const display = DISPLAY_MEDIUMS.has(medium);
 
   // 1. An ad platform's click id (or what is left of one that was taken out,
@@ -260,10 +428,11 @@ export function channelGroup(touch?: Touch): ChannelGroup {
   }
   if (t.dclid) return 'Display';
   if (t.ttclid || t.twclid || t.li_fat_id || t.epik || t.sccid || t.rdt_cid) return 'Paid Social';
-  // Facebook adds its id to every link, ads and ordinary posts alike. It only
-  // means an ad when the link is tagged as one, or not tagged at all.
-  if (t.fbclid && (!medium || paid || display)) return 'Paid Social';
-  // Google's free product listings add this one. Not an ad.
+  // A Meta click id is still here only where the link itself says it is a Meta
+  // ad (`asRead`). On every other link it was left out, and the tags decide.
+  if (t.fbclid) return 'Paid Social';
+  // Google's free product listings add this one. Not an ad. (Beside a Meta
+  // click id that proves no ad it was left out with that one, see `asRead`.)
   if (t.srsltid && !paid && !display) return 'Organic Shopping';
 
   // 2. A medium that names its channel outright.
@@ -304,7 +473,13 @@ export function channelGroup(touch?: Touch): ChannelGroup {
     return 'Referral';
   }
 
-  // 4. No tags: go by the site the visitor came from.
+  // 4. No tags. A link clicked in Facebook or Instagram that says nothing
+  //    about itself: a post, the link in a profile, a link in a message, or an
+  //    ad nobody tagged. It cannot be told which, so it is counted with the
+  //    posts. Never as a direct visit, also when the app sent no referring site.
+  if (passedOn) return 'Organic Social';
+
+  //    Else go by the site the visitor came from.
   const host = hostOf(t.referrer);
   // Back from Stripe or PayPal is our own checkout, not a link on another site.
   if (!host || isPaymentReferrer(host)) return 'Direct';
@@ -317,17 +492,6 @@ export function channelGroup(touch?: Touch): ChannelGroup {
 }
 
 // ── The plain name ──────────────────────────────────────────────────────────
-
-const META_SOURCES = new Map<string, string>([
-  ['ig', 'Instagram'],
-  ['instagram', 'Instagram'],
-  ['fb', 'Facebook'],
-  ['facebook', 'Facebook'],
-  ['meta', 'Meta'],
-  ['an', 'Meta Audience Network'],
-  ['msg', 'Messenger'],
-  ['messenger', 'Messenger'],
-]);
 
 const PAID_MEDIUMS = new Set(['paid', 'cpc', 'ppc', 'paidsocial', 'paid_social', 'paid-social', 'ads', 'ad', 'display']);
 
@@ -384,14 +548,68 @@ function taggedName(source: string | undefined, byMedium: string | undefined): s
 }
 
 /**
+ * The sites the link builder offers as a source that had no name of their own,
+ * by the word that goes into utm_source. Written out here, not read from the
+ * builder's pick-list: these names are saved with bookings, and rewording a
+ * pick-list must not rename them.
+ */
+const BUILDER_SITES = new Map<string, string>([
+  ['tiktok', 'TikTok'],
+  ['youtube', 'YouTube'],
+  ['pinterest', 'Pinterest'],
+  ['nextdoor', 'Nextdoor'],
+  ['yelp', 'Yelp'],
+]);
+
+/** The two sources the link builder offers that are not sites: somebody else's link, and the showroom. */
+const BUILDER_PLACES = new Map<string, string>([
+  ['partner', 'Partner'],
+  ['showroom', 'Showroom'],
+]);
+
+/**
+ * A plain name for a link made with the link builder's own words, where no
+ * rule further up has named it. These used to show their raw tags
+ * ("tiktok / paid_social"). No pair of source and medium the builder offers
+ * does now (tests/tracking-server-pure.spec.ts walks every pair).
+ *
+ * `ad` is a medium the names have always read as an ad's ("cpc", "paid_social",
+ * "display" and the other words in `PAID_MEDIUMS`). Beside it only the
+ * builder's two other words are named, "social" and "referral". Each name says
+ * what the bucket says: an ad in a paid bucket, "(not an ad)" in Organic
+ * Social, a search in Organic Search, a link in Referral, ours in Own.
+ */
+function builderName(source: string | undefined, medium: string | undefined, ad: boolean): string | undefined {
+  if (!source || !medium) return undefined;
+  const post = medium === 'social';
+  if (!ad && !post && medium !== 'referral') return undefined;
+  // Our own source is in the bucket "Own" whatever its medium.
+  if (source === UTM_VOCAB.ownedSource) return 'Our own link';
+  // A search engine with a paid medium is a "Google ad" or a "Microsoft (Bing)
+  // ad" further up. What is left here is the medium "social ad", which the
+  // bucket counts as a social ad.
+  if (source === 'google') return ad ? 'Google social ad' : post ? 'Google (not an ad)' : 'Google search (not an ad)';
+  if (source === 'bing') return ad ? 'Microsoft (Bing) social ad' : post ? 'Bing (not an ad)' : 'Bing search (not an ad)';
+  const site = BUILDER_SITES.get(source);
+  // A visit from Yelp has always been called "Yelp". A tagged link there keeps to that one name.
+  if (site) return ad ? `${site} ad` : site === 'Yelp' ? site : `${site} (not an ad)`;
+  const place = BUILDER_PLACES.get(source);
+  if (place) return ad ? `${place} ad` : post ? `${place} (not an ad)` : `${place} link`;
+  return undefined;
+}
+
+/**
  * Short label for a touch, e.g. "Instagram ad" or "Google search (not an ad)".
  *
  * These names are saved with every order and booking, so a touch that had a
  * name before must keep it: change one and the same source shows up as two rows
- * in every report. New names are only given where the old answer was the raw
- * tags, "Link on <site>", or nothing. These are the exceptions, and there are
- * no others (tests/tracking-server-pure.spec.ts runs the old rules beside
- * these over thousands of arrivals and sorts every difference into this list):
+ * in every report. New names are given where the old answer was the raw tags,
+ * "Link on <site>", or nothing: a medium that names its channel, an AI
+ * assistant, another ad platform's click id, and every pair of source and
+ * medium the link builder offers (`builderName`). Beyond that these are the
+ * exceptions, and there are no others (tests/tracking-server-pure.spec.ts runs
+ * the old rules beside these over thousands of arrivals and sorts every
+ * difference into this list):
  * - Gemini, which used to read as a Google search because its address ends in
  *   google.com. It is named as the assistant, or by its medium as below.
  * - A link whose medium names its channel outright while its source names a
@@ -404,21 +622,44 @@ function taggedName(source: string | undefined, byMedium: string | undefined): s
  *   link shared there, so the name used to say "Facebook or Instagram ad" of
  *   an emailed link somebody passed on.
  * - A search engine tagged as a social ad ("google" with "paid_social") is in
- *   Paid Social, so it is no longer called a "Google ad". It shows its tags as
- *   written, as every site without a rule of its own does.
+ *   Paid Social, so it is no longer called a "Google ad". It reads "Google
+ *   social ad" (and "Microsoft (Bing) social ad"; a source written
+ *   "microsoft" shows its tags).
  * - A Meta site tagged "paid social", with a space, was a social ad to the
  *   bucket and "(not an ad)" to the name. It is an ad to both now.
+ * - Meta's click id no longer makes an ad by itself (`isMetaAdClick`). The old
+ *   rules called every arrival that carried one a "Facebook ad", an "Instagram
+ *   ad" or a "Facebook or Instagram ad". Now:
+ *   - with no tags and no ad ids it reads "Instagram (untagged link)",
+ *     "Facebook (untagged link)" or "Facebook or Instagram (untagged link)",
+ *     by the site it came from, in Organic Social. The health screen counts
+ *     bookings under these three names, so they must stay as written.
+ *   - with tags that do not make it a Meta ad it is named as the same link is
+ *     without the id: "Google ad" for a Google ad passed on in Facebook,
+ *     "Facebook (not an ad)" for a tagged post, the site it came from for a
+ *     medium with no source, its own tags for a source only its author knows
+ *     ("spring-push / cpc"). When no site is known either, it reads "Link on
+ *     Facebook or Instagram", because it was no typed address. It carries a
+ *     tag, so it is not one of the untagged links above.
+ * - A visit from a search engine's other services (Gmail, Google Docs, Yahoo
+ *   Mail and the rest of `NOT_SEARCH_PARTS`), or from an address that only
+ *   looks like a search engine's, Instagram's or Facebook's. The bucket never
+ *   took those for a search or a social site, and the name said "Google search
+ *   (not an ad)" beside "Link on another site". The name asks the bucket's own
+ *   question now (`sourceKind`) and reads "Link on mail.google.com".
  * Links tagged in these ways are rare, and a name that denies its own bucket
  * is worse than two rows for them.
  *
  * Every other name from before is kept, also where it sits oddly in its
- * bucket: a link tagged "social" that was clicked on Facebook is still a
- * "Facebook ad" in Organic Social, and a medium with no source on a visit from
- * a site that had a name of its own before (a search engine, Instagram,
- * Facebook, Yelp) is still named by that site.
+ * bucket: a medium with no source on a visit from a site that had a name of
+ * its own before (a search engine, Instagram, Facebook, Yelp) is still named
+ * by that site, a medium that names no channel with nothing beside it is still
+ * a "Direct visit", a Meta site with a paid medium the old rules did not know
+ * ("cpm") is still "(not an ad)", and a bare return from a payment page is
+ * still "Link on checkout.stripe.com" in the bucket Direct.
  */
 export function channelLabel(touch: Touch): string {
-  const t = withItsClickIds(touch);
+  const { t, passedOn } = asRead(touch);
   const source = t.utm_source?.toLowerCase();
   const medium = t.utm_medium?.toLowerCase();
   const paid = medium ? PAID_MEDIUMS.has(medium) : false;
@@ -426,7 +667,6 @@ export function channelLabel(touch: Touch): string {
   const socialAd = medium ? SOCIAL_AD_MEDIUMS.has(medium) : false;
   // A click id of any platform but Meta. Only an ad click carries one (or a
   // free listing on Google), and the bucket goes by it before it reads a tag.
-  // Meta's is the odd one out: Facebook adds it to every link shared there.
   const otherClickId = CLICK_ID_KEYS.some((key) => key !== 'fbclid' && t[key]);
   // A medium that names its channel outright, and the name it gives. It is not
   // believed next to such a click id: whoever clicked a TikTok ad was not
@@ -447,14 +687,10 @@ export function channelLabel(touch: Touch): string {
     // That platform names the arrival further down, or its tags do.
     if (!otherClickId) return `${metaName} (not an ad)`;
   }
-  // Facebook adds its id to every link shared there, an emailed one too. Next
-  // to a medium that names another channel it proves nothing, and the bucket
-  // goes by the medium, so the name does as well (further down).
-  if (t.fbclid && !byMedium) {
-    if (ref?.includes('instagram')) return 'Instagram ad';
-    if (ref?.includes('facebook') || ref === 'fb.me' || ref === 'm.facebook.com') return 'Facebook ad';
-    return 'Facebook or Instagram ad';
-  }
+  // Meta's click id on a link that says it is a Meta ad (`asRead` left it in)
+  // and names no site of Meta's: most such links carry no source at all. Named
+  // by where it was clicked.
+  if (t.fbclid) return `${metaPlace(ref)} ad`;
   if ((source === 'bing' || source === 'microsoft') && paid && !socialAd) return 'Microsoft (Bing) ad';
   // The other ad platforms, each known by the click id it adds to its ads' links.
   if (t.ttclid) return 'TikTok ad';
@@ -464,117 +700,68 @@ export function channelLabel(touch: Touch): string {
   if (t.sccid) return 'Snapchat ad';
   if (t.rdt_cid) return 'Reddit ad';
 
-  const named = taggedName(source, byMedium);
-  if (source) return named ?? `${t.utm_source}${t.utm_medium ? ` / ${t.utm_medium}` : ''}`;
+  if (source) {
+    // The builder's words are not believed next to a click id of Google's
+    // banner ads or its free listings: the bucket goes by the id there, and
+    // the raw tags claim nothing.
+    const named = taggedName(source, byMedium) ?? (otherClickId ? undefined : builderName(source, medium, paid || socialAd));
+    return named ?? `${t.utm_source}${t.utm_medium ? ` / ${t.utm_medium}` : ''}`;
+  }
   // An emailed link or a QR code that somebody passed on in Facebook or
   // Instagram arrives from there with Meta's click id. The medium still says
   // what it is, before the site it came through does. (Without the click id, a
   // visit from one of the sites below keeps the name it always had.)
-  if (byMedium && t.fbclid) return byMedium;
+  if (byMedium && passedOn) return byMedium;
+  // No tags, no ad ids, only Meta's click id: a post, a profile link or an ad
+  // nobody tagged (`channelGroup`, step 4). The health screen counts bookings
+  // whose name ends in "(untagged link)", so these three names are fixed.
+  if (passedOn && !medium && !otherClickId) return `${metaPlace(ref)} (untagged link)`;
   if (ref) {
     // Before the search engines: Gemini lives at gemini.google.com, and the
-    // next line would take it for a Google search.
+    // next lines would take it for a Google search.
     const assistant = assistantName(ref, byMedium);
     if (assistant) return assistant;
-    if (/(^|\.)google\./.test(ref)) return 'Google search (not an ad)';
-    if (ref.includes('bing.com')) return 'Bing search (not an ad)';
-    if (ref.includes('duckduckgo') || ref.includes('yahoo.')) return 'Web search (not an ad)';
-    if (ref.includes('instagram.com')) return 'Instagram (not an ad)';
-    if (ref.includes('facebook.com')) return 'Facebook (not an ad)';
+    // The bucket's own question, so the two cannot disagree: Gmail and Google
+    // Docs are not a search to the bucket, and so not to the name either.
+    const kind = sourceKind(ref);
+    if (kind === 'search') {
+      if (/(^|\.)google\./.test(ref)) return 'Google search (not an ad)';
+      if (ref.includes('bing.com')) return 'Bing search (not an ad)';
+      if (ref.includes('duckduckgo') || ref.includes('yahoo.')) return 'Web search (not an ad)';
+    }
+    if (kind === 'social') {
+      if (ref.includes('instagram.com')) return 'Instagram (not an ad)';
+      if (ref.includes('facebook.com')) return 'Facebook (not an ad)';
+    }
     if (ref.includes('yelp.')) return 'Yelp';
-    return named ?? `Link on ${ref}`;
+    return byMedium ?? `Link on ${ref}`;
   }
-  if (named) return named;
+  if (byMedium) return byMedium;
   // Known by nothing but a Google id that the rules above have no name for:
   // its display ads' click id, or the id on its free product listings. Without
   // these two lines such a visit would be called direct.
   if (t.dclid) return 'Google display ad';
   if (t.srsltid) return 'Google free listing';
+  // A medium that names no channel, no source, no site it came from, and
+  // Meta's click id. It was clicked in Facebook or Instagram, so it is not a
+  // typed address, and it carries a tag, so it is not an untagged link.
+  if (passedOn) return 'Link on Facebook or Instagram';
   return 'Direct visit, typed the address or a bookmark';
 }
 
 // ── Small checks ────────────────────────────────────────────────────────────
-
-/** True for a payment page's host (Stripe, PayPal...) and its subdomains. Coming back from one is not a new arrival. */
-export function isPaymentReferrer(host: string): boolean {
-  const h = host.toLowerCase().replace(/^www\./, '');
-  return PAYMENT_HOSTS.some((p) => h === p || h.endsWith(`.${p}`));
-}
-
-/** One kind of ad click id, by the name its platform gives it ("gclid", "fbclid"). */
-export type ClickIdKey = (typeof CLICK_ID_KEYS)[number];
-
-const CLICK_ID_NAMES = new Set<string>(CLICK_ID_KEYS);
-
-function isClickIdKey(name: string): name is ClickIdKey {
-  return CLICK_ID_NAMES.has(name);
-}
-
-/**
- * Put in the place of a click id that was taken out of an arrival. Only the
- * rules in this file ever see it. It is never stored, shown or sent.
- */
-const ID_TAKEN_OUT = 'taken-out';
-
-/**
- * The arrival as every rule in this file reads it.
- *
- * An opted-out visitor's arrivals, and our own records after 100 days, hold no
- * ad click id. What they keep is which kinds there were: `click_kinds`, the
- * names only, e.g. "gclid fbclid" (lib/attribution.ts `withoutClickIds`). Here
- * each of those names is given a stand-in value where its id used to be. A rule
- * that asks "did this arrival carry a Meta click id?" then gets the answer it
- * gave while the id was there, without one line of it knowing the difference.
- * So the name, the bucket, "is it direct" and "does it stand back" of an
- * arrival are the same before and after its ids are removed
- * (tests/tracking-server-pure.spec.ts checks that over thousands of arrivals).
- *
- * An arrival with no such names is handed back as it is.
- */
-function withItsClickIds(t: Touch): Touch {
-  const kinds = t.click_kinds;
-  if (!kinds || typeof kinds !== 'string') return t;
-  let seen: Touch | undefined;
-  for (const kind of kinds.split(' ')) {
-    if (isClickIdKey(kind) && !t[kind]) (seen ??= { ...t })[kind] = ID_TAKEN_OUT;
-  }
-  return seen ?? t;
-}
-
-/**
- * Did this arrival come with this kind of ad click id? True while the id is
- * there, and still true once it has been taken out and only its name is left.
- * For code outside this file that sorts arrivals by ad platform.
- */
-export function cameWithClickId(t: Touch | undefined, kind: ClickIdKey): boolean {
-  return Boolean(t && withItsClickIds(t)[kind]);
-}
-
-function hasClickId(t: Touch): boolean {
-  return CLICK_ID_KEYS.some((k) => t[k]);
-}
+// The ones a public page asks too are in lib/touch-checks.ts.
 
 /**
  * A Google ad known only by the marks Google Ads adds to the landing address of
  * every ad (gad_source, gad_campaignid), with no click id beside them and no
  * word of one having been there. Without this such an ad would be taken for a
  * direct visit or an ordinary search. Next to any click id, the click id
- * decides as it always has.
+ * decides as it always has. (A Meta click id that proves no ad is no click id
+ * here: `asRead` has left it out.)
  */
 function isGoogleAdByMark(t: Touch): boolean {
   return Boolean(t.gad_source || t.gad_campaignid) && !hasClickId(t);
-}
-
-/**
- * A visit that came from nowhere we can name: no ad tag, no click id (nor the
- * name of one that was taken out), no mark of a Google ad, no referring site.
- */
-export function isDirect(touch: Touch | undefined): boolean {
-  if (!touch) return true;
-  const t = withItsClickIds(touch);
-  if (t.utm_source || t.utm_medium || t.referrer) return false;
-  // Any click id means an ad brought this visitor. So do Google's own marks.
-  return !hasClickId(t) && !t.gad_source && !t.gad_campaignid;
 }
 
 /** A link in our own emails or printed pieces. Kept in the path, never given the credit. */
@@ -595,6 +782,10 @@ function isPaymentReturn(t: Touch): boolean {
  * payment page. Such an arrival gets credit only when nothing else is in the
  * path. The saved credit (lib/request-shapes.ts) and the reports
  * (lib/attribution-models.ts) both ask here, so they cannot disagree.
+ *
+ * A link clicked in Facebook or Instagram never stands back, tagged or not:
+ * Meta's click id says somebody's link brought the visitor, also where it
+ * does not say whether that link was an ad.
  *
  * The browser no longer stores a return from a payment page as an arrival, but
  * one stored before it learned that (Klarna, Afterpay, PayPal) can still come
