@@ -1,0 +1,425 @@
+// What happened after a booking: did the guest come, did they buy. Staff record
+// it on /admin/marketing/bookings, and a sale made in the showroom can then be
+// reported back to Google and Meta so the ad that brought the guest gets the
+// credit.
+//
+// This file holds the rules, with no database and no network in it, so tests
+// can check every one with plain values:
+// - what staff may type (the amount, the sale date)
+// - when a sale happened, as a moment in time (showroom clocks, Chicago)
+// - which reports go out for one booking, and which must not
+//
+// lib/outcome-queries.ts holds the SQL, lib/outcomes.ts does the sending.
+
+import type { TrackingContextRow } from './marketing-db';
+import type { MetaVisitor } from './meta-server';
+import { metaContact } from './order-events';
+import type { Platform } from './send-once';
+import type { GaEventInput, MetaEventInput } from './server-event-shapes';
+import { REPORT_TZ, RETENTION } from './tracking-config';
+
+// ── What staff can record ───────────────────────────────────────────────────
+
+export const OUTCOMES = ['showed', 'no_show', 'cancelled', 'sold'] as const;
+export type Outcome = (typeof OUTCOMES)[number];
+
+export const PAID_VIAS = ['showroom', 'website'] as const;
+export type PaidVia = (typeof PAID_VIAS)[number];
+
+/** The words the screen uses for each outcome. */
+export const OUTCOME_LABELS: Readonly<Record<Outcome, string>> = {
+  showed: 'Showed',
+  no_show: 'No-show',
+  cancelled: 'Cancelled',
+  sold: 'Bought',
+};
+
+export const PAID_VIA_LABELS: Readonly<Record<PaidVia, string>> = {
+  showroom: 'In showroom',
+  website: 'On the website',
+};
+
+/** A sale is between $1 and $25,000. Outside that it is a typing slip, and a slip must not reach the ad platforms. */
+export const SALE_MIN_CENTS = 100;
+export const SALE_MAX_CENTS = 2_500_000;
+
+/** What the amount box accepts: up to six digits, then at most two after a dot. No $ and no commas. */
+export const AMOUNT_PATTERN = '\\d{1,6}(\\.\\d{1,2})?';
+const AMOUNT_RE = new RegExp(`^${AMOUNT_PATTERN}$`);
+
+/**
+ * The typed amount in cents, or null when it is not an amount we take.
+ * Worked out from the digits, never by multiplying a fraction: 1299.99 * 100 is
+ * not quite 129999 in a computer.
+ */
+export function parseAmount(text: string | null | undefined): number | null {
+  const typed = (text ?? '').trim();
+  if (!AMOUNT_RE.test(typed)) return null;
+  const [dollars, fraction = ''] = typed.split('.');
+  const cents = Number(dollars) * 100 + Number(fraction.padEnd(2, '0'));
+  return cents >= SALE_MIN_CENTS && cents <= SALE_MAX_CENTS ? cents : null;
+}
+
+function validSaleCents(cents: number | null | undefined): cents is number {
+  return typeof cents === 'number' && Number.isInteger(cents) && cents >= SALE_MIN_CENTS && cents <= SALE_MAX_CENTS;
+}
+
+/** True for a day that exists, written YYYY-MM-DD. "2026-02-30" does not. */
+export function isRealDate(day: string | null | undefined): day is string {
+  if (typeof day !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(day)) return false;
+  const [y, m, d] = day.split('-').map(Number);
+  const made = new Date(Date.UTC(y, m - 1, d));
+  return made.getUTCFullYear() === y && made.getUTCMonth() === m - 1 && made.getUTCDate() === d;
+}
+
+/** Why a form was refused, as one word the screen turns into a sentence. */
+export type OutcomeFormError = 'booking' | 'outcome' | 'amount' | 'date' | 'paid';
+
+export interface OutcomeInput {
+  reservationId: number;
+  outcome: Outcome;
+  /** Set for "sold" only. */
+  saleCents: number | null;
+  /** YYYY-MM-DD, set for "sold" only. */
+  soldOn: string | null;
+  paidVia: PaidVia | null;
+}
+
+/**
+ * Read what an outcome form sent. Every field is treated as typed by a
+ * stranger: the form is ours, but nothing stops a browser from sending
+ * something else, and what is saved here can end up at Google and Meta.
+ *
+ * `today` is the showroom's date (YYYY-MM-DD). Whether the booking exists, and
+ * whether the sale date is on or after the day it was made, is checked by the
+ * caller, who has the booking.
+ */
+export function parseOutcomeForm(
+  fields: { booking?: string | null; outcome?: string | null; amount?: string | null; sold_on?: string | null; paid_via?: string | null },
+  today: string
+): { ok: true; value: OutcomeInput } | { ok: false; error: OutcomeFormError } {
+  const refuse = (error: OutcomeFormError) => ({ ok: false as const, error });
+
+  const idText = (fields.booking ?? '').trim();
+  // No leading zero, no sign, no decimals, and small enough to be a real id.
+  if (!/^[1-9]\d{0,14}$/.test(idText)) return refuse('booking');
+  const reservationId = Number(idText);
+
+  const outcome = OUTCOMES.find((o) => o === fields.outcome);
+  if (!outcome) return refuse('outcome');
+
+  const amountText = (fields.amount ?? '').trim();
+  if (outcome !== 'sold') {
+    // An amount next to "no-show" means the wrong button was pressed. Better to
+    // say so than to quietly drop a sale.
+    if (amountText) return refuse('amount');
+    return { ok: true, value: { reservationId, outcome, saleCents: null, soldOn: null, paidVia: null } };
+  }
+
+  const saleCents = parseAmount(amountText);
+  if (saleCents === null) return refuse('amount');
+
+  const soldOn = (fields.sold_on ?? '').trim();
+  if (!isRealDate(soldOn) || soldOn > today) return refuse('date');
+
+  const paidVia = PAID_VIAS.find((p) => p === fields.paid_via);
+  if (!paidVia) return refuse('paid');
+
+  return { ok: true, value: { reservationId, outcome, saleCents, soldOn, paidVia } };
+}
+
+/** A sale cannot be dated before its booking was made, or after today (both showroom dates). */
+export function soldOnAllowed(soldOn: string | null, bookedAt: Date, today: string): boolean {
+  return isRealDate(soldOn) && soldOn >= chicagoDay(bookedAt) && soldOn <= today;
+}
+
+// ── Showroom clocks ─────────────────────────────────────────────────────────
+// A booking has a date and a time slot as the showroom's wall clock shows them.
+// Google and Meta want a moment in time. The clocks change twice a year, so the
+// same "2:30 PM" is a different moment in July than in December.
+
+let clock: Intl.DateTimeFormat | undefined;
+
+/** What the showroom's clock and calendar show at one moment. */
+function showroomClock(ms: number): { y: number; mo: number; d: number; h: number; mi: number; s: number } {
+  clock ??= new Intl.DateTimeFormat('en-US', {
+    timeZone: REPORT_TZ,
+    hourCycle: 'h23',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit',
+  });
+  const part: Record<string, number> = {};
+  for (const p of clock.formatToParts(new Date(ms))) if (p.type !== 'literal') part[p.type] = Number(p.value);
+  return { y: part.year, mo: part.month, d: part.day, h: part.hour, mi: part.minute, s: part.second };
+}
+
+const two = (n: number) => String(n).padStart(2, '0');
+
+/** The showroom's date at one moment, YYYY-MM-DD. */
+export function chicagoDay(at: Date): string {
+  const c = showroomClock(at.getTime());
+  return `${c.y}-${two(c.mo)}-${two(c.d)}`;
+}
+
+/** The showroom's date and time at one moment, "2026-12-20 14:30:00", the form Google's upload files ask for. */
+export function chicagoStamp(at: Date): string {
+  const c = showroomClock(at.getTime());
+  return `${c.y}-${two(c.mo)}-${two(c.d)} ${two(c.h)}:${two(c.mi)}:${two(c.s)}`;
+}
+
+/** How far the showroom's clock is from UTC at one moment, in milliseconds (negative: behind). */
+function showroomOffset(ms: number): number {
+  const c = showroomClock(ms);
+  return Date.UTC(c.y, c.mo - 1, c.d, c.h, c.mi, c.s) - Math.floor(ms / 1000) * 1000;
+}
+
+/** When nothing says what time of day it was: the middle of the showroom's day. */
+const MIDDAY = '12:00';
+
+/**
+ * The moment the showroom's clock shows `slot` ("14:30") on `day` (YYYY-MM-DD).
+ * A missing or odd slot counts as midday.
+ */
+export function chicagoTime(day: string, slot: string | null | undefined): Date {
+  const [y, m, d] = day.split('-').map(Number);
+  const [h, mi] = (slot && /^([01]\d|2[0-3]):[0-5]\d$/.test(slot) ? slot : MIDDAY).split(':').map(Number);
+  const wall = Date.UTC(y, m - 1, d, h, mi);
+  // The offset depends on the moment, and the moment on the offset. A first
+  // guess lands within a few hours; asking again from there gives the offset in
+  // force on that day, whichever side of a clock change it falls.
+  const guess = wall - showroomOffset(wall);
+  return new Date(wall - showroomOffset(guess));
+}
+
+/**
+ * When a showroom sale happened, as one moment: the sale date at the time of
+ * the booked visit, on the showroom's clock.
+ *
+ * Never later than now (a sale cannot be reported from the future, and both
+ * platforms refuse one), and never before the booking itself was made (the sale
+ * followed the booking, and Meta is told which booking).
+ */
+export function saleTime(sale: { soldOn: string; slot: string | null | undefined; bookedAt: Date; now: Date }): Date {
+  const wall = chicagoTime(sale.soldOn, sale.slot).getTime();
+  return new Date(Math.min(Math.max(wall, sale.bookedAt.getTime()), sale.now.getTime()));
+}
+
+// ── Which reports go out ────────────────────────────────────────────────────
+
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * For how long after a booking's first recorded outcome it may still be
+ * reported.
+ *
+ * The log that stops a second copy of a report (lib/send-once.ts) is cleared
+ * after 90 days. Past that, the log could no longer tell that "showed" had
+ * already gone to Google. Reports stop five days before the log forgets, so a
+ * booking is reported once and never again, however often its buttons are
+ * pressed later.
+ */
+export const REPORT_WINDOW_DAYS = RETENTION.sendsDays - 5;
+
+/** The booking, as far as a report needs it. */
+export interface ReportBooking {
+  id: number;
+  name: string;
+  email: string;
+  phone: string | null;
+  /** The booked visit, YYYY-MM-DD. */
+  visit_date: string | null;
+  /** "14:30". */
+  time_slot: string | null;
+  created_at: Date;
+}
+
+/** What staff recorded for it. */
+export interface ReportOutcome {
+  outcome: Outcome;
+  sale_cents: number | null;
+  /** YYYY-MM-DD. */
+  sold_on: string | null;
+  paid_via: PaidVia | null;
+  /** Set once a sale has gone to Google or Meta. From then on nothing more is sent. */
+  reported_cents: number | null;
+  /** When the first outcome was recorded. Never changes after that. */
+  outcome_at: Date;
+}
+
+/** What was saved about the visitor when they booked (lib/marketing-db.ts). */
+export type ReportContext = Pick<TrackingContextRow, 'opted_out' | 'internal' | 'ga_client_id' | 'fbp' | 'fbc' | 'event_id'>;
+
+export interface ReportFacts {
+  /** TRACK_STORE_SALES is "on". */
+  switchOn: boolean;
+  /** This is the live site. */
+  production: boolean;
+  /** The password for reporting to Google Analytics is set. */
+  gaReady: boolean;
+  /** The password for reporting to Meta is set. */
+  metaReady: boolean;
+  booking: ReportBooking;
+  /** Null when nothing was saved at booking time. */
+  context: ReportContext | null;
+  /** Null when staff have recorded nothing yet. */
+  outcome: ReportOutcome | null;
+  now: Date;
+}
+
+/** One report to make: which platform, under which name in the log of sends, and the exact message. */
+export type PlannedSend =
+  | { platform: 'ga4'; event: 'qualify_lead' | 'close_convert_lead'; sale: boolean; ga: GaEventInput }
+  | { platform: 'meta'; event: 'store_purchase'; sale: true; meta: MetaEventInput };
+
+/** Why nothing at all goes out, in one word. */
+export type StopReason =
+  | 'switch_off'
+  | 'not_live'
+  | 'no_outcome'
+  | 'nothing_to_report'
+  | 'already_reported'
+  | 'too_late'
+  | 'not_set_up'
+  | 'no_context'
+  | 'opted_out'
+  | 'internal';
+
+export interface ReportPlan {
+  /** Set when nothing goes out at all. */
+  stopped?: StopReason;
+  /** What to send. Each goes through the log of sends, so a second press sends nothing. */
+  sends: PlannedSend[];
+  /**
+   * What is deliberately not sent, to be written in the log of sends with the
+   * reason. Only for reasons that can never change for this booking: a line in
+   * that log is final.
+   */
+  skips: Array<{ platform: Platform; event: string; reason: string }>;
+  /** The amount a sale report carries, in cents. Kept on the booking once a sale report is accepted. */
+  saleCents?: number;
+}
+
+/** Meta's and Google's id for one showroom sale. One per booking, so a repeat is recognisable as a repeat. */
+export function saleOrderId(reservationId: number): string {
+  return `sale-${reservationId}`;
+}
+
+/**
+ * Decide what is reported to Google and Meta for one booking. Sends nothing
+ * itself: lib/outcomes.ts carries the plan out.
+ *
+ * The rules, in the order they are checked:
+ * - Nothing unless the owner switched showroom reporting on, on the live site.
+ * - A booking whose sale was already reported is never reported again. Later
+ *   changes on the screen correct our own record only.
+ * - Only "showed" and "bought" are news. Bought counts as showed too.
+ * - Nothing once the reporting window has passed (REPORT_WINDOW_DAYS).
+ * - Nothing for a visitor who opted out, for a staff booking, or when no record
+ *   of the visitor was saved with the booking: we could not know they agreed.
+ * - Google Analytics: "showed" (qualify_lead), and for a showroom sale the sale
+ *   with its amount (close_convert_lead). Both under the visitor's own
+ *   Analytics id from the day they booked. No id saved, nothing sent.
+ * - Meta: a showroom sale only, as a purchase made in a shop.
+ * - A sale paid on the website is never reported from here: the website order
+ *   already was.
+ */
+export function planReport(f: ReportFacts): ReportPlan {
+  const stop = (stopped: StopReason, skips: ReportPlan['skips'] = []): ReportPlan => ({ stopped, sends: [], skips });
+
+  if (!f.switchOn) return stop('switch_off');
+  if (!f.production) return stop('not_live');
+  const o = f.outcome;
+  if (!o) return stop('no_outcome');
+  if (o.reported_cents !== null) return stop('already_reported');
+  if (o.outcome !== 'showed' && o.outcome !== 'sold') return stop('nothing_to_report');
+  if (f.now.getTime() - o.outcome_at.getTime() > REPORT_WINDOW_DAYS * DAY_MS) return stop('too_late');
+
+  const saleCents = o.sale_cents;
+  const sale = o.outcome === 'sold' && o.paid_via === 'showroom' && validSaleCents(saleCents) && isRealDate(o.sold_on);
+
+  // A platform with no password set is left alone entirely. Writing "skipped"
+  // for it would be final, and the sale could not be sent once the password is added.
+  const wanted: Array<{ platform: Platform; event: PlannedSend['event'] }> = [];
+  if (f.gaReady) wanted.push({ platform: 'ga4', event: 'qualify_lead' });
+  if (sale && f.gaReady) wanted.push({ platform: 'ga4', event: 'close_convert_lead' });
+  if (sale && f.metaReady) wanted.push({ platform: 'meta', event: 'store_purchase' });
+  // Nothing is wanted only when Google Analytics has no password ("showed" goes
+  // there alone). With Meta set up, that leaves a visit that was not a showroom sale.
+  if (!wanted.length) return stop(f.metaReady ? 'nothing_to_report' : 'not_set_up');
+
+  // These three can never change for a booking, so each wanted report is
+  // written down as skipped, with the reason.
+  const refuse = (reason: 'no_context' | 'opted_out' | 'internal') =>
+    stop(
+      reason,
+      wanted.map((w) => ({ ...w, reason }))
+    );
+  const c = f.context;
+  if (!c) return refuse('no_context');
+  if (c.opted_out) return refuse('opted_out');
+  if (c.internal) return refuse('internal');
+
+  const b = f.booking;
+  const nowMs = f.now.getTime();
+  const visitMs = b.visit_date && isRealDate(b.visit_date) ? Math.min(chicagoTime(b.visit_date, b.time_slot).getTime(), nowMs) : nowMs;
+  const soldAt = sale && o.sold_on ? saleTime({ soldOn: o.sold_on, slot: b.time_slot, bookedAt: b.created_at, now: f.now }) : undefined;
+  const value = sale && validSaleCents(saleCents) ? saleCents / 100 : undefined;
+
+  // Google's own shape for a client id: two numbers with a dot between.
+  const clientId = c.ga_client_id && /^\d{1,20}\.\d{1,20}$/.test(c.ga_client_id) ? c.ga_client_id : undefined;
+
+  const plan: ReportPlan = { sends: [], skips: [] };
+  for (const w of wanted) {
+    if (w.platform === 'ga4') {
+      if (!clientId) {
+        plan.skips.push({ ...w, reason: 'no_client_id' });
+      } else if (w.event === 'qualify_lead') {
+        plan.sends.push({
+          platform: 'ga4',
+          event: 'qualify_lead',
+          sale: false,
+          // They came at the time of the visit. If they are recorded as having
+          // bought before that, they came no later than they bought.
+          ga: { clientId, at: new Date(soldAt ? Math.min(visitMs, soldAt.getTime()) : visitMs), events: [{ name: 'qualify_lead', params: {} }] },
+        });
+      } else if (soldAt && value !== undefined) {
+        plan.sends.push({
+          platform: 'ga4',
+          event: 'close_convert_lead',
+          sale: true,
+          ga: { clientId, at: soldAt, events: [{ name: 'close_convert_lead', params: { value, currency: 'USD' } }] },
+        });
+      }
+    } else if (soldAt && value !== undefined) {
+      const contact = metaContact({ email: b.email, phone: b.phone, name: b.name });
+      const visitor: MetaVisitor = { ...(c.fbp ? { fbp: c.fbp } : {}), ...(c.fbc ? { fbc: c.fbc } : {}) };
+      const orderId = saleOrderId(b.id);
+      plan.sends.push({
+        platform: 'meta',
+        event: 'store_purchase',
+        sale: true,
+        meta: {
+          name: 'Purchase',
+          eventId: orderId,
+          actionSource: 'physical_store',
+          at: soldAt,
+          contact,
+          ...(Object.keys(visitor).length ? { visitor } : {}),
+          customData: { currency: 'USD', value, order_id: orderId },
+          // The booking this sale followed, by the id Meta already has for it.
+          originalEvent: {
+            event_name: 'Schedule',
+            ...(c.event_id ? { event_id: c.event_id } : {}),
+            event_time: Math.floor(b.created_at.getTime() / 1000),
+          },
+        },
+      });
+    }
+  }
+  if (sale && validSaleCents(saleCents) && plan.sends.some((s) => s.sale)) plan.saleCents = saleCents;
+  return plan;
+}
