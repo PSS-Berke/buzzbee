@@ -1647,14 +1647,18 @@ async function expectNoSevereViolations(page: Page, title: string): Promise<void
 }
 
 /**
- * Press a button that runs on the server, and come back once the server's whole
- * answer has arrived. What the page shows next is then the answer, not the
- * moment before it.
+ * Press a button that runs on the server, and come back once the server has
+ * started to answer. What the page shows next is then the answer, not the
+ * moment before it; each test goes on to wait for what it expects to see.
+ *
+ * It does not wait for the answer to END. The server streams it, and one
+ * browser build (the one the tests run in on GitHub) never reports such an
+ * answer as finished, so waiting for that hung every one of these tests there.
  */
 async function pressAndWait(page: Page, button: Locator): Promise<void> {
-  const answer = page.waitForResponse((r) => r.request().method() === 'POST' && r.request().headers()['next-action'] !== undefined);
+  const answer = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.startsWith('/admin/'));
   await button.click();
-  await (await answer).finished();
+  await answer;
 }
 
 /** How far the page reaches past the right edge of the screen, in pixels. Zero on a page that fits. */
