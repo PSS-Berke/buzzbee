@@ -11,8 +11,12 @@
 // for then sat on two different rows, and no cost per booking could be shown.
 //
 // Spend that names none of these (a mailer, a billboard, a radio spot, a
-// platform nobody listed) is filed under `OTHER_PLATFORM`. The report finds it
-// by its campaign alone (`spendBook` in lib/marketing-report-math.ts).
+// platform nobody listed) is filed under "other" with the name it was given:
+// "Valpak" is `other:valpak`. The report finds it by its campaign
+// (`spendBook` in lib/marketing-report-math.ts). The name is kept because one
+// campaign often has several such bills. All filed as plain "other", a mailer
+// and a radio spot for the same sale on the same day were one row, and the
+// second import wrote over the cost of the first without a word.
 //
 // YouTube has a name of its own although its ads are bought in Google Ads. Their
 // cost can arrive either way: inside Google's own export, or typed into a list
@@ -66,11 +70,14 @@ export const AD_PLATFORMS = [
 
 export type AdPlatformKey = (typeof AD_PLATFORMS)[number]['key'];
 
-/** Spend that names none of the platforms above. */
+/** Spend that names none of the platforms above. On its own when the line gave no name at all, else followed by the name (`otherPlatform`). */
 export const OTHER_PLATFORM = 'other';
 
-/** What a line of ad spend is filed under. */
-export type SpendPlatform = AdPlatformKey | typeof OTHER_PLATFORM;
+/** What a line of ad spend is filed under: a platform on the list, "other", or "other:" and the name it was given. */
+export type SpendPlatform = AdPlatformKey | typeof OTHER_PLATFORM | `${typeof OTHER_PLATFORM}:${string}`;
+
+/** The longest name kept behind "other:". */
+const OTHER_NAME_MAX = 100;
 
 // Looked up in maps, never as a plain object's keys: "constructor" in a
 // platform column must not find anything.
@@ -101,6 +108,46 @@ export function isAdPlatform(name: string | null | undefined): name is AdPlatfor
 }
 
 /**
+ * A name as plain words, to compare two that were written differently: lower
+ * case, with one space where anything else stood. "Direct-Mail" and
+ * "direct_mail" are both "direct mail".
+ */
+export function plainWords(name: string | null | undefined): string {
+  return (name ?? '')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]+/gu, ' ')
+    .trim();
+}
+
+/**
+ * What spend for a name that is not on the list is filed under: "Valpak" and
+ * "VALPAK " are both `other:valpak`. A cell that says no more than "Other", or
+ * holds no word at all, is plain `other`. A name that is already filed this way
+ * comes back as it is.
+ */
+export function otherPlatform(name: string | null | undefined): SpendPlatform {
+  const words = plainWords(name)
+    .replace(/^other(?: |$)/, '')
+    .slice(0, OTHER_NAME_MAX)
+    .trim();
+  return words ? `${OTHER_PLATFORM}:${words}` : OTHER_PLATFORM;
+}
+
+/** True for spend filed under "other", with a name behind it or without. */
+export function isOtherPlatform(platform: string): boolean {
+  return platform === OTHER_PLATFORM || platform.startsWith(`${OTHER_PLATFORM}:`);
+}
+
+/**
+ * Does what the spend is filed under say this word? `other:valpak mailer` says
+ * "Valpak" and "mailer". Whole words only: it does not say "mail".
+ */
+export function otherPlatformSays(platform: string, word: string | null | undefined): boolean {
+  const wanted = plainWords(word);
+  return wanted !== '' && isOtherPlatform(platform) && ` ${platform.slice(OTHER_PLATFORM.length + 1)} `.includes(` ${wanted} `);
+}
+
+/**
  * The names a platform's spend can be filed under, its own first: "google" is
  * looked for under "google" and then "youtube", "tiktok" under "tiktok" alone.
  */
@@ -110,9 +157,21 @@ export function spendNames(platform: AdPlatformKey): string[] {
   return [platform, ...(boughtIn ? [boughtIn] : []), ...sellsFor];
 }
 
-/** How a platform is shown on screen. A name that is not on the list is shown as it is. */
+/**
+ * How a platform is shown on screen. `other:local radio` is shown as "Local
+ * Radio", and a word without a vowel, which is a short form, in capitals
+ * ("TV"). A name that is not on the list and not filed under "other" is shown
+ * as it is.
+ */
 export function adPlatformLabel(platform: string): string {
   if (platform === OTHER_PLATFORM) return 'Other';
+  if (isOtherPlatform(platform)) {
+    return platform
+      .slice(OTHER_PLATFORM.length + 1)
+      .split(' ')
+      .map((word) => (/[aeiouy]/.test(word) ? word.charAt(0).toUpperCase() + word.slice(1) : word.toUpperCase()))
+      .join(' ');
+  }
   return BY_KEY.get(platform)?.label ?? platform;
 }
 

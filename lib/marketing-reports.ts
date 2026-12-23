@@ -118,7 +118,7 @@ async function readPeriod(from: string, to: string, opts: ReadOptions): Promise<
 /**
  * How far each platform's imported ad spend reaches. Spend is imported by
  * hand, so its newest days are usually missing, and the overview says so
- * (`spendThrough` in lib/marketing-report-math.ts). Null when it could not be
+ * (`spendReach` in lib/marketing-report-math.ts). Null when it could not be
  * read: the overview then goes by the spend rows of the two periods alone.
  * Never throws.
  */

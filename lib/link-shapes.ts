@@ -462,7 +462,7 @@ export function qrSvg(size: number, path: string, pixels = 1024): string {
 // The platforms a line of spend can be filed under are one list, shared with
 // the report that looks the spend up again (lib/ad-platforms.ts says why).
 // Imported here, beside the one part of this file that uses it.
-import { OTHER_PLATFORM, platformOfFileWord, type SpendPlatform } from './ad-platforms';
+import { isOtherPlatform, otherPlatform, platformOfFileWord, type SpendPlatform } from './ad-platforms';
 
 export type { SpendPlatform };
 
@@ -746,7 +746,8 @@ function spendCount(text: string | undefined): number | null {
  * google, "Facebook" is meta, "Bing" is microsoft, "TikTok" is tiktok. The
  * names and their words are the list in lib/ad-platforms.ts, the same one the
  * report looks spend up by. Anything it does not know (a mailer, a radio spot)
- * is "other".
+ * is "other" with its own name behind it ("other:valpak"), so two of them with
+ * a campaign of the same name on the same day stay two rows.
  *
  * Whole words only: "Metal signs" and "Bingo night" name no platform. A name
  * written as one word or as two still counts ("GoogleAds", "Tik Tok"). A
@@ -762,7 +763,7 @@ export function spendPlatform(text: string): SpendPlatform {
     if (platform) return platform;
   }
   // "Tik Tok" and "Next Door": the cell as a whole is the name.
-  return (words.length > 1 ? named(words.join('')) : undefined) ?? OTHER_PLATFORM;
+  return (words.length > 1 ? named(words.join('')) : undefined) ?? otherPlatform(text);
 }
 
 /**
@@ -867,7 +868,7 @@ export function parseSpendCsv(text: string): SpendParse {
       // row that names another ad platform outright (a sheet somebody put
       // together under Meta's headings) is filed under that one.
       const named = c.platform === -1 ? 'meta' : spendPlatform(cells[c.platform] ?? '');
-      platform = named === 'other' ? 'meta' : named;
+      platform = isOtherPlatform(named) ? 'meta' : named;
     } else if (c.platform !== -1 && cells[c.platform]) platform = spendPlatform(cells[c.platform]);
     else {
       skip('no_platform');

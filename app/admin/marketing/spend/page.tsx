@@ -1,4 +1,4 @@
-import { OTHER_PLATFORM, adPlatformLabel } from '@/lib/ad-platforms';
+import { adPlatformLabel, isOtherPlatform } from '@/lib/ad-platforms';
 import { SAMPLE_SPEND_COVERAGE, SAMPLE_SPEND_MONTHS, SAMPLE_UNMATCHED_SPEND } from '@/lib/link-samples';
 import { reportDay } from '@/lib/link-shapes';
 import { sampleMode } from '@/lib/sample-mode';
@@ -68,10 +68,10 @@ function Coverage({ rows, today }: { rows: SpendCoverageRow[] | null; today: str
       {rows.map((row) => {
         const behind = Math.round((utc(today).getTime() - utc(row.last_day).getTime()) / 86_400_000);
         const stale = behind > STALE_DAYS;
-        // "Other" is a mailer's bill or a radio spot: single lines, not a platform's file
-        // that runs up to a day. Nothing is due for it, so it is not marked as behind (the
+        // What is on no list is a mailer's bill or a radio spot: single lines, not a platform's
+        // file that runs up to a day. Nothing is due for it, so it is not marked as behind (the
         // overview leaves it out of "through" for the same reason).
-        const hasFile = row.platform !== OTHER_PLATFORM;
+        const hasFile = !isOtherPlatform(row.platform);
         return (
           <li key={row.platform} className="bg-white rounded-xl border border-gray-200 p-4 text-sm">
             <div className="text-xs uppercase tracking-wider text-gray-600 font-semibold">{platformName(row.platform)}</div>

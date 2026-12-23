@@ -50,7 +50,7 @@ import {
   sortRows,
   spendBook,
   spendSplitsBy,
-  spendThrough,
+  spendReach,
   splitCents,
   stateLabel,
   toConversions,
@@ -80,7 +80,7 @@ import {
 import { SPEND_DAYS_BEHIND, sampleRows } from '../lib/marketing-report-sample';
 import { parseSpendCsv } from '../lib/link-shapes';
 import { insertContext } from '../lib/marketing-queries';
-import { spendCoverage, upsertSpend } from '../lib/spend-queries';
+import { spendCoverage, upsertSpend, type SpendCoverageRow } from '../lib/spend-queries';
 import { CLICK_ID_KEYS, UTM_VOCAB } from '../lib/tracking-config';
 import { test, expect, expectNoSevereViolations, ADMIN, LOCAL, hydrated } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
@@ -328,6 +328,14 @@ const PREV_BOOKINGS: BookingReportRow[] = [
 ];
 const PREV_SPEND: AdSpendRow[] = [spendLine('2026-11-25', 'google', '21334455667', 'Mattress Store Search', 8_000)];
 const WEEK_BEFORE: PeriodRows = { bookings: PREV_BOOKINGS, orders: [], signups: [], spend: PREV_SPEND };
+
+/** How far each platform's spend reaches in the whole table: both since July, Google and Meta each up to a day. */
+const reach = (google: string, meta: string): SpendCoverageRow[] => [
+  { platform: 'google', first_day: '2026-07-01', last_day: google },
+  { platform: 'meta', first_day: '2026-07-01', last_day: meta },
+];
+/** Both platforms are in from long before the two weeks to the end of the second. */
+const ALL_IMPORTED = reach(TO, TO);
 
 const PERIODS = { from: FROM, to: TO, prevFrom: PREV_FROM, prevTo: PREV_TO, days: 7 };
 /** A moment on the day after the week: 11:30 PM on Dec 4 in Chicago. The newest whole day is then Dec 3. */
@@ -800,11 +808,10 @@ test.describe('what each number means', () => {
     // No spend at all is $0 spent, and nothing to divide.
     expect(totals(convs, 0)).toMatchObject({ spend: 0, cost: null });
     expect(numbers(totals([], 0))).toEqual({ ...none, spend: 0 });
-    // All spend is known through Dec 2 only, and $110 of the $190 was spent by then: $110 over the four
-    // bookings made by then, of the five. Not $190 over four, which is no day's cost of anything.
-    expect(totals(convs, 19_000, { through: '2026-12-02', cents: 11_000 })).toMatchObject({ bookings: 5, spend: 19_000, cost: 2_750 });
+    // All spend is known through Dec 2 only, and $110 was spent by then: $110 over the four bookings made by then, of the five.
+    expect(totals(convs, 11_000, '2026-12-02')).toMatchObject({ bookings: 5, spend: 11_000, cost: 2_750 });
     // It reaches no day of the week: nothing to divide by.
-    expect(totals(convs, 19_000, { through: '2026-11-26', cents: 0 })).toMatchObject({ bookings: 5, spend: 19_000, cost: null });
+    expect(totals(convs, 0, '2026-11-26')).toMatchObject({ bookings: 5, spend: 0, cost: null });
   });
 
   test('cost per booking needs both spend and a booking', () => {
@@ -1327,7 +1334,7 @@ test.describe('ad platforms and campaigns', () => {
       // A mailer and a radio spot: no platform on the list, so the import files them under "other".
       spendLine('2026-12-01', 'other', 'winter-sale-2026', 'winter-sale-2026', 120_000),
       spendLine('2026-12-01', 'other', 'morning show', 'Morning Show', 30_000),
-      // A row somebody wrote by hand with a platform nobody listed reads as "other" too.
+      // A row somebody wrote by hand with a platform nobody listed reads as "other" too, under its own name.
       spendLine('2026-12-01', 'Spotify Ads', 'drive time', 'Drive Time', 4_000),
     ];
     const book = spendBook(spend);
@@ -1336,7 +1343,7 @@ test.describe('ad platforms and campaigns', () => {
       ['meta', 'holiday'],
       ['other', 'winter-sale-2026'],
       ['other', 'morning show'],
-      ['other', 'drive time'],
+      ['other:spotify ads', 'drive time'],
     ]);
     expect(platformLabel('tiktok')).toBe('TikTok');
     expect(platformLabel('other')).toBe('Other');
@@ -1381,7 +1388,7 @@ test.describe('ad platforms and campaigns', () => {
     // The mailer's cost beside the three bookings its QR code brought.
     expect(line('c:other|winter-sale-2026')).toEqual(['winter-sale-2026', 'Other', 3, 120_000, 40_000]);
     expect(line('c:other|morning show')).toEqual(['Morning Show', 'Other', 1, 30_000, 30_000]);
-    expect(line('c:other|drive time')).toEqual(['Drive Time', 'Other', 1, 4_000, 4_000]);
+    expect(line('c:other:spotify ads|drive time')).toEqual(['Drive Time', 'Spotify Ads', 1, 4_000, 4_000]);
     // The email and the Google ad keep rows of their own, with no spend.
     expect(line('n:Email|winter-sale-2026')).toEqual(['winter-sale-2026', 'Email', 1, null, null]);
     expect(line('c:google|winter-sale-2026')).toEqual(['winter-sale-2026', 'Google Ads', 1, null, null]);
@@ -1464,6 +1471,41 @@ test.describe('ad platforms and campaigns', () => {
     // A Meta ad with a home-made source still finds its campaign among Meta's.
     const homeMade = link('social-team', 'cpc', { fbclid: 'f1' });
     expect(met(homeMade, [spendLine('2026-12-01', 'meta', 'sleep blog', 'Sleep Blog', 8_000)], 'campaign')).toEqual([[2, 8_000, 4_000]]);
+  });
+
+  test('two bills for campaigns of one name: each visit joins the one its link points to, or neither when nothing says', () => {
+    const spend = [
+      spendLine('2026-12-01', 'other:valpak', 'spring sale', 'Spring sale', 30_000),
+      spendLine('2026-12-01', 'other:radio', 'spring sale', 'Spring sale', 45_000),
+    ];
+    const link = (utm_source: string, utm_medium: string): Touch => ({ utm_source, utm_medium, utm_campaign: 'spring sale' });
+    /** The bill a visit's booking lands on, by the table by campaign. */
+    const joined = (touch: Touch, bills = spend) =>
+      groupRows(twice(touch), bills, { credit: 'last', by: 'campaign' })
+        .filter((r) => r.bookings > 0)
+        .map((r) => [r.detail, r.spend, r.cost]);
+
+    // By the source, when the bill is named for it.
+    expect(joined(link('valpak', 'direct_mail'))).toEqual([['Valpak', 30_000, 15_000]]);
+    expect(joined(link('Valpak', 'cpc'))).toEqual([['Valpak', 30_000, 15_000]]);
+    // By the medium: the radio spot's own link.
+    expect(joined(link('busby', 'radio'))).toEqual([['Radio', 45_000, 22_500]]);
+    // A mailer that does not name Valpak is not the radio spot, and Valpak is what is left.
+    expect(joined(link('busby', 'direct_mail'))).toEqual([['Valpak', 30_000, 15_000]]);
+    // The link builder calls "direct_mail" a mailer, and so may the bill.
+    const mailerAndRadio = [spendLine('2026-12-01', 'other:mailer', 'spring sale', 'Spring sale', 30_000), spend[1]];
+    expect(joined(link('busby', 'direct_mail'), mailerAndRadio)).toEqual([['Mailer', 30_000, 15_000]]);
+    // Nothing in the link says which of two: the bookings keep a row of their own, and neither bill is given them.
+    const twoPapers = [spendLine('2026-12-01', 'other:tribune', 'spring sale', 'Spring sale', 30_000), spendLine('2026-12-01', 'other:elm leaves', 'spring sale', 'Spring sale', 5_000)];
+    expect(joined(link('busby', 'print'), twoPapers)).toEqual([['Our own emails and print', null, null]]);
+    expect(joined(link('tribune', 'print'), twoPapers)).toEqual([['Tribune', 30_000, 15_000]]);
+    expect(joined(link('elm_leaves', 'referral'), twoPapers)).toEqual([['Elm Leaves', 5_000, 2_500]]);
+    // A single bill is found by its campaign alone, as before, whatever it is called.
+    for (const bill of spend) expect(joined(link('busby', 'qr'), [bill])).toEqual([[bill.platform === 'other:valpak' ? 'Valpak' : 'Radio', bill.cost_cents, bill.cost_cents / 2]]);
+    // Both amounts are there whoever arrived, and a bill nobody came through is still listed as such.
+    const table = groupRows(twice(link('busby', 'radio')), spend, { credit: 'last', by: 'campaign' });
+    expect(table.reduce((sum, r) => sum + (r.spend ?? 0), 0)).toBe(75_000);
+    expect(unmatchedSpend(twice(link('busby', 'radio')), spend).map((c) => [c.platform, c.cost_cents])).toEqual([['other:valpak', 30_000]]);
   });
 
   test('a YouTube campaign meets its bookings whichever way its cost came in: typed as YouTube, or inside the Google export', () => {
@@ -1709,7 +1751,7 @@ test.describe('the table', () => {
 
   test('by ad, keyword, landing page, booking page, device and state', () => {
     const ad = table('ad');
-    expect(row(ad, 'showroom-visit')).toMatchObject({ key: 'a:name|showroom-visit', bookings: 1, bought: 1 });
+    expect(row(ad, 'showroom-visit')).toMatchObject({ key: 'a:name|google|showroom-visit', detail: 'Google Ads', bookings: 1, bought: 1 });
     expect(row(ad, 'couple-video')).toMatchObject({ key: 'a:id|911', detail: '911', orders: 1, online: 85_000 });
     expect(row(ad, 'Not tagged')).toMatchObject({ bookings: 2, orders: 1, signups: 2 });
 
@@ -1749,7 +1791,7 @@ test.describe('the table', () => {
     }
   });
 
-  test('one ad is one row: by its id, and a name alone joins the one ad of that name', () => {
+  test('one ad is one row: by its id, and a name alone joins the one ad of that name on the same platform', () => {
     // A signup with its record (the ad's name and id) and an order that fell back on its own columns (the name only).
     const withId: Touch = { utm_source: 'facebook', utm_medium: 'paid_social', utm_content: 'video-a', ad_id: 'AD9', fbclid: 'f1' };
     const signup: SignupReportRow = { ...SIGNUPS[0], ...record(withId, 'Paid Social', 'Facebook ad', { touches: [withId] }) };
@@ -1768,7 +1810,7 @@ test.describe('the table', () => {
     // One row. It used to be "video-a · AD9" with the signup and "video-a" with the order.
     expect(ads({ signups: [signup], orders: [order({})] })).toEqual([['a:id|AD9', 'video-a', 'AD9', 1, 50_000, 1]]);
     // In either order of meeting them.
-    expect(ads({ orders: [order({})] })).toEqual([['a:name|video-a', 'Video-A', undefined, 1, 50_000, 0]]);
+    expect(ads({ orders: [order({})] })).toEqual([['a:name|meta|video-a', 'Video-A', 'Meta', 1, 50_000, 0]]);
 
     // The same ad met once with its name and once by its id alone is one row, under its name.
     const idOnly: Touch = { utm_source: 'facebook', utm_medium: 'paid_social', ad_id: 'AD9', fbclid: 'f2' };
@@ -1782,12 +1824,63 @@ test.describe('the table', () => {
     expect(ads({ signups: [signup, other], orders: [order({})] }).sort()).toEqual([
       ['a:id|AD10', 'video-a', 'AD10', 0, 0, 1],
       ['a:id|AD9', 'video-a', 'AD9', 0, 0, 1],
-      ['a:name|video-a', 'Video-A', undefined, 1, 50_000, 0],
+      ['a:name|meta|video-a', 'Video-A', 'Meta', 1, 50_000, 0],
     ]);
     // Whatever is folded, the rows still add up to what there is.
     const shared = groupRows(toConversions({ signups: [signup, bare], orders: [order({})] }), [], { credit: 'linear', by: 'ad' });
     expect(shared.reduce((sum, r) => sum + r.orders + r.signups, 0)).toBe(3);
     expect(shared).toHaveLength(1);
+  });
+
+  test('an email, a post or another platform\'s ad with the same name is not the ad: each keeps a row of its own', () => {
+    const tagged = (utm_source: string, utm_medium: string, more: Touch = {}): Touch => ({
+      utm_source,
+      utm_medium,
+      utm_campaign: 'spring',
+      utm_content: 'spring-video',
+      landing: '/',
+      ...more,
+    });
+    let id = 100;
+    const booked = (touch: Touch, times: number): BookingReportRow[] =>
+      Array.from({ length: times }, () => ({
+        ...record(touch, channelGroup(touch), channelLabel(touch), { touches: [touch] }),
+        id: (id += 1),
+        day: '2026-12-02',
+        at: '2026-12-02T18:00:00Z',
+        ...NO_OUTCOME,
+      }));
+    const metaAd = tagged('facebook', 'paid_social', { ad_id: 'AD9', fbclid: 'f1' });
+    const tiktokAd = tagged('tiktok', 'paid_social');
+    const email = tagged('newsletter', 'email');
+    const post = tagged('facebook', 'social');
+    const bookings = [...booked(email, 3), ...booked(metaAd, 1), ...booked(tiktokAd, 2), ...booked(post, 1)];
+    for (const c of CREDITS) {
+      // The ad found the one booking it found. It used to be given all seven, because it is the only one with an id.
+      const rows = groupRows(toConversions({ bookings }), [], { credit: c.key, by: 'ad' });
+      expect(rows.map((r) => [r.key, r.label, r.detail, r.bookings]).sort(), c.key).toEqual([
+        ['a:id|AD9', 'spring-video', 'AD9', 1],
+        ['a:name|Email|spring-video', 'spring-video', 'Email', 3],
+        ['a:name|Organic Social|spring-video', 'spring-video', groupLabel('Organic Social'), 1],
+        ['a:name|tiktok|spring-video', 'spring-video', 'TikTok', 2],
+      ]);
+    }
+
+    // What is folded is still folded: an order that kept only the ad's name joins Meta's ad and not TikTok's.
+    const kept: OrderReportRow = { ...ORDERS[1], channel: 'Facebook ad', utm_source: 'facebook', utm_medium: 'paid_social', utm_content: 'Spring-Video' };
+    const withOrder = groupRows(toConversions({ bookings, orders: [kept] }), [], { credit: 'last', by: 'ad' });
+    expect(withOrder).toHaveLength(4);
+    expect(withOrder.find((r) => r.key === 'a:id|AD9')).toMatchObject({ bookings: 1, orders: 1 });
+    // Two platforms each know their ad by an id. The name still finds the one on its own platform.
+    const tiktokById = tagged('tiktok', 'paid_social', { ad_id: 'TT5', ttclid: 't1' });
+    const both = groupRows(toConversions({ bookings: [...booked(metaAd, 1), ...booked(tiktokById, 1), ...booked(tiktokAd, 2)], orders: [kept] }), [], {
+      credit: 'last',
+      by: 'ad',
+    });
+    expect(both.map((r) => [r.key, r.bookings, r.orders]).sort()).toEqual([
+      ['a:id|AD9', 1, 1],
+      ['a:id|TT5', 3, 0],
+    ]);
   });
 
   test('the two spend columns are shown only where spend can be split, and the table is never sorted by a column it lacks', () => {
@@ -2153,7 +2246,7 @@ test.describe('the whole page', () => {
   const params = { credit: 'last', by: 'channel', sort: 'bookings', dir: 'desc' } as const;
 
   test('tiles, with the change against the week before', () => {
-    const { tiles, spendThrough: through } = buildOverview(WEEK, WEEK_BEFORE, params, PERIODS);
+    const { tiles, spendThrough: through } = buildOverview(WEEK, WEEK_BEFORE, params, PERIODS, ALL_IMPORTED);
     // The three after Bookings count the bookings made in the period, and say so.
     // The last one is all ad spend over every booking, and is named for that.
     expect(tiles.map((t) => t.label)).toEqual([
@@ -2197,7 +2290,7 @@ test.describe('the whole page', () => {
     // The week before had more showing up, more sales and more showroom money than this week.
     const sold: BookingReportRow = { ...PREV_BOOKINGS[0], outcome: 'sold', sale_cents: 900_000, paid_via: 'showroom' };
     const busier: PeriodRows = { ...WEEK_BEFORE, bookings: [sold, sold, sold, sold] };
-    const { tiles } = buildOverview(WEEK, busier, params, PERIODS);
+    const { tiles } = buildOverview(WEEK, busier, params, PERIODS, ALL_IMPORTED);
     const tile = (key: string) => tiles.find((t) => t.key === key);
     expect(tile('showed')).toMatchObject({ value: 3, change: null, failed: false });
     expect(tile('bought')).toMatchObject({ value: 2, change: null, failed: false });
@@ -2207,11 +2300,11 @@ test.describe('the whole page', () => {
     expect(tile('cost')).toMatchObject({ value: 3_800, change: 0.9 });
   });
 
-  test('ad spend that stops short of the period: the page says through which day, compares nothing, and divides by the bookings up to that day', () => {
+  test('ad spend that stops short of the period: the page says through which day, compares nothing, and counts the spend and the bookings up to that day', () => {
     // The week's spend as it is two days before the import catches up: Dec 1 and
     // Dec 2 are in ($110), Dec 3 is not ($80 still to come).
     const imported = SPEND.filter((s) => s.day <= '2026-12-02');
-    const short = buildOverview({ ...WEEK, spend: imported }, WEEK_BEFORE, params, PERIODS);
+    const short = buildOverview({ ...WEEK, spend: imported }, WEEK_BEFORE, params, PERIODS, reach('2026-12-02', '2026-12-02'));
     const tile = (overview: typeof short, key: string) => overview.tiles.find((t) => t.key === key);
     expect(short.spendThrough).toBe('2026-12-02');
     // Both spend tiles carry the day and show no change. Read against the week
@@ -2240,88 +2333,243 @@ test.describe('the whole page', () => {
       cost: 6_000,
     });
 
-    // The two platforms rarely stop on the same day. Google is in for the whole week, Meta through Dec 2 only.
-    // Every row's cost is still its spend up to Dec 2 over its bookings up to Dec 2.
-    const googleAhead = SPEND.filter((s) => s.platform === 'google' || s.day <= '2026-12-02');
-    const uneven = buildOverview({ ...WEEK, spend: googleAhead }, WEEK_BEFORE, params, PERIODS);
+    // The two platforms rarely stop on the same day. Google is in for the whole week ($120), Meta for Dec 1 and Dec 2 ($40).
+    const googleAhead = [spendLine('2026-12-01', 'meta', '120210000000001', 'Spring Sale Video', 1_000), ...SPEND.filter((s) => s.platform === 'google' || s.day <= '2026-12-02')];
+    const uneven = buildOverview({ ...WEEK, spend: googleAhead }, WEEK_BEFORE, params, PERIODS, reach('2026-12-03', '2026-12-02'));
     expect(uneven.spendThrough).toBe('2026-12-02');
-    // Ad spend shows all that was imported: $120 for Google, Dec 3 included, and $30 for Meta.
-    expect(tile(uneven, 'spend')).toMatchObject({ value: 15_000, through: '2026-12-02' });
-    // $110 over four bookings. Google's $40 of Dec 3 has no part in it: $150 over four would be nobody's cost.
-    expect(tile(uneven, 'cost')).toMatchObject({ value: 2_750 });
-    expect(uneven.table!.total).toMatchObject({ spend: 15_000, cost: 2_750 });
-    expect(row(uneven.table!.rows, 'Paid Search')).toMatchObject({ bookings: 2, spend: 12_000, cost: 8_000 });
+    // The amount is for the days the date beside it names: $80 of Google's and Meta's $40. It used to
+    // include Google's $40 of Dec 3 under "through Dec 2", beside a cost per booking that did not.
+    expect(tile(uneven, 'spend')).toMatchObject({ value: 12_000, through: '2026-12-02', change: null });
+    expect(tile(uneven, 'cost')).toMatchObject({ value: 3_000, through: '2026-12-02', change: null });
+    // So on the whole page the ad spend shown is what each cost per booking is worked out from.
+    for (const by of ['channel', 'campaign'] as const) {
+      const { rows, total } = buildOverview({ ...WEEK, spend: googleAhead }, WEEK_BEFORE, { ...params, by }, PERIODS, reach('2026-12-03', '2026-12-02')).table!;
+      expect(total, by).toMatchObject({ bookings: 5, spend: 12_000, cost: 3_000 });
+      expect(rows.reduce((sum, r) => sum + (r.spend ?? 0), 0), by).toBe(12_000);
+      expect(rows.find((r) => r.label === (by === 'channel' ? 'Paid Search' : 'Mattress Store Search')), by).toMatchObject({ bookings: 2, spend: 8_000, cost: 8_000 });
+    }
 
     // The same over a month. One Google booking and $50 of Google spend every day is $50 per booking,
-    // also when a Meta file stopped twenty days ago. All of the $1,500 over the ten bookings up to that day read $150.
+    // also while Meta's file is ten days behind.
     const month = { from: '2026-11-04', to: '2026-12-03', prevFrom: '2026-10-05', prevTo: '2026-11-03', days: 30 };
     const days = daysIn(month.from, month.to);
     const steady = days.map((day, id): BookingReportRow => ({ ...BOOKINGS[0], id, day, at: `${day}T18:00:00Z` }));
-    const metaStopped = days.flatMap((day, i) => [
-      spendLine(day, 'google', '21334455667', 'Mattress Store Search', 5_000),
-      ...(i < 10 ? [spendLine(day, 'meta', 'old reel', 'Old Reel', 1_000)] : []),
-    ]);
-    const long = buildOverview({ bookings: steady, orders: [], signups: [], spend: metaStopped }, null, params, month);
-    expect(long.spendThrough).toBe('2026-11-13');
-    expect(row(long.table!.rows, 'Paid Search')).toMatchObject({ bookings: 30, spend: 150_000, cost: 5_000 });
-    // Both platforms' spend of those ten days over their ten bookings.
-    expect(tile(long, 'cost')).toMatchObject({ value: 6_000 });
+    const metaFor = (n: number) =>
+      days.flatMap((day, i) => [
+        spendLine(day, 'google', '21334455667', 'Mattress Store Search', 5_000),
+        ...(i < n ? [spendLine(day, 'meta', 'old reel', 'Old Reel', 1_000)] : []),
+      ]);
+    const behind = buildOverview({ bookings: steady, orders: [], signups: [], spend: metaFor(20) }, null, params, month);
+    expect(behind.spendThrough).toBe('2026-11-23');
+    expect(row(behind.table!.rows, 'Paid Search')).toMatchObject({ bookings: 30, spend: 100_000, cost: 5_000 });
+    // Both platforms' $1,200 of those twenty days over their twenty bookings.
+    expect(tile(behind, 'spend')).toMatchObject({ value: 120_000 });
+    expect(tile(behind, 'cost')).toMatchObject({ value: 6_000 });
+
     // A campaign filed under its name on some days and its id on others is cut at the same day.
     const split = [
       spendLine('2026-12-03', 'google', 'mattress store search', 'Mattress Store Search', 4_000),
       spendLine('2026-12-02', 'google', '21334455667', 'Mattress Store Search', 3_000),
       spendLine('2026-12-01', 'google', '21334455667', 'Mattress Store Search', 5_000),
     ];
-    expect(spendBook(split, '2026-12-02').campaigns.map((c) => [c.key, c.cents, c.centsInReach])).toEqual([['21334455667', 12_000, 8_000]]);
-    expect(spendBook(split, '2026-12-03').campaigns[0].centsInReach).toBe(12_000);
-    expect(spendBook(split).campaigns[0].centsInReach).toBe(12_000);
-    // Spend after that day and none before it: the money is shown, a cost per booking is not.
-    expect(row(groupRows(toConversions(WEEK), split.slice(0, 1), { credit: 'last', by: 'channel', through: '2026-12-02' }), 'Paid Search')).toMatchObject({
-      spend: 4_000,
-      cost: null,
-    });
-
-    // The day comes from how far each platform's spend reaches in the whole table.
-    const reach = (google: string, meta: string) => [
-      { platform: 'google', last_day: google },
-      { platform: 'meta', last_day: meta },
-    ];
-    // Both platforms through the last day, or beyond it: complete.
-    expect(spendThrough(PERIODS, SPEND, PREV_SPEND, reach('2026-12-03', '2026-12-03'))).toBeNull();
-    expect(spendThrough(PERIODS, SPEND, PREV_SPEND, reach('2026-12-09', '2026-12-04'))).toBeNull();
-    // One platform up to date does not make up for another that stops short: the earliest last day counts.
-    expect(spendThrough(PERIODS, SPEND, PREV_SPEND, reach('2026-12-03', '2026-12-01'))).toBe('2026-12-01');
-    // A platform with no spend in either period is taken to be switched off and does not hold the day back.
-    expect(spendThrough(PERIODS, SPEND, PREV_SPEND, [...reach('2026-12-03', '2026-12-03'), { platform: 'microsoft', last_day: '2026-06-30' }])).toBeNull();
-    // A platform with spend the week before and none this week is behind, not switched off.
-    const metaOnly = SPEND.filter((s) => s.platform === 'meta');
-    expect(spendThrough(PERIODS, metaOnly, PREV_SPEND, reach('2026-11-25', '2026-12-03'))).toBe('2026-11-25');
-    // No spend in either period: the newest day any platform reaches says how old the import is.
-    expect(spendThrough(PERIODS, [], [], reach('2026-10-31', '2026-11-10'))).toBe('2026-11-10');
-    // Nothing imported, ever: nothing to say. Nor when the spend could not be read.
-    expect(spendThrough(PERIODS, [], [], [])).toBeNull();
-    expect(spendThrough(PERIODS, null, PREV_SPEND, reach('2026-12-01', '2026-12-01'))).toBeNull();
-    // Without that reading, the rows of the two periods are what there is to go by.
-    expect(spendThrough(PERIODS, imported, PREV_SPEND)).toBe('2026-12-02');
-    expect(spendThrough(PERIODS, imported, PREV_SPEND, null)).toBe('2026-12-02');
-    expect(spendThrough(PERIODS, SPEND, null)).toBeNull();
-    // A mailer's bill, filed under "other", is one line on one day and no platform's file: it holds nothing back.
-    const mailerBill = spendLine('2026-11-28', 'other', 'winter mailer', 'Winter Mailer', 120_000);
-    expect(spendThrough(PERIODS, [...SPEND, mailerBill], PREV_SPEND)).toBeNull();
-    expect(spendThrough(PERIODS, [...SPEND, mailerBill], PREV_SPEND, [...reach('2026-12-03', '2026-12-03'), { platform: 'other', last_day: '2026-11-28' }])).toBeNull();
-    expect(spendThrough(PERIODS, [mailerBill], [], [{ platform: 'other', last_day: '2026-11-28' }])).toBeNull();
-    // Platform names are read as the report reads them.
-    expect(spendThrough(PERIODS, SPEND, PREV_SPEND, [{ platform: 'Google Ads', last_day: '2026-12-03' }, { platform: 'Facebook', last_day: '2026-11-30' }])).toBe('2026-11-30');
+    const cents = (through?: string) => {
+      const book = spendBook(split, through);
+      expect(book.totalCents).toBe(book.campaigns.reduce((sum, c) => sum + c.cents, 0));
+      return book.campaigns.map((c) => [c.key, c.cents]);
+    };
+    expect(cents('2026-12-02')).toEqual([['21334455667', 8_000]]);
+    expect(cents('2026-12-03')).toEqual([['21334455667', 12_000]]);
+    expect(cents()).toEqual([['21334455667', 12_000]]);
+    // A campaign that only began after that day: the booking whose link names it is shown, and neither spend nor a cost per booking yet.
+    const later = { credit: 'last', by: 'campaign', through: '2026-12-02' } as const;
+    expect(row(groupRows(toConversions(WEEK), split.slice(0, 1), later), 'Mattress Store Search')).toMatchObject({ bookings: 1, spend: null, cost: null });
+    // With nobody arriving through it, it has no row yet: the table is about the days up to then.
+    expect(groupRows([], split.slice(0, 1), later)).toEqual([]);
 
     // Spend that ends before the period began: $0 "through" that day, and no cost per booking at all.
     const stale = buildOverview({ ...WEEK, spend: [] }, WEEK_BEFORE, params, PERIODS, reach('2026-11-25', '2026-11-20'));
     expect(stale.spendThrough).toBe('2026-11-25');
+    expect(stale.table!.rows.every((r) => r.spend === null && r.cost === null)).toBe(true);
     expect(tile(stale, 'spend')).toMatchObject({ value: 0, through: '2026-11-25', change: null });
     expect(tile(stale, 'cost')).toMatchObject({ value: null, through: '2026-11-25', change: null });
     // Spend that could not be read says "Could not load", not a day.
     const unread = buildOverview({ ...WEEK, spend: null }, WEEK_BEFORE, params, PERIODS, reach('2026-12-01', '2026-12-01'));
     expect(unread.spendThrough).toBeNull();
     expect(unread.tiles.filter((t) => t.through)).toEqual([]);
+  });
+
+  test('the day the spend reaches is the earliest last day of the platforms that are running', () => {
+    const through = (current: AdSpendRow[] | null, previous: AdSpendRow[] | null, coverage?: SpendCoverageRow[] | null) =>
+      spendReach(PERIODS, current, previous, coverage).through;
+    // Both platforms through the last day, or beyond it: complete.
+    expect(through(SPEND, PREV_SPEND, ALL_IMPORTED)).toBeNull();
+    expect(through(SPEND, PREV_SPEND, reach('2026-12-09', '2026-12-04'))).toBeNull();
+    // One platform up to date does not make up for another that stops short: the earliest last day counts.
+    expect(through(SPEND, PREV_SPEND, reach('2026-12-03', '2026-12-01'))).toBe('2026-12-01');
+    // Spend dated after the period does not make a platform that is two days short of its end look long stopped.
+    expect(through(SPEND, PREV_SPEND, reach('2026-12-30', '2026-12-01'))).toBe('2026-12-01');
+    // Platform names are read as the report reads them.
+    const written = [
+      { platform: 'Google Ads', first_day: '2026-07-01', last_day: '2026-12-03' },
+      { platform: 'Facebook', first_day: '2026-07-01', last_day: '2026-11-30' },
+    ];
+    expect(through(SPEND, PREV_SPEND, written)).toBe('2026-11-30');
+    // No spend in either period: the newest day any platform reaches says how old the import is.
+    expect(through([], [], reach('2026-10-31', '2026-11-10'))).toBe('2026-11-10');
+    // Nor in this one, with some the week before: the same.
+    expect(through([], PREV_SPEND, reach('2026-11-25', '2026-11-20'))).toBe('2026-11-25');
+    expect(through([], PREV_SPEND)).toBe('2026-11-25');
+    // Nothing imported, ever: nothing to say. Nor when the spend could not be read.
+    expect(through([], [], [])).toBeNull();
+    expect(through(null, PREV_SPEND, reach('2026-12-01', '2026-12-01'))).toBeNull();
+    // Without that reading, the rows of the two periods are what there is to go by.
+    const imported = SPEND.filter((s) => s.day <= '2026-12-02');
+    expect(through(imported, PREV_SPEND)).toBe('2026-12-02');
+    expect(through(imported, PREV_SPEND, null)).toBe('2026-12-02');
+    expect(through(SPEND, null)).toBeNull();
+  });
+
+  /** A shop that spends $20 a day on Google and gets one Google booking a day, read on Dec 23, with whatever else was imported. */
+  const steadyShop = (range: ReportParams['range'], more: AdSpendRow[] = [], opts: { googleFrom?: string; googleTo?: string; bookings?: boolean } = {}) => {
+    const periods = reportPeriods(range, new Date('2026-12-23T18:00:00Z'));
+    const google = daysIn(opts.googleFrom ?? '2024-12-01', opts.googleTo ?? '2026-12-22').map((day) => spendLine(day, 'google', 'steady', 'Steady', 2_000));
+    const spend = [...google, ...more];
+    const within = <T extends { day: string }>(rows: T[], from: string, to: string) => rows.filter((r) => r.day >= from && r.day <= to);
+    const read = (from: string, to: string): PeriodRows => ({
+      bookings: daysIn(from, to).map((day, id) => ({ ...BOOKINGS[0], id, day, at: `${day}T18:00:00Z` })),
+      orders: [],
+      signups: [],
+      spend: within(spend, from, to),
+    });
+    const coverage = [...new Set(spend.map((s) => s.platform))].map((platform) => {
+      const its = spend.filter((s) => s.platform === platform).map((s) => s.day).sort();
+      return { platform, first_day: its[0], last_day: its[its.length - 1] };
+    });
+    const overview = buildOverview(read(periods.from, periods.to), read(periods.prevFrom, periods.prevTo), { ...params, by: 'campaign' }, periods, coverage);
+    const tile = (key: string) => overview.tiles.find((t) => t.key === key)!;
+    return { overview, spend: tile('spend'), cost: tile('cost') };
+  };
+  const trial = (platform: string, ...days: string[]) => days.map((day) => spendLine(day, platform, 'trial', 'Trial', 4_000));
+
+  test('a platform that was switched off, or billed once, does not hold the day back for the others', () => {
+    // Nothing but Google, imported in full: $20 a booking and no date, over every range.
+    for (const r of RANGES) {
+      expect(steadyShop(r.key).overview.spendThrough, r.label).toBeNull();
+      expect(steadyShop(r.key).cost.value, r.label).toBe(2_000);
+    }
+
+    // One bill from Nextdoor on Nov 10. The 30 days start on Nov 23: the page used to say "through Nov 10",
+    // a day before they begin, and showed no cost per booking at all.
+    const nextdoor = trial('nextdoor', '2026-11-10');
+    const month = steadyShop('30', nextdoor);
+    expect(month.overview.periods.from).toBe('2026-11-23');
+    expect(month.overview.spendThrough).toBeNull();
+    expect(month.spend).toMatchObject({ value: 60_000, through: null });
+    expect(month.cost).toMatchObject({ value: 2_000, through: null });
+    // Inside the range it is money like any other, and still cuts nothing off: $1,840 over 90 bookings.
+    expect(steadyShop('90', nextdoor).spend).toMatchObject({ value: 184_000, through: null });
+    expect(steadyShop('90', nextdoor).cost).toMatchObject({ value: 2_044, through: null });
+    // Also in the days right after the bill came, and when it comes once a month.
+    expect(steadyShop('30', trial('yelp', '2026-12-18')).overview.spendThrough).toBeNull();
+    expect(steadyShop('30', trial('yelp', '2026-11-15', '2026-12-15')).overview.spendThrough).toBeNull();
+
+    // A two-day trial on TikTok in March: twelve months are twelve months, not the ones up to March 11.
+    const tiktok = trial('tiktok', '2026-03-10', '2026-03-11');
+    const year = steadyShop('365', tiktok);
+    expect(year.overview.spendThrough).toBeNull();
+    expect(year.spend).toMatchObject({ value: 365 * 2_000 + 8_000 });
+    expect(year.cost).toMatchObject({ value: 2_022 });
+    // Two weeks is the line. Meta 14 days behind Google may be waiting for its import. At 15 it has stopped.
+    const metaTo = (day: string) => trial('meta', ...daysIn('2024-12-01', day));
+    expect(steadyShop('30', metaTo('2026-12-08')).overview.spendThrough).toBe('2026-12-08');
+    expect(steadyShop('30', metaTo('2026-12-07')).overview.spendThrough).toBeNull();
+    // Never a day before the period while another platform reaches into it: this week starts on Dec 16.
+    const week = steadyShop('7', metaTo('2026-12-15'));
+    expect(week.overview.periods.from).toBe('2026-12-16');
+    expect(week.overview.spendThrough).toBeNull();
+    expect(week.cost.value).toBe(2_000);
+    // Meta was in the week before and may only be late, so the drop from $60 to $20 is not shown as one.
+    expect([week.spend.change, week.cost.change]).toEqual([null, null]);
+    // Off for longer than that, it has stopped, and the drop is real.
+    const stopped = steadyShop('30', metaTo('2026-11-22'));
+    expect(stopped.overview.spendThrough).toBeNull();
+    expect(stopped.spend.change).toBeCloseTo((2_000 - 6_000) / 6_000, 6);
+
+    // One day imported and nothing else anywhere is not a bill beside a file. It is how far the import got.
+    const firstDay = steadyShop('30', [], { googleFrom: '2026-12-10', googleTo: '2026-12-10' });
+    expect(firstDay.overview.spendThrough).toBe('2026-12-10');
+    // $20 over the 18 bookings up to that day, not over all 30.
+    expect(firstDay.cost.value).toBe(111);
+  });
+
+  test('a mailer\'s bill is no platform\'s file: it holds no day back, and with nothing else in the period its cost per booking is shown', () => {
+    const bill = (day: string, platform = 'other:valpak') => spendLine(day, platform, 'winter mailer', 'Winter Mailer', 120_000);
+    for (const platform of ['other', 'other:valpak', 'Valpak']) {
+      const mailer = bill('2026-11-28', platform);
+      const listed = { platform, first_day: '2026-11-28', last_day: '2026-11-28' };
+      expect(spendReach(PERIODS, [...SPEND, mailer], PREV_SPEND).through, platform).toBeNull();
+      expect(spendReach(PERIODS, [...SPEND, mailer], PREV_SPEND, [...ALL_IMPORTED, listed]).through, platform).toBeNull();
+      expect(spendReach(PERIODS, [mailer], [], [listed]), platform).toEqual({ through: null, comparable: true });
+      // The bill does not hide that a platform is behind.
+      expect(spendReach(PERIODS, [...SPEND, mailer], PREV_SPEND, [...reach('2026-12-03', '2026-12-01'), listed]).through, platform).toBe('2026-12-01');
+    }
+
+    // Google stopped on May 5, and a $1,200 mailer on Dec 10 brought bookings. The page used to say
+    // "through May 5" beside that $1,200 and left the mailer's cost per booking empty.
+    const mailerOnly = steadyShop('30', [bill('2026-12-10')], { googleTo: '2026-05-05' });
+    expect(mailerOnly.overview.spendThrough).toBeNull();
+    expect(mailerOnly.spend).toMatchObject({ value: 120_000, through: null });
+    expect(mailerOnly.cost).toMatchObject({ value: 4_000, through: null });
+    const scan: Touch = { utm_source: 'busby', utm_medium: 'direct_mail', utm_campaign: 'winter mailer', owned: true };
+    const four = ['12', '14', '15', '18'].map((d, id): BookingReportRow => ({
+      ...record(scan, channelGroup(scan), channelLabel(scan), { touches: [scan] }),
+      id,
+      day: `2026-12-${d}`,
+      at: `2026-12-${d}T18:00:00Z`,
+      ...NO_OUTCOME,
+    }));
+    const { periods } = mailerOnly.overview;
+    const page = buildOverview({ bookings: four, orders: [], signups: [], spend: [bill('2026-12-10')] }, WEEK_BEFORE, { ...params, by: 'campaign' }, periods, reach('2026-05-05', '2026-05-05'));
+    expect(page.table!.rows.map((r) => [r.label, r.detail, r.bookings, r.spend, r.cost])).toEqual([['Winter Mailer', 'Valpak', 4, 120_000, 30_000]]);
+    // The same on twelve months, which hold Google's last spend too: 126 days at $20 and the mailer, over a year of bookings.
+    const year = steadyShop('365', [bill('2026-12-10')], { googleFrom: '2025-12-31', googleTo: '2026-05-05' });
+    expect(year.overview.spendThrough).toBeNull();
+    expect(year.spend).toMatchObject({ value: 126 * 2_000 + 120_000, through: null });
+    expect(row(year.overview.table!.rows, 'Winter Mailer')).toMatchObject({ spend: 120_000 });
+    // A bill says less than a platform's file does. Google three weeks behind a mailer is still taken to be behind; after a month it has stopped.
+    expect(steadyShop('90', [bill('2026-12-10')], { googleTo: '2026-11-19' }).overview.spendThrough).toBe('2026-11-19');
+    expect(steadyShop('90', [bill('2026-12-10')], { googleTo: '2026-11-10' }).overview.spendThrough).toBe('2026-11-10');
+    expect(steadyShop('90', [bill('2026-12-10')], { googleTo: '2026-11-09' }).overview.spendThrough).toBeNull();
+    expect(steadyShop('90', trial('yelp', '2026-12-10'), { googleTo: '2026-11-09' }).overview.spendThrough).toBeNull();
+    // With no bill either, the date is shown, and there is no spend for it to cut off.
+    expect(steadyShop('30', [], { googleTo: '2026-05-05' }).spend).toMatchObject({ value: 0, through: '2026-05-05', change: null });
+  });
+
+  test('imports that begin partway through the period before: the spend tiles are not compared with it', () => {
+    // The same $20 and one booking every day all along. Only the last 40 days were imported.
+    const partway = steadyShop('30', [], { googleFrom: '2026-11-13' });
+    expect(partway.overview.spendThrough).toBeNull();
+    expect(partway.spend.value).toBe(60_000);
+    expect(partway.cost.value).toBe(2_000);
+    // This read "up 200%" on both, the second in red, with nothing changed.
+    expect([partway.spend.change, partway.cost.change]).toEqual([null, null]);
+    // The other tiles are compared as usual.
+    expect(partway.overview.tiles.find((t) => t.key === 'bookings')).toMatchObject({ change: 0 });
+    // Seven days need only two weeks of spend, and those are in.
+    const week = steadyShop('7', [], { googleFrom: '2026-11-13' });
+    expect([week.spend.change, week.cost.change]).toEqual([0, 0]);
+    // The first day of the period before is enough, and the day after it is one day short.
+    expect(partway.overview.periods.prevFrom).toBe('2026-10-24');
+    expect(steadyShop('30', [], { googleFrom: '2026-10-24' }).spend.change).toBe(0);
+    expect(steadyShop('30', [], { googleFrom: '2026-10-25' }).spend.change).toBeNull();
+    // One platform's history does not stand in for another's: Meta's import begins on Nov 13, and Google's long before.
+    const meta = trial('meta', ...daysIn('2026-11-13', '2026-12-22'));
+    expect(steadyShop('30', meta).cost).toMatchObject({ value: 6_000, change: null });
+    // A bill, or a platform that has stopped since, does not decide it: Google's spend is all there.
+    expect(steadyShop('30', trial('yelp', '2026-12-01')).cost.change).not.toBeNull();
+    expect(steadyShop('30', trial('tiktok', '2026-11-25', '2026-11-26')).cost.change).not.toBeNull();
+    // Nor does an old bill vouch for a platform whose import begins later.
+    expect(steadyShop('30', trial('yelp', '2026-01-05'), { googleFrom: '2026-11-13' }).cost.change).toBeNull();
   });
 
   test('no period before, or an empty one: every change is hidden', () => {
@@ -2363,7 +2611,7 @@ test.describe('the whole page', () => {
     expect(noBookings.tiles.find((t) => t.key === 'signups')).toMatchObject({ value: 3, failed: false });
 
     // The period before could not be read: the number stands, the change is hidden.
-    const noBefore = buildOverview(WEEK, { ...WEEK_BEFORE, bookings: null }, params, PERIODS);
+    const noBefore = buildOverview(WEEK, { ...WEEK_BEFORE, bookings: null }, params, PERIODS, ALL_IMPORTED);
     expect(noBefore.tiles.find((t) => t.key === 'bookings')).toMatchObject({ value: 5, change: null, failed: false });
     expect(noBefore.tiles.find((t) => t.key === 'spend')).toMatchObject({ change: 1.375 });
 
@@ -2696,6 +2944,8 @@ test.describe('the report queries', () => {
   });
 
   test('from the database to the numbers on the page', async () => {
+    // Imports that go back to July, so the week before is known in full and the spend is compared with it.
+    await addSpend([spendLine('2026-07-01', 'google', 'summer', 'Summer', 100), spendLine('2026-07-01', 'meta', 'summer', 'Summer', 100)]);
     const read = async (from: string, to: string, paths: boolean): Promise<PeriodRows> => ({
       ...(await conversionRows(db.q, from, to, { paths })),
       spend: await spendRows(db.q, from, to),
@@ -2704,7 +2954,8 @@ test.describe('the report queries', () => {
       await read(FROM, TO, true),
       await read(PREV_FROM, PREV_TO, false),
       { credit: 'last', by: 'channel', sort: 'bookings', dir: 'desc' },
-      PERIODS
+      PERIODS,
+      await spendCoverage(db.q)
     );
     expect(Object.fromEntries(overview.tiles.map((t) => [t.key, t.value]))).toEqual(WEEK_TOTALS);
     expect(Object.fromEntries(overview.tiles.map((t) => [t.key, t.change]))).toMatchObject({
@@ -2808,7 +3059,7 @@ test.describe('the report queries', () => {
       ['meta', 'retarget', 4_000],
       ['pinterest', 'tt-winter', 3_000],
       ['tiktok', 'tt-winter', 6_000],
-      ['other', 'summer-mailer', 50_000],
+      ['other:mailer', 'summer-mailer', 50_000],
     ]);
 
     const saved = (touch: Touch, path: Touch[] = [touch]) => record(touch, channelGroup(touch), channelLabel(touch), { touches: path, page: '/appointment' });
@@ -2860,7 +3111,7 @@ test.describe('the report queries', () => {
     // "Winter Promo" has its booking and its $50. The spend screen used to list it as having nobody.
     expect(line(last, 'c:google|222')).toEqual(['Winter Promo', 1, 0, 0, 5_000]);
     expect(line(last, 'c:tiktok|tt-winter')).toEqual(['tt-winter', 0, 0, 1, 6_000]);
-    expect(line(last, 'c:other|summer-mailer')).toEqual(['summer-mailer', 0, 1, 0, 50_000]);
+    expect(line(last, 'c:other:mailer|summer-mailer')).toEqual(['summer-mailer', 0, 1, 0, 50_000]);
     // The two the spend screen used to pass as matched, by an email and by a checkout that was never paid.
     expect(line(last, 'c:meta|120216000000000001')).toEqual(['Spring Sale', 0, 0, 0, 8_000]);
     expect(line(last, 'c:meta|retarget')).toEqual(['Retarget', 0, 0, 0, 4_000]);
@@ -2881,9 +3132,9 @@ test.describe('the report queries', () => {
     expect(row(channels, 'Other ads')).toBeUndefined();
 
     // How far the spend reaches is read from the same table, and the overview says so.
-    const reach = await spendCoverage(db.q);
-    expect(reach.filter((r) => ['pinterest', 'tiktok', 'other'].includes(r.platform))).toEqual([
-      { platform: 'other', first_day: '2026-06-09', last_day: '2026-06-09' },
+    const inTheTable = await spendCoverage(db.q);
+    expect(inTheTable.filter((r) => ['pinterest', 'tiktok', 'other:mailer'].includes(r.platform))).toEqual([
+      { platform: 'other:mailer', first_day: '2026-06-09', last_day: '2026-06-09' },
       { platform: 'pinterest', first_day: '2026-06-10', last_day: '2026-06-10' },
       { platform: 'tiktok', first_day: '2026-06-10', last_day: '2026-06-10' },
     ]);
@@ -2893,7 +3144,7 @@ test.describe('the report queries', () => {
       { ...(await conversionRows(db.q, periods.prevFrom, periods.prevTo, { paths: false })), spend: await spendRows(db.q, periods.prevFrom, periods.prevTo) },
       SETTINGS,
       periods,
-      reach
+      inTheTable
     );
     // TikTok's and Pinterest's spend stop on Jun 10, two days before the week ends. (The mailer's single
     // line on Jun 9 is no platform's file and holds nothing back.)

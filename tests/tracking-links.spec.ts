@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import { create as createQr } from 'qrcode';
-import { AD_PLATFORMS } from '../lib/ad-platforms';
+import { AD_PLATFORMS, isOtherPlatform } from '../lib/ad-platforms';
 import type { Touch } from '../lib/attribution';
 import { channelGroup, channelLabel } from '../lib/channels';
 import {
@@ -763,7 +763,7 @@ test.describe('reading ad spend files', () => {
       { day: '2026-12-01', platform: 'google', campaign_key: 'winter-sale-2026', campaign: 'winter-sale-2026', cost_cents: 4512, clicks: null, impressions: null },
       { day: '2026-12-01', platform: 'meta', campaign_key: 'winter sale 2026', campaign: 'Winter Sale 2026', cost_cents: 120000, clicks: null, impressions: null },
       { day: '2026-12-02', platform: 'microsoft', campaign_key: 'winter-sale-2026', campaign: 'winter-sale-2026', cost_cents: 1200, clicks: null, impressions: null },
-      { day: '2026-12-03', platform: 'other', campaign_key: 'winter mailer', campaign: 'Winter Mailer', cost_cents: 50050, clicks: null, impressions: null },
+      { day: '2026-12-03', platform: 'other:mailer', campaign_key: 'winter mailer', campaign: 'Winter Mailer', cost_cents: 50050, clicks: null, impressions: null },
     ]);
     expect(parsed.skipped).toEqual([
       { line: 7, reason: 'no_platform' },
@@ -1062,20 +1062,36 @@ test.describe('reading ad spend files', () => {
       'tiktok', 'tiktok', 'tiktok', 'pinterest', 'snapchat', 'snapchat', 'linkedin', 'linkedin', 'reddit', 'nextdoor', 'nextdoor', 'yelp', 'yelp',
     ]);
     expect(['X', 'x', 'X Ads', 'x.com', 'Twitter', 'X (Twitter)'].map(spendPlatform)).toEqual(['x', 'x', 'x', 'x', 'x', 'x']);
-    // What names no platform is "other": a mailer, a radio spot, a platform nobody listed.
-    expect(['Mailer', 'radio', 'figs', '', 'Billboard', 'Spotify'].map(spendPlatform)).toEqual(['other', 'other', 'other', 'other', 'other', 'other']);
+    // What names no platform is "other" and keeps its own name: a mailer, a radio spot, a platform nobody
+    // listed. All of these used to be plain "other", and two of them on one day were one row.
+    expect(['Mailer', 'radio', 'figs', 'Billboard', 'Spotify'].map(spendPlatform)).toEqual(['other:mailer', 'other:radio', 'other:figs', 'other:billboard', 'other:spotify']);
+    // The same name written another way is the same name, so a corrected file still replaces its row.
+    expect(['Direct mail', 'direct_mail', ' DIRECT-MAIL ', 'direct  mail.'].map(spendPlatform)).toEqual(new Array(4).fill('other:direct mail'));
+    // A cell that says nothing but "other", or holds no word, is plain "other".
+    expect(['', 'Other', 'OTHER ', '--', '?!'].map(spendPlatform)).toEqual(['other', 'other', 'other', 'other', 'other']);
+    expect(['Other: Valpak', 'other:valpak'].map(spendPlatform)).toEqual(['other:valpak', 'other:valpak']);
+    expect(spendPlatform('\u0000Caf\u00e9 K\u00f6ln\u0007')).toBe('other:caf\u00e9 k\u00f6ln');
+    expect(spendPlatform('w'.repeat(5000))).toBe(`other:${'w'.repeat(100)}`);
     // Whole words only, however they are joined.
     expect(['google_ads', 'Google-Ads', 'GoogleAds', 'google / cpc', 'FB/IG', 'facebook.com', 'Bing Ads', 'BingAds'].map(spendPlatform)).toEqual([
       'google', 'google', 'google', 'google', 'meta', 'meta', 'microsoft', 'microsoft',
     ]);
-    expect(['Metal signs', 'metadata', 'Bingo night', 'figure', 'big sign', 'Ads', 'pads', 'constructor', 'toString'].map(spendPlatform)).toEqual([
-      'other', 'other', 'other', 'other', 'other', 'other', 'other', 'other', 'other',
-    ]);
-    expect(['Yelping', 'Snapper', 'Xfinity', 'Redditors', 'pin'].map(spendPlatform)).toEqual(['other', 'other', 'other', 'other', 'other']);
+    const onNoList = (cells: string[]) => expect(cells.map(spendPlatform)).toEqual(cells.map((cell) => `other:${cell.toLowerCase().replace(/_/g, ' ')}`));
+    onNoList(['Metal signs', 'metadata', 'Bingo night', 'figure', 'big sign', 'Ads', 'pads', 'constructor', 'toString']);
+    onNoList(['Yelping', 'Snapper', 'Xfinity', 'Redditors', 'pin']);
     // A single letter names a platform only at the start of the cell.
-    expect(['Brand X', 'Radio X', 'Option X mailer'].map(spendPlatform)).toEqual(['other', 'other', 'other']);
+    onNoList(['Brand X', 'Radio X', 'Option X mailer']);
     // Meta's short words for where an ad ran belong to its ad links. In a file they are parts of ordinary words.
-    expect(['an', 'msg', 'th', 'audience_network', 'messenger', 'threads'].map(spendPlatform)).toEqual(['other', 'other', 'other', 'other', 'other', 'other']);
+    onNoList(['an', 'msg', 'th', 'audience_network', 'messenger', 'threads']);
+  });
+
+  test('spend that names no platform on the list is shown under its own name', () => {
+    expect(['Valpak', 'local_radio', 'Chamber of Commerce', 'TV', 'WGN radio'].map((cell) => platformLabel(spendPlatform(cell)))).toEqual([
+      'Valpak', 'Local Radio', 'Chamber Of Commerce', 'TV', 'WGN Radio',
+    ]);
+    expect(platformLabel(spendPlatform('Other'))).toBe('Other');
+    expect(['other', 'other:valpak'].map(isOtherPlatform)).toEqual([true, true]);
+    expect(['google', 'otherworld', ''].map(isOtherPlatform)).toEqual([false, false, false]);
   });
 
   test('the import and the report file a platform under the same name: one list for both', () => {
@@ -1141,7 +1157,7 @@ test.describe('reading ad spend files', () => {
     // names no platform, and meets the bookings of the piece's own link.
     for (const medium of UTM_VOCAB.offlineMediums) {
       const { rows: spend } = parseSpendCsv(['date,platform,campaign,cost', '2026-12-05,Mailer,Winter,500.00'].join('\n'));
-      expect(spend[0].platform).toBe('other');
+      expect(spend[0].platform).toBe('other:mailer');
       for (const source of [UTM_VOCAB.ownedSource, 'showroom', 'partner']) {
         const touch: Touch = { utm_source: source, utm_medium: medium, utm_campaign: 'winter' };
         const convs = toConversions({ bookings: [booked(touch, 1)] });
@@ -1570,6 +1586,35 @@ test.describe('links and spend in the database', () => {
     }
     const total = await db.q<{ cents: number }>`select sum(cost_cents)::int as cents from ad_spend`;
     expect(total[0].cents).toBe(15000);
+  });
+
+  test('two bills nobody listed, for campaigns of one name on one day, are two rows: in two files, in either order, or in one', async () => {
+    const day = '2026-12-01';
+    const costs: Record<string, string> = { Valpak: '300', Radio: '450' };
+    const file = (...sources: string[]) =>
+      parseSpendCsv(['date,platform,campaign,cost', ...sources.map((source) => `${day},${source},Spring sale,${costs[source]}`)].join('\n')).rows;
+    const apart: Array<[string, string, string, number]> = [
+      [day, 'other:radio', 'spring sale', 45000],
+      [day, 'other:valpak', 'spring sale', 30000],
+    ];
+    // The second import used to write over the first and say so nowhere: $300 of spend was gone.
+    for (const imports of [[file('Valpak'), file('Radio')], [file('Radio'), file('Valpak')], [file('Valpak', 'Radio')]]) {
+      await db.q`delete from ad_spend`;
+      for (const rows of imports) expect(await upsertSpend(db.q, rows)).toEqual({ written: rows.length, replaced: 0, held: [] });
+      expect(await inTable(day, day)).toEqual(apart);
+    }
+    // A corrected amount for one of them replaces that one, however its name is written this time.
+    const corrected = parseSpendCsv(['date,platform,campaign,cost', `${day}, VALPAK ,Spring Sale,320`].join('\n')).rows;
+    expect((await upsertSpend(db.q, corrected)).written).toBe(1);
+    expect(await inTable(day, day)).toEqual([apart[0], [day, 'other:valpak', 'spring sale', 32000]]);
+
+    // Both screens tell them apart: how far each reaches, the months, and which of them brought nobody.
+    expect((await spendCoverage(db.q)).map((r) => r.platform)).toEqual(['other:radio', 'other:valpak']);
+    expect((await spendByMonth(db.q, day, day)).map((r) => [platformLabel(r.platform), r.cost_cents])).toEqual([['Radio', 45000], ['Valpak', 32000]]);
+    await addBooking('2026-12-03T18:00:00Z', origin({ utm_source: 'busby', utm_medium: 'radio', utm_campaign: 'spring sale', owned: true, at: '2026-12-03T17:00:00.000Z' }));
+    expect((await broughtNobody('2026-12-01', '2026-12-10')).map((r) => [r.platform, r.cost_cents])).toEqual([['other:valpak', 32000]]);
+    await db.q`delete from tracking_context`;
+    await db.q`delete from reservations`;
   });
 
   test('a Google export without campaign ids, then the same days with them: each day is counted once', async () => {

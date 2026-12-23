@@ -27,14 +27,23 @@
 //   because it is not what an ad's booking costs.
 //
 // Ad spend is imported by hand, so its newest days are usually missing. The
-// overview then says how far it reaches ("through Dec 20"), and every cost per
-// booking is the spend up to that day over the bookings made up to that day
-// (`spendThrough`).
+// overview then says how far it reaches ("through Dec 20"). Every amount of
+// spend under that date is the spend up to that day, and every cost per booking
+// is that spend over the bookings made up to that day (`spendReach`).
 //
 // A day is a showroom day (Chicago), and a period ends yesterday: today is
 // still filling up. Money stays in whole cents until the moment it is shown.
 
-import { OTHER_PLATFORM, adPlatformLabel, isAdPlatform, platformOfSourceWord, spendNames, usualGroup } from './ad-platforms';
+import {
+  adPlatformLabel,
+  isAdPlatform,
+  isOtherPlatform,
+  otherPlatform,
+  otherPlatformSays,
+  platformOfSourceWord,
+  spendNames,
+  usualGroup,
+} from './ad-platforms';
 import type { Touch } from './attribution';
 import { creditPath, type AttributionModel } from './attribution-models';
 import {
@@ -812,14 +821,13 @@ export function campaignKey(t: Touch | undefined): string | undefined {
 }
 
 export interface SpendCampaign {
-  /** One of the names in lib/ad-platforms.ts, or "other". */
+  /** One of the names in lib/ad-platforms.ts, or "other" with the name the spend was given behind it. */
   platform: string;
   /** The campaign's id, else its name, lower case. */
   key: string;
   name: string | null;
+  /** What it cost: on all its days, or up to the day the page has all spend for (`spendReach`). */
   cents: number;
-  /** The part of `cents` spent on the days the page has all spend for (`spendThrough`). All of it when the spend is complete. */
-  centsInReach: number;
   /** The first and last day it has a line of spend on, YYYY-MM-DD. */
   firstDay: string;
   lastDay: string;
@@ -828,9 +836,8 @@ export interface SpendCampaign {
 /** Ad spend added up per campaign, with the ways a visit can be matched to one. */
 export interface SpendBook {
   campaigns: SpendCampaign[];
+  /** What all of them cost, counted over the same days as each campaign's `cents`. */
   totalCents: number;
-  /** The part of `totalCents` spent on the days the page has all spend for. */
-  totalCentsInReach: number;
   /**
    * The campaign an arrival belongs to, on the platform it came through. An
    * arrival through no platform on the list (`platform` is not one of its
@@ -841,17 +848,45 @@ export interface SpendBook {
 
 /**
  * Is this one of the days the page has all ad spend for? Always yes when the
- * spend is complete (`through` is empty). A cost per booking counts the spend
- * AND the bookings of these days and of no others (see `spendThrough`).
+ * spend is complete (`through` is empty). Ad spend and cost per booking count
+ * the spend of these days, and a cost per booking the bookings of these days,
+ * and of no others (see `spendReach`).
  */
 function withinReach(day: string, through: string | null | undefined): boolean {
   return !through || day <= through;
 }
 
-/** The name a line of spend is filed under: its platform when the list knows it, else "other". */
+/** The name a line of spend is filed under: its platform when the list knows it, else "other" and the name it was given. */
 function spendPlatformOf(raw: string | null | undefined): string {
   const named = platformName(raw);
-  return isAdPlatform(named) ? named : OTHER_PLATFORM;
+  return isAdPlatform(named) ? named : otherPlatform(raw);
+}
+
+/** The words for the printed and broadcast pieces the link builder offers: "radio", "direct_mail" and its label "Mailer". */
+const PIECES = UTM_VOCAB.mediums.filter((m) => channelGroup({ utm_medium: m.value }) === 'Offline');
+
+/**
+ * Several bills outside the ad platforms are for campaigns of one name: "Spring
+ * sale" was a Valpak mailer and a radio spot. Which of them did this visit come
+ * from? The one whose name says the visit's source, else the one that says its
+ * medium (a link with the medium "radio" is the radio spot's). Else, of what is
+ * left, the one bill that names no kind of piece at all: a mailer's visit
+ * is not the radio spot's, so it is Valpak's. When that does not settle it
+ * nobody can say, and the visit joins none of them.
+ */
+function billOf(bills: SpendCampaign[], t: Touch): SpendCampaign | undefined {
+  if (bills.length < 2) return bills[0];
+  const only = (says: (bill: SpendCampaign) => boolean) => {
+    const left = bills.filter(says);
+    return left.length === 1 ? left[0] : undefined;
+  };
+  const medium = lower(t.utm_medium);
+  const piece = PIECES.find((p) => p.value === medium);
+  return (
+    only((bill) => otherPlatformSays(bill.platform, t.utm_source)) ??
+    only((bill) => otherPlatformSays(bill.platform, medium) || otherPlatformSays(bill.platform, piece?.label)) ??
+    only((bill) => !PIECES.some((p) => otherPlatformSays(bill.platform, p.value) || otherPlatformSays(bill.platform, p.label)))
+  );
 }
 
 /**
@@ -868,36 +903,34 @@ function spendPlatformOf(raw: string | null | undefined): string {
  * With two such campaigns nobody can say which it is, and it stays apart.
  *
  * Spend that names no platform on the list (a mailer, a billboard, a platform
- * nobody listed) is filed under "other". It has no platform to be matched on,
- * so it is found by its campaign alone, and only by a visit that came through
- * no listed platform either: a Google ad of the same campaign name belongs to
- * Google's spend, never to the mailer's.
+ * nobody listed) is filed under "other" and its own name. A visit does not say
+ * that name, so the spend is found by its campaign, and only by a visit that
+ * came through no listed platform either: a Google ad of the same campaign name
+ * belongs to Google's spend, never to the mailer's. When two such bills share
+ * the campaign's name, `billOf` picks.
  *
  * `through` is the day the spend of every platform reaches, when that is before
- * the end of the period (`spendThrough`).
+ * the end of the period (`spendReach`). Only what was spent up to that day is
+ * added up. The later lines still help to tell which campaign is which.
  */
 export function spendBook(rows: AdSpendRow[] | null | undefined, through?: string | null): SpendBook {
   const byKey = new Map<string, SpendCampaign>();
   /** Every name a campaign has gone by, lower case. */
   const names = new Map<SpendCampaign, Set<string>>();
   let totalCents = 0;
-  let totalCentsInReach = 0;
   for (const row of rows ?? []) {
     const platform = spendPlatformOf(row.platform);
     const key = lower(row.campaign_key) ?? lower(row.campaign) ?? '';
-    const cents = wholeCents(row.cost_cents);
-    const centsInReach = withinReach(row.day, through) ? cents : 0;
+    const cents = withinReach(row.day, through) ? wholeCents(row.cost_cents) : 0;
     totalCents += cents;
-    totalCentsInReach += centsInReach;
     const id = `${platform}|${key}`;
     let campaign = byKey.get(id);
     if (!campaign) {
-      campaign = { platform, key, name: null, cents: 0, centsInReach: 0, firstDay: row.day, lastDay: row.day };
+      campaign = { platform, key, name: null, cents: 0, firstDay: row.day, lastDay: row.day };
       byKey.set(id, campaign);
       names.set(campaign, new Set());
     }
     campaign.cents += cents;
-    campaign.centsInReach += centsInReach;
     if (row.day < campaign.firstDay) campaign.firstDay = row.day;
     if (row.day > campaign.lastDay) campaign.lastDay = row.day;
     const name = text(row.campaign);
@@ -916,7 +949,6 @@ export function spendBook(rows: AdSpendRow[] | null | undefined, through?: strin
     if (sameCampaign.length !== 1) continue;
     const [byId] = sameCampaign;
     byId.cents += byName.cents;
-    byId.centsInReach += byName.centsInReach;
     if (byName.firstDay < byId.firstDay) byId.firstDay = byName.firstDay;
     if (byName.lastDay > byId.lastDay) byId.lastDay = byName.lastDay;
     for (const name of names.get(byName) ?? []) names.get(byId)?.add(name);
@@ -930,25 +962,34 @@ export function spendBook(rows: AdSpendRow[] | null | undefined, through?: strin
     }
   }
 
-  const lookUp = (platform: string, t: Touch): SpendCampaign | undefined => {
+  const byItsId = (platform: string, t: Touch): SpendCampaign | undefined => {
     for (const id of [lower(t.utm_id), lower(t.campaign_id), lower(t.gad_campaignid)]) {
       const hit = id ? byKey.get(`${platform}|${id}`) : undefined;
       if (hit) return hit;
     }
+    return undefined;
+  };
+  const byItsName = (platform: string, t: Touch): SpendCampaign | undefined => {
     const name = lower(t.utm_campaign);
     return name ? (byKey.get(`${platform}|${name}`) ?? byName.get(`${platform}|${name}`)) : undefined;
   };
+  const campaigns = [...byKey.values()];
+  const others = [...new Set(campaigns.map((c) => c.platform))].filter(isOtherPlatform);
   return {
-    campaigns: [...byKey.values()],
+    campaigns,
     totalCents,
-    totalCentsInReach,
     find(platform, t) {
       if (!t) return undefined;
-      for (const name of isAdPlatform(platform) ? spendNames(platform) : [OTHER_PLATFORM]) {
-        const hit = lookUp(name, t);
-        if (hit) return hit;
+      if (isAdPlatform(platform)) {
+        for (const name of spendNames(platform)) {
+          const hit = byItsId(name, t) ?? byItsName(name, t);
+          if (hit) return hit;
+        }
+        return undefined;
       }
-      return undefined;
+      const billsFoundBy = (look: typeof byItsId) => others.map((name) => look(name, t)).filter((c) => c !== undefined);
+      const withItsId = billsFoundBy(byItsId);
+      return billOf(withItsId.length ? withItsId : billsFoundBy(byItsName), t);
     },
   };
 }
@@ -1096,24 +1137,19 @@ export function costPerBooking(spendCents: number | null, bookings: number): num
   return Math.round(spendCents / bookings);
 }
 
-/** The two halves of a line's cost per booking: its spend and its bookings on the days all ad spend is known for (`withinReach`). */
-interface InReach {
-  cents: number;
-  bookings: number;
-}
-
 /**
- * Round a line off and work out its cost per booking. Both halves of that come
- * from the same days: with the newest spend still to be imported, neither the
- * later bookings nor another platform's later spend is in it.
+ * Round a line off and work out its cost per booking. `bookingsInReach` are its
+ * bookings on the days all ad spend is known for (`withinReach`), the same days
+ * its spend is counted over. With the newest spend still to be imported, the
+ * later bookings have nothing to set against them yet.
  */
-function finish(m: Metrics, inReach: InReach): void {
+function finish(m: Metrics, bookingsInReach: number): void {
   m.bookings = tidy(m.bookings);
   m.showed = tidy(m.showed);
   m.bought = tidy(m.bought);
   m.orders = tidy(m.orders);
   m.signups = tidy(m.signups);
-  m.cost = m.spend === null ? null : costPerBooking(inReach.cents, tidy(inReach.bookings));
+  m.cost = costPerBooking(m.spend, tidy(bookingsInReach));
 }
 
 /**
@@ -1121,17 +1157,17 @@ function finish(m: Metrics, inReach: InReach): void {
  * read. These do not depend on who gets the credit: every booking counts once.
  *
  * Its cost per booking is all ad spend over every booking (the "Ad spend per
- * booking" tile and the "All" row). `reach` is given when the spend stops before
- * the end of the period: through which day all of it is known, and how much was
- * spent up to then. That amount is then divided by the bookings made up to then.
+ * booking" tile and the "All" row). `through` is given when the spend stops
+ * before the end of the period: `spendCents` is then what was spent up to that
+ * day (`SpendBook.totalCents`), and it is divided by the bookings made up to it.
  */
-export function totals(convs: Conversion[], spendCents: number | null, reach?: { through: string; cents: number } | null): Metrics {
+export function totals(convs: Conversion[], spendCents: number | null, through?: string | null): Metrics {
   const m = emptyMetrics();
   let bookingsInReach = 0;
   for (const c of convs) {
     if (c.kind === 'booking') {
       m.bookings += 1;
-      if (withinReach(c.day, reach?.through)) bookingsInReach += 1;
+      if (withinReach(c.day, through)) bookingsInReach += 1;
       if (c.showed) m.showed += 1;
       if (c.bought) m.bought += 1;
       m.showroom += c.showroomCents;
@@ -1143,7 +1179,7 @@ export function totals(convs: Conversion[], spendCents: number | null, reach?: {
     }
   }
   m.spend = spendCents;
-  finish(m, { cents: reach ? reach.cents : (spendCents ?? 0), bookings: bookingsInReach });
+  finish(m, bookingsInReach);
   return m;
 }
 
@@ -1174,6 +1210,8 @@ interface RowId {
   key: string;
   label: string;
   detail?: string;
+  /** In the table by ad: the ad's platform and name, for an arrival that was an ad and has both (see `foldAdNames`). */
+  adName?: string;
 }
 
 /**
@@ -1233,10 +1271,21 @@ function rowFor(conv: Conversion, credit: Credit, by: DimensionKey, book: SpendB
       const name = text(t?.utm_content);
       const id = text(t?.ad_id);
       if (!name && !id) return { key: 'none', label: NOT_TAGGED };
-      // An ad is one row, by its id when the link carried one. A name alone
-      // gets a row too, until `foldAdNames` finds the ad it is the name of.
-      if (id) return { key: `${AD_BY_ID}${id}`, label: name ?? id, ...(name ? { detail: id } : {}) };
-      return { key: `${AD_BY_NAME}${(name ?? '').toLowerCase()}`, label: name ?? '' };
+      const platform = PAID_GROUPS.has(credit.group) ? creditPlatform(conv, credit) : undefined;
+      const adName = platform && name ? `${platform}|${name.toLowerCase()}` : undefined;
+      // An ad is one row, by its id when the link carried one.
+      if (id) return { key: `${AD_BY_ID}${id}`, label: name ?? id, ...(name ? { detail: id } : {}), adName };
+      // A name alone gets a row too, until `foldAdNames` finds the ad it is the
+      // name of. It is a row per platform, and per channel for what was no ad:
+      // an email and a TikTok ad may both be called "spring-video". The platform
+      // or the channel is written under the name, as in the table by campaign.
+      const where = platform ? platformLabel(platform) : credit.group === UNKNOWN ? undefined : groupLabel(credit.group);
+      return {
+        key: `${AD_BY_NAME}${platform ?? credit.group}|${(name ?? '').toLowerCase()}`,
+        label: name ?? '',
+        ...(where ? { detail: where } : {}),
+        adName,
+      };
     }
     case 'keyword': {
       const term = text(t?.utm_term);
@@ -1279,31 +1328,38 @@ export function columnsFor(by: DimensionKey): ReadonlyArray<(typeof COLUMNS)[num
 /** One row while it is being added up. */
 interface Tally {
   row: ReportRow;
-  /** What its cost per booking is worked out from (see `finish`). */
-  inReach: InReach;
+  /** Its bookings on the days all ad spend is known for (see `finish`). */
+  bookingsInReach: number;
+  /** In the table by ad: every platform and name its ads came with (`RowId.adName`). */
+  adNames: Set<string>;
 }
 
 /**
  * In the table by ad: join a row known by its name only to the one ad of that
- * name known by its id.
+ * name, on the same platform, known by its id.
  *
  * The same ad arrives both ways. A booking's record carries the ad's id and
  * its name; an order that fell back on its own columns kept the name alone.
  * Left apart, one ad showed as two rows with part of its numbers each. With
  * two ads of the same name nobody can say which was meant, and the name keeps
  * its own row.
+ *
+ * Both must have been ads, and ads on one platform. A sale's email, its TikTok
+ * ad and its Meta ad often carry one name ("spring-video"), and Meta's is the
+ * only one with an id. Joined by the name alone, the bookings the other two
+ * brought were counted as the Meta ad's own.
  */
 function foldAdNames(tallies: Map<string, Tally>): void {
   const byName = new Map<string, Tally[]>();
   for (const [key, tally] of tallies) {
-    // An ad known by its id has a name when its id is written under it.
-    if (!key.startsWith(AD_BY_ID) || !tally.row.detail) continue;
-    const name = tally.row.label.toLowerCase();
-    byName.set(name, [...(byName.get(name) ?? []), tally]);
+    if (!key.startsWith(AD_BY_ID)) continue;
+    for (const adName of tally.adNames) byName.set(adName, [...(byName.get(adName) ?? []), tally]);
   }
   for (const [key, named] of [...tallies]) {
     if (!key.startsWith(AD_BY_NAME)) continue;
-    const ads = byName.get(key.slice(AD_BY_NAME.length));
+    // A row by name holds one name on one platform, or none when it was no ad.
+    const [adName] = named.adNames;
+    const ads = adName ? byName.get(adName) : undefined;
     if (ads?.length !== 1) continue;
     const [ad] = ads;
     for (const column of ['bookings', 'showed', 'bought', 'showroom', 'orders', 'online', 'signups'] as const) {
@@ -1320,16 +1376,17 @@ function tableRows(
   opts: { credit: AttributionModel; by: DimensionKey; through?: string | null }
 ): ReportRow[] {
   const tallies = new Map<string, Tally>();
-  const tallyOf = (id: RowId): Tally => {
+  const tallyOf = ({ adName, ...id }: RowId): Tally => {
     let tally = tallies.get(id.key);
     if (!tally) {
-      tally = { row: { ...id, ...emptyMetrics() }, inReach: { cents: 0, bookings: 0 } };
+      tally = { row: { ...id, ...emptyMetrics() }, bookingsInReach: 0, adNames: new Set() };
       tallies.set(id.key, tally);
     } else if (id.key.startsWith(AD_BY_ID) && id.detail && !tally.row.detail) {
       // An ad first met by its id alone, now with its name.
       tally.row.label = id.label;
       tally.row.detail = id.detail;
     }
+    if (adName) tally.adNames.add(adName);
     return tally;
   };
 
@@ -1343,7 +1400,7 @@ function tableRows(
       const row = tally.row;
       if (conv.kind === 'booking') {
         row.bookings += credit.weight;
-        if (withinReach(conv.day, opts.through)) tally.inReach.bookings += credit.weight;
+        if (withinReach(conv.day, opts.through)) tally.bookingsInReach += credit.weight;
         if (conv.showed) row.showed += credit.weight;
         if (conv.bought) row.bought += credit.weight;
         row.showroom += showroom[i];
@@ -1360,15 +1417,16 @@ function tableRows(
   if (spendRead && spendSplitsBy(opts.by)) {
     const groups = opts.by === 'channel' ? spendGroups(convs, book) : undefined;
     for (const campaign of book.campaigns) {
+      // A campaign that only began after the day the spend is shown through has none to show yet.
+      if (!withinReach(campaign.firstDay, opts.through)) continue;
       const group = groups?.get(campaign);
-      const tally = tallyOf(group ? channelRow(group) : spendCampaignRow(campaign));
-      tally.row.spend = (tally.row.spend ?? 0) + campaign.cents;
-      tally.inReach.cents += campaign.centsInReach;
+      const { row } = tallyOf(group ? channelRow(group) : spendCampaignRow(campaign));
+      row.spend = (row.spend ?? 0) + campaign.cents;
     }
   }
 
   return [...tallies.values()].map((tally) => {
-    finish(tally.row, tally.inReach);
+    finish(tally.row, tally.bookingsInReach);
     return tally.row;
   });
 }
@@ -1382,9 +1440,9 @@ function tableRows(
  * says so (`Overview.table.unread`).
  *
  * `through` is the day the ad spend reaches, when that is before the end of
- * the period (`spendThrough`). A row's cost per booking is then its spend up to
- * that day over its bookings up to that day: the later bookings have no spend to
- * set against them yet.
+ * the period (`spendReach`). A row's ad spend is then its spend up to that day,
+ * and its cost per booking is that over its bookings up to that day: the later
+ * bookings have no spend to set against them yet.
  */
 export function groupRows(
   convs: Conversion[],
@@ -1650,7 +1708,7 @@ export interface Tile {
   upIsGood: boolean | null;
   /** The numbers behind this tile could not be read. */
   failed: boolean;
-  /** On the two tiles built on ad spend: the day it reaches, when that is before the end of the period. Shown beside the name. */
+  /** On the two tiles built on ad spend: the day it reaches, when that is before the end of the period. Shown beside the name, and the number is up to that day. */
   through: string | null;
 }
 
@@ -1658,8 +1716,8 @@ export interface Overview {
   periods: Periods;
   /**
    * The last day ad spend is known for, when that is before the end of the
-   * period (`spendThrough`). Null when it reaches the end. The two spend
-   * columns say it in their headings.
+   * period (`spendReach`). Null when it reaches the end. The two spend columns
+   * say it in their headings and count the spend up to that day.
    */
   spendThrough: string | null;
   tiles: Tile[];
@@ -1710,9 +1768,82 @@ const UP_IS_GOOD: Record<ColumnKey, boolean | null> = {
 const NOT_COMPARED = new Set<ColumnKey>(['showed', 'bought', 'showroom']);
 
 /**
- * The last day ad spend is known for, when that is before the last day of the
- * period. Null when the spend reaches the end of the period, and when there is
- * nothing to go by.
+ * A platform this many days behind the newest one is taken to be switched off,
+ * not waiting for its next import. Two weeks: somebody who brings one
+ * platform's file up to date does the others within that time.
+ */
+const STOPPED_AFTER_DAYS = 14;
+/**
+ * And when a bill (a mailer's, a radio spot's) is dated this many days after
+ * the last line of every platform's file, the platforms have all stopped. A
+ * month and not two weeks, because typing in a bill says less about whether the
+ * platforms' files are up to date than importing one of them does.
+ */
+const ONLY_BILLS_AFTER_DAYS = 30;
+
+/** How far the ad spend of a period is known, and whether it can be compared with the period before. */
+export interface SpendReach {
+  /** The last day all spend is known for, when that is before the last day of the period. Null when the spend is complete, and when there is nothing to go by. */
+  through: string | null;
+  /** False when spend may be missing from either period. The two spend tiles then show no change. */
+  comparable: boolean;
+}
+
+/** How far the imported spend of one platform reaches. */
+interface PlatformReach {
+  first: string;
+  last: string;
+  /** It has a line of spend in the period, and in the period before. */
+  now: boolean;
+  before: boolean;
+  /**
+   * Its last line stands alone in its week. A platform's file has a line for
+   * nearly every day. One line, or one a month, is a bill typed in by hand.
+   */
+  bill: boolean;
+}
+
+type Coverage = ReadonlyArray<Pick<SpendCoverageRow, 'platform' | 'first_day' | 'last_day'>>;
+
+/** What `spendReach` goes by: every platform on the list that has spend, in the two periods or anywhere in the table. */
+function platformsWithSpend(current: AdSpendRow[], previous: AdSpendRow[], coverage: Coverage): PlatformReach[] {
+  const inThePeriods = new Map<string, Set<string>>();
+  const daysOf = (rows: AdSpendRow[]) => {
+    const seen = new Set<string>();
+    for (const row of rows) {
+      const platform = spendPlatformOf(row.platform);
+      seen.add(platform);
+      inThePeriods.set(platform, (inThePeriods.get(platform) ?? new Set()).add(row.day));
+    }
+    return seen;
+  };
+  const now = daysOf(current);
+  const before = daysOf(previous);
+  const inTheTable = new Map<string, { first: string; last: string }>();
+  for (const row of coverage) {
+    const platform = spendPlatformOf(row.platform);
+    const known = inTheTable.get(platform);
+    inTheTable.set(platform, {
+      first: known && known.first < row.first_day ? known.first : row.first_day,
+      last: known && known.last > row.last_day ? known.last : row.last_day,
+    });
+  }
+
+  const out: PlatformReach[] = [];
+  for (const platform of new Set([...inThePeriods.keys(), ...inTheTable.keys()])) {
+    // A mailer's bill, a billboard, a radio spot: no platform's file, so there is no "up to" for it.
+    if (isOtherPlatform(platform)) continue;
+    const days = [...(inThePeriods.get(platform) ?? [])].sort();
+    const newest = days.at(-1);
+    const { first, last } = inTheTable.get(platform) ?? { first: days[0], last: days[days.length - 1] };
+    const bill = newest !== undefined && !days.some((day) => day < newest && daysBetween(day, newest) < 7);
+    out.push({ first, last, now: now.has(platform), before: before.has(platform), bill });
+  }
+  return out;
+}
+
+/**
+ * How far the ad spend of the period is known.
  *
  * Ad spend is imported by hand from the platforms' files, so its newest days
  * are usually missing. Shown without a word, a week with two days of spend
@@ -1720,75 +1851,98 @@ const NOT_COMPARED = new Set<ColumnKey>(['showed', 'bought', 'showroom']);
  * it, and the page marked that drop in green as good news. With this day:
  * - the Ad spend and Ad spend per booking tiles and the two spend columns say
  *   "through Dec 20" beside their names,
- * - neither tile is compared with the period before (part of a period against
- *   a whole one), and
- * - every cost per booking is the spend up to that day over the bookings made up
- *   to that day. Both halves, because the platforms need not stop on the same
- *   day: with Google in through yesterday and Meta a week behind, all of
- *   Google's spend over three weeks of a month's bookings would read a third
- *   too high.
+ * - every one of those numbers is the spend up to that day, and every cost per
+ *   booking is that over the bookings made up to that day. The platforms need not
+ *   stop on the same day. With Google in through yesterday and Meta a week
+ *   behind, Google's newest week is left out until Meta's is in. Counted in,
+ *   the date beside the amount was not true, and the two tiles beside each
+ *   other were for different days, and
+ * - neither tile is compared with the period before: part of a period against
+ *   a whole one is no comparison.
  *
- * Ad spend itself shows all that was imported, also the days a platform is ahead
- * of the others. That money is known, and every campaign's row adds up to it.
+ * The day is the earliest "last day with spend" among the platforms that are
+ * running: one platform imported through yesterday does not make up for another
+ * that stops a week short. A platform does not count as running, and does not
+ * hold the day back for the others, when
+ * - it stops before the period, while another reaches into it,
+ * - it stops more than two weeks before the newest one does
+ *   (`STOPPED_AFTER_DAYS`), or
+ * - its spend is a bill and not a file (`PlatformReach.bill`), while another
+ *   platform has a file.
+ * Without this, two days of a TikTok trial in March, or one bill from Nextdoor,
+ * cut every number built on spend off at that day, although the platforms that
+ * run were imported in full. And when bills are all that has come in for a
+ * month (`ONLY_BILLS_AFTER_DAYS`), no platform is running: Google switched off
+ * in May does not hide what December's mailer cost.
  *
- * The day is the earliest "last day with spend" among the platforms that have
- * spend in this period or the one before: one platform imported through
- * yesterday does not make up for another that stops a week short. A platform
- * with no spend in either period is taken to be switched off and does not hold
- * the day back. With no spend in either period at all, the newest day any
- * platform reaches says how old the import is.
+ * With no spend in the period at all, the newest day any platform reaches says
+ * how old the import is. That day is before the period, so there is nothing to
+ * cut off at it. It is not given when the period holds a bill of another kind,
+ * such as a mailer's: that spend is known, and so is its cost per booking.
  *
- * Spend filed under "other" is left out of this. It is a mailer's bill, a
- * billboard, a radio spot: single lines on single days, not a platform whose
- * file is imported up to a day. One mailer on the 1st would otherwise make the
- * page say "through the 1st" of everything for weeks.
+ * The other end can be short too. Spend is only known from the first import
+ * on. With that partway through the period before, a steady shop read "cost
+ * per booking up 200%", in red. So the two tiles are compared only when the
+ * spend of every running platform goes back to the start of the period before.
+ * For a platform whose ads began later that hides a real rise for a while;
+ * from the rows alone it looks the same as one whose import begins there. Nor
+ * are they compared while a platform with spend in the period before and none
+ * in this one may only be waiting for its next import.
  *
  * `coverage` is how far each platform's spend reaches in the whole table
  * (`spendCoverage` in lib/spend-queries.ts). Without it, the rows of the two
- * periods are all there is to go by, which is the same answer whenever either
- * period holds spend.
+ * periods are all there is to go by.
  */
-export function spendThrough(
-  periods: Pick<Periods, 'to'>,
+export function spendReach(
+  periods: Pick<Periods, 'from' | 'to' | 'prevFrom'>,
   current: AdSpendRow[] | null,
   previous: AdSpendRow[] | null,
-  coverage?: ReadonlyArray<Pick<SpendCoverageRow, 'platform' | 'last_day'>> | null
-): string | null {
-  if (!current) return null;
-  const newer = (days: Map<string, string>, platform: string, day: string) => {
-    if (day > (days.get(platform) ?? '')) days.set(platform, day);
-  };
-  const inThePeriods = new Map<string, string>();
-  for (const row of [...current, ...(previous ?? [])]) newer(inThePeriods, spendPlatformOf(row.platform), row.day);
-  const inTheTable = new Map<string, string>();
-  for (const row of coverage ?? []) newer(inTheTable, spendPlatformOf(row.platform), row.last_day);
-  inThePeriods.delete(OTHER_PLATFORM);
-  inTheTable.delete(OTHER_PLATFORM);
+  coverage?: Coverage | null
+): SpendReach {
+  if (!current) return { through: null, comparable: false };
+  // Spend after the period is of no matter here: a platform that reaches its end is complete, and none is "behind" a day past it.
+  const upTo = (day: string) => (day < periods.to ? day : periods.to);
+  const platforms = platformsWithSpend(current, previous ?? [], coverage ?? []).map((p) => ({ ...p, last: upTo(p.last) }));
+  const newestOf = (list: PlatformReach[]) => list.map((p) => p.last).sort().at(-1);
+  const shortOfTheEnd = (day: string | undefined) => (day && day < periods.to ? day : null);
 
-  let lastDays = [...inThePeriods].map(([platform, day]) => inTheTable.get(platform) ?? day);
-  if (!lastDays.length) lastDays = [...inTheTable.values()].sort().slice(-1);
-  if (!lastDays.length) return null;
-  const earliest = lastDays.sort()[0];
-  return earliest < periods.to ? earliest : null;
+  const here = platforms.filter((p) => p.now);
+  if (!here.length) {
+    // No platform's spend in the period. Any rows there are bills of another kind.
+    return { through: current.length ? null : shortOfTheEnd(newestOf(platforms)), comparable: !platforms.some((p) => p.before) };
+  }
+
+  const files = here.filter((p) => !p.bill);
+  const imported = files.length ? files : here;
+  const newest = newestOf(imported) ?? periods.to;
+  const upToDate = (p: PlatformReach) => daysBetween(p.last, newest) <= STOPPED_AFTER_DAYS;
+  const running = imported.filter(upToDate);
+  const mayBeBehind = platforms.some((p) => p.before && !p.now && !p.bill && upToDate(p));
+  const bills = current.filter((row) => isOtherPlatform(spendPlatformOf(row.platform))).map((row) => row.day);
+  const lastBill = [...bills, ...here.filter((p) => p.bill).map((p) => p.last)].sort().at(-1);
+  const onlyBillsSince = lastBill !== undefined && daysBetween(newest, lastBill) > ONLY_BILLS_AFTER_DAYS;
+  return {
+    through: onlyBillsSince ? null : shortOfTheEnd(running.map((p) => p.last).sort()[0]),
+    comparable: !mayBeBehind && running.every((p) => p.first <= periods.prevFrom),
+  };
 }
 
 /**
  * Everything the overview shows, from the rows of the period and of the period
  * before it. A part that could not be read takes down only the tiles and
  * sections built from it. `coverage` is how far each platform's imported spend
- * reaches (see `spendThrough`).
+ * reaches (see `spendReach`).
  */
 export function buildOverview(
   current: PeriodRows,
   previous: PeriodRows | null,
   params: Pick<ReportParams, 'credit' | 'by' | 'sort' | 'dir'>,
   periods: Periods,
-  coverage?: ReadonlyArray<Pick<SpendCoverageRow, 'platform' | 'last_day'>> | null
+  coverage?: Coverage | null
 ): Overview {
   const convs = toConversions(current);
-  const through = spendThrough(periods, current.spend, previous?.spend ?? null, coverage);
-  const book = spendBook(current.spend, through);
-  const now = totals(convs, current.spend && book.totalCents, through ? { through, cents: book.totalCentsInReach } : null);
+  const { through, comparable: spendComparable } = spendReach(periods, current.spend, previous?.spend ?? null, coverage);
+  const now = totals(convs, current.spend && spendBook(current.spend, through).totalCents, through);
   const before = previous ? totals(toConversions(previous), previous.spend && spendBook(previous.spend).totalCents) : null;
 
   const tiles: Tile[] = COLUMNS.map((col) => {
@@ -1798,8 +1952,8 @@ export function buildOverview(
     const comparable =
       !failed &&
       !NOT_COMPARED.has(col.key) &&
-      // Part of a period's spend against the whole of the one before is no comparison.
-      !(onSpend && through) &&
+      // Part of a period's spend against the whole of another is no comparison, whichever of the two is short.
+      !(onSpend && (through || !spendComparable)) &&
       previous !== null &&
       needs.every((part) => previous[part] !== null);
     return {
