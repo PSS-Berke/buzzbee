@@ -34,7 +34,8 @@ export async function sendStateOf(q: Q, key: Pick<SendKey, 'platform' | 'event' 
  * script also takes the buyer's lines out of the log of sends. With the lines
  * gone, the log can no longer say that the order, or a refund on it, was
  * reported. It would be taken for one nobody reported and sent a second time,
- * with the buyer's ids.
+ * with the buyer's ids. The order-confirmed route asks as well, so that no
+ * browser is handed the order to count.
  *
  * The row of a buyer who opted out at the checkout is not such a marker: it
  * still holds which page and which channel the order came from. Their refund

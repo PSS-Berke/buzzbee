@@ -45,7 +45,8 @@ import { recordSkip, sendOnce } from './send-once';
 // when it opened. Nor is an order paid more than two weeks ago: by then it has
 // been counted or it never will be, and an old link must not count it again.
 // Nor an order, or a refund on it, whose buyer has since asked to be forgotten
-// (scripts/erase-person.mjs leaves the order marked "do not report").
+// (scripts/erase-person.mjs leaves the order marked "do not report"). The
+// order-confirmed page is not handed such an order either (`markedDoNotReport`).
 //
 // The decisions themselves live in lib/order-shapes.ts, where tests run them
 // with made-up senders. This file gives them the live ones.
@@ -110,6 +111,16 @@ const live: OrderSenders = {
     return marked ? marked.length > 0 : null;
   },
 };
+
+/**
+ * Is this order marked "do not report"? For the order-confirmed route, which
+ * must not hand such an order to a browser to count
+ * (lib/order-shapes.ts `orderForBrowser`). Null when the database does not say
+ * in time. Always false off the live site. Never throws.
+ */
+export function markedDoNotReport(orderNumber: string): Promise<boolean | null> {
+  return live.doNotReport(orderNumber);
+}
 
 /**
  * Report a paid order to GA4 and Meta, each once. Returns true when the order

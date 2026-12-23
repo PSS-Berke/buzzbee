@@ -271,11 +271,12 @@ export interface OrderSenders {
    * Is this order marked "do not report" (lib/order-queries.ts
    * `ordersMarkedDoNotReport`)? Null when that cannot be read.
    *
-   * Both a paid order and a refund ask, before anything else. The erase
-   * script takes the buyer's lines out of the log of sends, and for a refund
-   * the log is all that says it was sent. A paid order is also noted as
-   * counted on its Stripe payment, but an order a promo code made free has no
-   * payment to carry the note, and the note can fail to be written.
+   * Both a paid order and a refund ask, before anything else, and the
+   * order-confirmed page is not handed a marked order (`orderForBrowser`).
+   * The erase script takes the buyer's lines out of the log of sends, and for
+   * a refund the log is all that says it was sent. A paid order is also noted
+   * as counted on its Stripe payment, but an order a promo code made free has
+   * no payment to carry the note, and the note can fail to be written.
    */
   doNotReport(orderNumber: string): Promise<boolean | null>;
 }
@@ -967,6 +968,9 @@ export interface Asker {
  * - in the first day after payment (`browserMayCount`)
  * - not for an order from a buyer who opted out or from a staff browser: the
  *   server deliberately told nobody, and another browser must not tell them
+ * - not for an order `marked` "do not report" (lib/order-queries.ts
+ *   `ordersMarkedDoNotReport`): its buyer has since asked to be forgotten. The
+ *   order's own notes at Stripe do not say so, only our database does
  * - not when the browser asking is itself opted out or staff
  * - not on the live site for an order opened on a preview
  * - not for a different browser than the one that opened the checkout, where
@@ -979,13 +983,22 @@ export interface Asker {
  *
  * A no costs nothing that matters: the server's own copy reaches Google
  * Analytics and Meta for every order that may be reported.
+ *
+ * `marked` is null when the database could not say in time, and the order is
+ * then handed over. The server's own report waits in that case, because it can
+ * be made later. The page has no later: a buyer sees it once, right after
+ * paying, and Google Ads hears of the sale from nowhere else. Holding back
+ * would lose real sales whenever the database is slow, to guard against an
+ * erase in the first day that is met by a slow database as well.
  */
 export function orderForBrowser(
   notes: Record<string, string> | null | undefined,
   paidAt: Date,
   asker: Asker | undefined,
+  marked: boolean | null,
   nowMs: number = Date.now()
 ): boolean {
+  if (marked) return false;
   if (!browserMayCount(paidAt, nowMs)) return false;
   // Not knowing who asks is not a yes.
   if (!asker) return false;

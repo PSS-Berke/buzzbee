@@ -52,17 +52,25 @@ function why(err: unknown): string {
  * the database a moment later, and would then sit in the log as "being sent"
  * with nobody sending it: for ten minutes every other try is told "duplicate",
  * and after that the line is written off as "no answer" for good, although
- * nothing ever went out. So the claim is kept hold of, and whichever way this
- * request goes on, the line it may have made is finished:
+ * nothing ever went out. So the claim is kept hold of, and the line it may
+ * have made is finished when the claim answers:
  * - A caller that asked for `skip` sends nothing. It waits once more for the
  *   late claim, and if that claim won the line, hands the line back as
  *   "failed", so the next try sends it.
- * - Everyone else sends anyway, and writes down how it went once the claim has
- *   come back, not before: a note written ahead of the line finds nothing to
- *   change.
+ * - Everyone else sends anyway. A send the platform took is written down at
+ *   once, in case the line is there and only the claim's answer is slow. If
+ *   that finds no line, or the send did not go through, the claim's answer is
+ *   waited for: only it says that there is a line, and whose it is.
  * Both stay attached to the claim after this function has stopped waiting, so
- * a claim that lands later still, on a server that is still running, is
+ * a claim that answers later still, on a server that is still running, is
  * finished too.
+ *
+ * It cannot be finished when the claim made its line and that never becomes
+ * known here: the connection broke, no answer ever came, or the server stopped
+ * before it did. Nothing then tells this claim's line from another request's,
+ * so an unsent refund or showroom sale can stay "being sent". Ten minutes
+ * later its line is written off as "no answer", like any other nobody
+ * finished, and it is not sent again.
  */
 export async function sendOnceWith(
   q: Q,
@@ -100,32 +108,33 @@ export async function sendOnceWith(
     result = { ok: false, detail: 'error' };
   }
   const outcome = sendOutcome(result);
-  const note = () =>
-    finishSend(q, key, {
-      state: outcome.state,
-      status: result.status,
-      detail: outcome.detail,
-      ms: Date.now() - started,
-    });
+  // How long the send itself took, without any wait for the database after it.
+  const ms = Date.now() - started;
+  const note = () => finishSend(q, key, { state: outcome.state, status: result.status, detail: outcome.detail, ms });
+
+  /** The note of a send that went without its claim. Returns whether a line was changed. */
+  const noteWithoutClaim = async (): Promise<boolean> => {
+    // "The platform has it" does not wait for the claim's answer. The line may
+    // be there already, and this request may end before the answer comes: the
+    // line would stay "being sent" and later read as "no answer", for a send
+    // that arrived. It is true whoever holds the line, and stops any further
+    // try. An error here is not the end of it: the note is tried again below.
+    if (outcome.state === 'ok' && (await note().catch(() => false))) return true;
+    return claim.then(
+      // The late claim came back "not yours": the line is another request's,
+      // which may be sending at this moment. Only "the platform has it" is
+      // written onto it. Anything else would hand the other request's line
+      // back while it is still in use.
+      (attempt) => (attempt === null && outcome.state !== 'ok' ? false : note()),
+      // The claim failed outright. It may have reached the database all the
+      // same, so the note is still tried. If there is no line, this changes
+      // nothing.
+      () => note()
+    );
+  };
 
   try {
-    await within(
-      ledgerMs,
-      claimed
-        ? note()
-        : claim.then(
-            // The late claim came back "not yours": the line is another
-            // request's, which may be sending at this moment. Only "the
-            // platform has it" is written onto it. That is true whoever sent
-            // it, and it stops any further try. Anything else would hand the
-            // other request's line back while it is still in use.
-            (attempt) => (attempt === null && outcome.state !== 'ok' ? false : note()),
-            // The claim failed outright. It may have reached the database all
-            // the same, so the note is still tried. If there is no line, this
-            // changes nothing.
-            () => note()
-          )
-    );
+    await within(ledgerMs, claimed ? note() : noteWithoutClaim());
   } catch (err) {
     // The send itself is done. Only its line in the log is missing. If the
     // claim was made, the "pending" row it leaves is dealt with after ten
@@ -152,6 +161,7 @@ async function handBack(q: Q, key: SendKey, claim: Promise<number | null>, ledge
       // The claim failed outright. Nearly always that means it never reached
       // the database and there is no line. If there is one, nothing tells
       // whether it is this claim's or another request's, so it is not touched.
+      // The same goes for a claim that never answers: this never runs.
       () => false
     )
     .catch((err) => {

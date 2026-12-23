@@ -762,7 +762,7 @@ test.describe('a visitor the page counts as opted out, on a request that does no
     expect(f.meta).toHaveLength(1);
     expect(f.meta[0].visitor).toMatchObject({ fbp: 'fb.1.1766000000000.1116446470', ip: '203.0.113.7' });
     const anyBrowser: Asker = { live: true, optedOut: false, internal: false, gaClientId: '1234567890.1733400000' };
-    expect(orderForBrowser(metadata, PAID_AT, anyBrowser, NOW)).toBe(true);
+    expect(orderForBrowser(metadata, PAID_AT, anyBrowser, false, NOW)).toBe(true);
   });
 
   test('the same checkout with the page\'s word: marked opted out, never to be reported, and none of their ids left to store', () => {
@@ -804,7 +804,7 @@ test.describe('a visitor the page counts as opted out, on a request that does no
     expect(f.skips.map((s) => `${s.platform} ${s.reason}`)).toEqual(['ga4 opted_out', 'meta opted_out']);
 
     const anyBrowser: Asker = { live: true, optedOut: false, internal: false };
-    expect(orderForBrowser(metadata, PAID_AT, anyBrowser, NOW)).toBe(false);
+    expect(orderForBrowser(metadata, PAID_AT, anyBrowser, false, NOW)).toBe(false);
     expect(adsContactAllowed({ metadata }, PAID_AT, NOW)).toBe(false);
   });
 
@@ -2770,35 +2770,93 @@ test.describe('what the order-confirmed page is handed', () => {
   test('the order goes only to a browser whose own copy is wanted', () => {
     const buyers: Asker = { live: true, optedOut: false, internal: false, gaClientId: '1234567890.1733400000' };
     const notes = { order_number: 'BB-1', ga_client_id: '1234567890.1733400000' };
-    expect(orderForBrowser(notes, PAID_AT, buyers, now)).toBe(true);
+    expect(orderForBrowser(notes, PAID_AT, buyers, false, now)).toBe(true);
 
     // The same link in another browser: an in-app browser handing over to
     // Safari, a forwarded link. Google could not merge its copy with the first.
-    expect(orderForBrowser(notes, PAID_AT, { ...buyers, gaClientId: '987654321.1766000000' }, now)).toBe(false);
-    expect(orderForBrowser(notes, PAID_AT, { ...buyers, gaClientId: undefined }, now)).toBe(false);
+    expect(orderForBrowser(notes, PAID_AT, { ...buyers, gaClientId: '987654321.1766000000' }, false, now)).toBe(false);
+    expect(orderForBrowser(notes, PAID_AT, { ...buyers, gaClientId: undefined }, false, now)).toBe(false);
     // The checkout noted no Google id (that browser blocked Google), so there is nothing to tell browsers apart by.
-    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, gaClientId: undefined }, now)).toBe(true);
-    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, buyers, now)).toBe(true);
-    expect(orderForBrowser(null, PAID_AT, buyers, now)).toBe(true);
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, gaClientId: undefined }, false, now)).toBe(true);
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, buyers, false, now)).toBe(true);
+    expect(orderForBrowser(null, PAID_AT, buyers, false, now)).toBe(true);
 
     // An order the server deliberately told nobody about is not handed to any browser.
-    expect(orderForBrowser({ ...notes, ads_opt_out: '1' }, PAID_AT, buyers, now)).toBe(false);
-    expect(orderForBrowser({ ...notes, bb_internal: '1' }, PAID_AT, buyers, now)).toBe(false);
+    expect(orderForBrowser({ ...notes, ads_opt_out: '1' }, PAID_AT, buyers, false, now)).toBe(false);
+    expect(orderForBrowser({ ...notes, bb_internal: '1' }, PAID_AT, buyers, false, now)).toBe(false);
     // Nor is any order handed to a browser that is itself opted out or staff.
-    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, optedOut: true }, now)).toBe(false);
-    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, internal: true }, now)).toBe(false);
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, optedOut: true }, false, now)).toBe(false);
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, internal: true }, false, now)).toBe(false);
+
+    // Nor is an order marked "do not report", to any browser, the buyer's own included.
+    expect(orderForBrowser(notes, PAID_AT, buyers, true, now)).toBe(false);
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, buyers, true, now)).toBe(false);
+    // When the database could not say in time, the sale is not lost over it: Google Ads hears of it only from the page.
+    expect(orderForBrowser(notes, PAID_AT, buyers, null, now)).toBe(true);
+    expect(orderForBrowser({ ...notes, ads_opt_out: '1' }, PAID_AT, buyers, null, now)).toBe(false);
 
     // An order opened on a preview: the preview may print it, the live site must not count it.
     const preview = { order_number: 'BB-1', bb_not_live: '1' };
-    expect(orderForBrowser(preview, PAID_AT, { live: false, optedOut: false, internal: false }, now)).toBe(true);
-    expect(orderForBrowser(preview, PAID_AT, { live: true, optedOut: false, internal: false }, now)).toBe(false);
+    expect(orderForBrowser(preview, PAID_AT, { live: false, optedOut: false, internal: false }, false, now)).toBe(true);
+    expect(orderForBrowser(preview, PAID_AT, { live: true, optedOut: false, internal: false }, false, now)).toBe(false);
 
     // Only in the first day, and only when the asking browser could be read.
-    expect(orderForBrowser(notes, PAID_AT, buyers, now + 23 * HOUR)).toBe(true);
-    expect(orderForBrowser(notes, PAID_AT, buyers, now + 24 * HOUR)).toBe(false);
-    expect(orderForBrowser(notes, PAID_AT, undefined, now)).toBe(false);
+    expect(orderForBrowser(notes, PAID_AT, buyers, false, now + 23 * HOUR)).toBe(true);
+    expect(orderForBrowser(notes, PAID_AT, buyers, false, now + 24 * HOUR)).toBe(false);
+    expect(orderForBrowser(notes, PAID_AT, undefined, false, now)).toBe(false);
     // Only "1" means yes.
-    expect(orderForBrowser({ ...notes, ads_opt_out: '0', bb_internal: '', bb_not_live: 'no' }, PAID_AT, buyers, now)).toBe(true);
+    expect(orderForBrowser({ ...notes, ads_opt_out: '0', bb_internal: '', bb_not_live: 'no' }, PAID_AT, buyers, false, now)).toBe(true);
+  });
+
+  test('an order erased within the day is not handed to the page to count, and one nobody erased still is', async () => {
+    const db = await makeTestDb();
+    try {
+      const GONE = 'BB-261222-GONE01';
+      const STAYS = 'BB-261222-STAYS1';
+      // Both checkouts noted the browser that opened them, and that same browser opens the page again.
+      const buyers: Asker = { live: true, optedOut: false, internal: false, gaClientId: '1234567890.1733400000' };
+      const notes = (number: string) => ({ order_number: number, ga_client_id: '1234567890.1733400000' });
+      for (const [number, email] of [[GONE, 'avery.chen@example.com'], [STAYS, 'sam@example.com']]) {
+        await db.q`
+          insert into web_orders (stripe_session_id, order_number, stripe_payment_intent_id, paid_at, fulfillment, email, currency,
+                                  subtotal_cents, discount_cents, shipping_cents, tax_cents, total_cents)
+          values (${`cs_${number}`}, ${number}, ${`pi_${number}`}, now(), 'ship', ${email}, 'USD', 181900, 0, 0, 0, 181900)
+        `;
+        await db.q`
+          insert into tracking_context (kind, ref, opted_out, ga_client_id, channel, page)
+          values ('checkout', ${number}, false, '1234567890.1733400000', 'Google ad', '/checkout')
+        `;
+      }
+      // What the route does: read the marker, then decide.
+      const handed = async (number: string, minutesAfterPayment: number) => {
+        const marked = (await ordersMarkedDoNotReport(db.q, [number])).includes(number);
+        return orderForBrowser(notes(number), PAID_AT, buyers, marked, now + minutesAfterPayment * 60_000);
+      };
+      expect(await handed(GONE, 10)).toBe(true);
+
+      await eraseTracking(db.q, await findPerson(db.q, 'avery.chen@example.com'));
+      // Inside the first hour the reply would have carried the hashed email and phone as well.
+      expect(await handed(GONE, 20)).toBe(false);
+      expect(await handed(GONE, 23 * 60)).toBe(false);
+      expect(await handed(STAYS, 20)).toBe(true);
+    } finally {
+      await db.close();
+    }
+
+    // The route cannot be run here as far as a paid order (that needs Stripe),
+    // so the lines that ask for the marker are read as written: asked for this
+    // order, alongside the rest of the wait, and handed to the rule above.
+    const source = (file: string) => readFileSync(path.join(__dirname, '..', file), 'utf8');
+    const route = source('app/api/checkout/confirm/route.ts');
+    expect(route).toMatch(
+      /let marked: boolean \| null = null;\s*const markerRead = markedDoNotReport\(opened\.order\.id\)\.then\(\(answer\) => \{\s*marked = answer;\s*\}\);/
+    );
+    expect(route).toContain('Promise.all([opened.finished, markerRead]),');
+    expect(route).toContain('if (!orderForBrowser(opened.notes, opened.paidAt, askerOf(req), marked)) {');
+    // It is the marker the server's own reports ask for, read with the same short wait.
+    expect(source('lib/order-tracking.ts')).toMatch(
+      /export function markedDoNotReport\(orderNumber: string\): Promise<boolean \| null> \{\s*return live\.doNotReport\(orderNumber\);\s*\}/
+    );
   });
 
   test('Google Analytics gets one copy of an order: the server\'s alone, when the checkout noted no id and the server reports it', async () => {
@@ -2816,7 +2874,7 @@ test.describe('what the order-confirmed page is handed', () => {
     expect(f.ga[0].clientId).toBe(syntheticClientId('BB-261222-NOGA03', SESSION_CREATED));
     // And that holds for whichever browser asks: with no id noted there is nothing to tell them apart by.
     const any: Asker = { live: true, optedOut: false, internal: false, gaClientId: '987654321.1766000000' };
-    expect(orderForBrowser(noId, PAID_AT, any, NOW)).toBe(true);
+    expect(orderForBrowser(noId, PAID_AT, any, false, NOW)).toBe(true);
 
     // An id was noted: both copies go under it, and Google keeps one.
     expect(serverOwnsPurchase(withId, true, SERVER)).toBe(false);

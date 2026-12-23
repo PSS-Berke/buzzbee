@@ -2,6 +2,7 @@ import { after, NextRequest, NextResponse } from 'next/server';
 import { gaConfigured } from '@/lib/ga-server';
 import { openOrder } from '@/lib/order-alert';
 import { orderForBrowser, serverOwnsPurchase, type Asker } from '@/lib/order-shapes';
+import { markedDoNotReport } from '@/lib/order-tracking';
 import { getClientIp, underLimit } from '@/lib/rate-limit';
 import { retryAfter } from '@/lib/rate-limit-steps';
 import { isProduction, requestContext } from '@/lib/request-context';
@@ -49,10 +50,10 @@ function askerOf(req: NextRequest): Asker | undefined {
 // The order is handed back only when this browser's copy is wanted
 // (lib/order-shapes.ts `orderForBrowser`): in the first 24 hours after payment,
 // to the browser that opened the checkout where that can be told, and never for
-// an order from a buyer who opted out or from a staff browser. The page's
-// address stays in browser history and can be passed on; opened days later or
-// in another browser it would otherwise count the sale again as a new visitor.
-// Everyone else gets a bare "done".
+// an order from a buyer who opted out or has since asked to be forgotten, or
+// from a staff browser. The page's address stays in browser history and can be
+// passed on; opened days later or in another browser it would otherwise count
+// the sale again as a new visitor. Everyone else gets a bare "done".
 //
 // With the order goes `purchaseSent: true` when the server's own copy is the
 // one Google Analytics should get (lib/order-shapes.ts `serverOwnsPurchase`):
@@ -64,7 +65,7 @@ function askerOf(req: NextRequest): Asker | undefined {
 // The reply never holds the customer's name, email, phone or street in readable
 // form. In the first hour it can carry them hashed for Google Ads, with city,
 // state and ZIP as Google asks for them (lib/order-tracking.ts
-// `googleAdsPurchase`), and never for a buyer who opted out or a staff order.
+// `googleAdsPurchase`), and never for an order that is not handed back.
 export async function POST(req: NextRequest) {
   let sessionId: unknown;
   try {
@@ -93,9 +94,16 @@ export async function POST(req: NextRequest) {
       // Nowhere to carry on behind the reply, so the reply waits for all of it.
       carriesOn = false;
     }
+    // Has the buyer asked to be forgotten since? Asked while the rest is under
+    // way, so it does not add to the wait. It stays null when the database has
+    // not said by the time the page is answered.
+    let marked: boolean | null = null;
+    const markerRead = markedDoNotReport(opened.order.id).then((answer) => {
+      marked = answer;
+    });
     let timer: ReturnType<typeof setTimeout> | undefined;
     await Promise.race([
-      opened.finished,
+      Promise.all([opened.finished, markerRead]),
       new Promise<void>((resolve) => {
         if (carriesOn) timer = setTimeout(resolve, BROWSER_WAIT_MS);
       }),
@@ -104,7 +112,7 @@ export async function POST(req: NextRequest) {
 
     // The order is emailed, counted by the server and saved whoever asks. It is
     // only the browser's copy that is not always wanted.
-    if (!orderForBrowser(opened.notes, opened.paidAt, askerOf(req))) {
+    if (!orderForBrowser(opened.notes, opened.paidAt, askerOf(req), marked)) {
       return NextResponse.json({ ok: true, result: 'done' });
     }
     const { livemode, order, ads } = opened;

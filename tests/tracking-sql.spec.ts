@@ -607,9 +607,68 @@ test.describe('sending one conversion once, start to finish', () => {
       expect(failed.result, mode).toEqual({ state: 'failed', detail: 'rejected' });
       await expect.poll(async () => (await sendLine(refusedKey))?.state, { message: mode }).toBe('failed');
       expect(await sendLine(refusedKey), mode).toMatchObject({ state: 'failed', attempts: 1, status: 503, detail: 'rejected' });
+      // The time on the line is the send's own (none to speak of here), not the wait for the claim after it.
+      expect((await sendLine(refusedKey))?.ms, mode).toBeLessThan(300);
       expect(await sendOnceWith(db.q, refusedKey, send), mode).toEqual({ state: 'ok' });
       expect(await sendLine(refusedKey), mode).toMatchObject({ state: 'ok', attempts: 2 });
     }
+  });
+
+  /** A claim that makes its line at once and never says so: its answer got lost on the way back. */
+  const neverSays: Q = async <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+    const rows = await db.q<T>(strings, ...values);
+    return strings.join('?').includes(CLAIM) ? new Promise<T[]>(() => {}) : rows;
+  };
+
+  test('a send the platform took is on record before the caller has its answer, even when the claim answers far too late or never', async () => {
+    // The request may be over by the time the claim answers, and the server
+    // with it. So a line that is there already is finished right after the
+    // send, or it would stay "being sent" and read as "no answer" ten minutes
+    // later, for an order the platform has.
+    const claims: Array<[string, Q]> = [['far too late', lateClaim('answered late', 1500)], ['never', neverSays]];
+    for (const [when, claim] of claims) {
+      for (const key of [
+        { platform: 'ga4', event: 'purchase', ref: `BB-late-${when}`, dedupeSafe: true },
+        { platform: 'ga4', event: 'generate_lead', ref: `booking-late-${when}` },
+      ] satisfies SendKey[]) {
+        const what = `${key.event}, ${when}`;
+        const { send, made } = sender(ACCEPTED);
+        const started = Date.now();
+        const sent = await quietly(() => sendOnceWith(claim, key, send, { ledgerMs: 250 }));
+        expect(sent.result, what).toEqual({ state: 'ok' });
+        expect(await sendLine(key), what).toMatchObject({ state: 'ok', attempts: 1, status: 204, detail: null });
+        // Nobody waited for the claim's answer, and only the late claim was complained about.
+        expect(Date.now() - started, what).toBeLessThan(1400);
+        expect(sent.logged, what).toHaveLength(1);
+        // Ten minutes on it is still "sent", and nothing sends it again.
+        await ageSend(key, '11 minutes');
+        expect(await sendOnceWith(db.q, key, send), what).toEqual({ state: 'duplicate' });
+        expect(await sendLine(key), what).toMatchObject({ state: 'ok', attempts: 1 });
+        expect(made.calls, what).toBe(1);
+      }
+    }
+  });
+
+  test('a claim that made its line and never says so leaves an unsent conversion "being sent": it is written off, not sent on a guess', async () => {
+    // The limit lib/send-steps.ts owns up to. The line may as well be another
+    // request's, which could be sending at this moment, so it is not touched.
+    const refund: SendKey = { platform: 'ga4', event: 'refund', ref: 'pi_never_says:5000', onClaimError: 'skip' };
+    const lead: SendKey = { platform: 'ga4', event: 'generate_lead', ref: 'booking-never-says-refused' };
+    const google = sender({ ok: false, status: 503, detail: 'rejected' });
+    const held = await quietly(() => sendOnceWith(neverSays, refund, google.send, { ledgerMs: 60 }));
+    expect(held.result).toEqual({ state: 'failed', detail: 'ledger_unavailable' });
+    expect(google.made.calls).toBe(0);
+    const refused = await quietly(() => sendOnceWith(neverSays, lead, google.send, { ledgerMs: 60 }));
+    expect(refused.result).toEqual({ state: 'failed', detail: 'rejected' });
+    expect(google.made.calls).toBe(1);
+
+    for (const key of [refund, lead]) {
+      expect(await sendLine(key), key.event).toEqual({ state: 'pending', attempts: 1, status: null, detail: null, ms: null });
+      await ageSend(key, '11 minutes');
+      expect(await sendOnceWith(db.q, key, google.send), key.event).toEqual({ state: 'duplicate' });
+      expect(await sendLine(key), key.event).toMatchObject({ state: 'unknown', attempts: 1, detail: 'no_answer' });
+    }
+    expect(google.made.calls).toBe(1);
   });
 
   test('a send that went anyway writes nothing but "taken" onto a line its late claim did not win', async () => {

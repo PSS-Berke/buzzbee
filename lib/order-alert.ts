@@ -38,9 +38,12 @@ import { isProduction } from './request-context';
 // (`reportMissedRefunds`). The log of sends lets one of them take it off
 // Google's revenue.
 //
-// Nobody reports an order, or a refund on it, that scripts/erase-person.mjs
-// left marked "do not report": not the page, not the webhook, not the nightly
-// check (lib/order-shapes.ts `reportPurchase` and `refundOutcome` both ask).
+// The server never reports an order, or a refund on it, that
+// scripts/erase-person.mjs left marked "do not report", whichever of these
+// callers asks (lib/order-shapes.ts `reportPurchase` and `refundOutcome` both
+// look for the marker first). Nor is the order handed to the order-confirmed
+// page, whose browser would otherwise count it by itself
+// (app/api/checkout/confirm/route.ts asks for the marker too).
 
 function toOrderPayload(session: Stripe.Checkout.Session): OrderPayload {
   const customer = session.customer_details;
