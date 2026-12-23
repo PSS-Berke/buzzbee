@@ -15,6 +15,8 @@ export const SOURCE_IN_PERSON = 'reserve-elmhurst';
 export const SOURCE_VIRTUAL = 'reserve-virtual';
 /** Booked as a video call from the national /virtual-consultation landing page. */
 export const SOURCE_VIRTUAL_NATIONAL = 'virtual-national';
+/** Booked in the showroom from /book-a-fitting, the page the quiz email points at. */
+export const SOURCE_FITTING = 'book-a-fitting';
 
 const VIRTUAL_SOURCES: ReadonlySet<string> = new Set([SOURCE_VIRTUAL, SOURCE_VIRTUAL_NATIONAL]);
 
@@ -52,7 +54,7 @@ export function isSeniorSource(source: string | null | undefined): boolean {
  * form on it, showroom visits only. A booking made on one is saved with its
  * own `source` and carries `?offer=` onto /appointment/confirmed, so every
  * page's bookings count on their own in the admin list, the team email, GA4,
- * Meta, Vercel Analytics and (by URL) Google Ads.
+ * Meta and (by URL) Google Ads.
  *
  * - senior: /senior-booking, the senior discount ads
  * - sale: /sale-booking, Google Ads "BUS | Search | Sale"
@@ -64,7 +66,7 @@ export function isSeniorSource(source: string | null | undefined): boolean {
 export type BookingOffer = 'senior' | 'sale' | 'local' | 'studio-go' | 'sleep-tips';
 
 export interface BookingOfferInfo {
-  /** Internal name, used in the team email and analytics. */
+  /** Internal name, used in the team email. */
   name: string;
   /** Page the booking is made on. */
   path: string;
@@ -113,6 +115,24 @@ export const BOOKING_OFFERS: Record<BookingOffer, BookingOfferInfo> = {
     metaEvent: 'SleepTipsBooking',
   },
 };
+
+/**
+ * Every `source` a booking form sends. The booking route saves nothing else:
+ * the source decides whether a Teams meeting is made and which page a booking
+ * is counted under, so a typo or a hand-made request must not invent a new one.
+ */
+export const KNOWN_SOURCES: ReadonlySet<string> = new Set([
+  SOURCE_IN_PERSON,
+  SOURCE_VIRTUAL,
+  SOURCE_VIRTUAL_NATIONAL,
+  SOURCE_FITTING,
+  ...Object.values(BOOKING_OFFERS).map((o) => o.source),
+]);
+
+/** The `source` to save for a booking: the one sent if we know it, else a plain showroom visit. */
+export function knownSource(source: unknown): string {
+  return typeof source === 'string' && KNOWN_SOURCES.has(source) ? source : SOURCE_IN_PERSON;
+}
 
 /** Narrow an untrusted string (e.g. a query param) to a BookingOffer. */
 export function parseOffer(value: string | null | undefined): BookingOffer | undefined {

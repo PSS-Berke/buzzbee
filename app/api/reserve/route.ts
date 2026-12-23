@@ -1,4 +1,5 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { randomUUID } from 'node:crypto';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { canonicalizeEmail, isValidEmail, normalizePhone } from '@/lib/submissions';
 import { elmhurstStore } from '@/data/store';
 import { insertReservation, setReservationMeeting, SlotTakenError } from '@/lib/db';
@@ -7,13 +8,22 @@ import { bookingDateError, isValidSlot } from '@/lib/slots';
 import { isOpenSlot } from '@/lib/availability';
 import { getClientIp, rateLimit } from '@/lib/rate-limit';
 import { describeAttribution, sanitizeAttribution } from '@/lib/attribution';
-import { BOOKING_OFFERS, isVirtualSource, offerFromSource } from '@/lib/consult';
-import { sendServerLead } from '@/lib/ga-server';
-import { bookingEventId, sendServerSchedule } from '@/lib/meta-server';
-import { SITE_URL } from '@/lib/site';
+import {
+  bookingIdFromKey,
+  bookingMatch,
+  findOwnRecentBooking,
+  reportBooking,
+  serverOwnsLead,
+  withBrowserOptOut,
+} from '@/lib/booking-events';
+import { isVirtualSource, knownSource, modeFromSource, offerFromSource } from '@/lib/consult';
+import { requestContext, type RequestContext } from '@/lib/request-context';
 import { createVideoMeeting } from '@/lib/teams';
 
 export const runtime = 'nodejs';
+// The customer has their answer in a second or two. The reports to Google and
+// Meta run after it, and this gives them room to finish when one is slow.
+export const maxDuration = 60;
 
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
@@ -35,23 +45,25 @@ interface ReservePayload {
   notes?: string;
   source?: string;
   preferredTime?: string; // free-text "when works for you" on request-a-visit
-  gclid?: string; // Google Ads click id, for per-lead attribution
-  attribution?: unknown; // first and latest touch (lib/attribution.ts); cleaned below
+  attribution?: unknown; // where the visitor came from (lib/attribution.ts); cleaned below
+  bookingKey?: unknown; // random key made by the form, once per time it is shown
+  optedOut?: unknown; // true when the page itself treated the visitor as opted out
   bb_check?: string; // honeypot
 }
 
-// The page the booking was made on, origin + path only (no query, which can
-// carry click ids), for Meta's event_source_url.
-function bookingPageUrl(referer: string | null): string {
+/**
+ * Who is behind this request, for tracking: live site or not, opted out, staff,
+ * a robot, and where they came from (lib/request-context.ts). Undefined if that
+ * cannot be worked out. Then the booking is simply not reported: a booking must
+ * never fail over its tracking.
+ */
+function visitorBehind(req: NextRequest, payload: ReservePayload): RequestContext | undefined {
   try {
-    if (referer) {
-      const u = new URL(referer);
-      return `${u.origin}${u.pathname}`;
-    }
-  } catch {
-    // fall through
+    return withBrowserOptOut(requestContext(req, payload), payload.optedOut);
+  } catch (err) {
+    console.error('[reserve] could not read the visitor; this booking will not be reported', err);
+    return undefined;
   }
-  return `${SITE_URL.replace(/\/$/, '')}/appointment`;
 }
 
 function isFormPost(req: NextRequest): boolean {
@@ -74,12 +86,13 @@ export async function POST(req: NextRequest) {
       notes: form.get('notes')?.toString(),
       source: form.get('source')?.toString(),
       preferredTime: form.get('preferredTime')?.toString(),
-      gclid: form.get('gclid')?.toString(),
       bb_check: form.get('bb_check')?.toString(),
     };
   }
 
   // Honeypot — bot filled the hidden field. Pretend success, do nothing.
+  // The answer carries no event id, and without one the confirmation page
+  // counts nothing: a robot must never show up as a booking at Google or Meta.
   if (payload.bb_check && payload.bb_check.trim() !== '') {
     if (isFormPost(req)) {
       return NextResponse.redirect(new URL('/locations/elmhurst?reserve=ok', req.url), 303);
@@ -98,8 +111,7 @@ export async function POST(req: NextRequest) {
     );
   }
 
-  const { name, email, phone, date, timeSlot, mattresses, notes, source, gclid, preferredTime } =
-    payload;
+  const { name, email, phone, date, timeSlot, mattresses, notes, source, preferredTime } = payload;
 
   // Every booking claims a specific date+time and is guarded by the partial
   // unique index, whichever page it came from. `source` only records which page
@@ -150,31 +162,34 @@ export async function POST(req: NextRequest) {
     return bad('That time isn’t available on the selected date. Please choose an open slot.');
   }
 
-  // Stash the Google Ads click id alongside the notes. The reservations table
-  // has a fixed column set, so folding it in here gives us per-lead attribution
-  // (which campaign / keyword produced this booking) without a schema migration.
-  // Where the visitor came from (ad, search, link), captured on arrival by
-  // AttributionCapture and sent by every booking form. The click id falls back
-  // to the one remembered site-wide, so a visitor who landed from an ad and
-  // booked on another page still carries it.
-  const cleanAttribution = sanitizeAttribution(payload.attribution);
-  const cameFrom = describeAttribution(cleanAttribution);
+  // The id this booking is known by at Google and Meta. It is built from a
+  // random key the form makes once, so a second press of the same form (a lost
+  // answer, a double tap) carries the same id and is never counted as a second
+  // booking. A request without a usable key gets a fresh id.
+  const eid = bookingIdFromKey(payload.bookingKey) ?? `booking-${randomUUID()}`;
+
+  // Who is asking, for tracking only. Nothing below depends on it to save the booking.
+  const ctx = visitorBehind(req, payload);
+  // The server reports the booking to Google Analytics whenever it is set up
+  // to, and the browser is told so it does not send a copy of its own.
+  const leadSent = ctx ? serverOwnsLead(ctx) : false;
+
+  // Where the visitor came from (ad, search, link), in plain words. The browser
+  // records each arrival (lib/attribution.ts `captureArrival`, called from
+  // components/analytics/SiteTracker.tsx) and every booking form sends them.
+  // The words go into the saved notes and the team email. The ad click ids
+  // themselves are never written there: they are kept apart, in our own record
+  // of the booking (lib/booking-events.ts), where they can be removed on time.
+  const cameFrom = describeAttribution(sanitizeAttribution(payload.attribution));
   const cleanNotes = notes?.trim() || '';
-  const cleanGclid =
-    (gclid?.trim() || cleanAttribution?.last?.gclid || cleanAttribution?.first?.gclid || '').slice(
-      0,
-      200
-    );
   const cleanPreferred = preferredTime?.trim().slice(0, 300) || '';
-  const notesParts = [
-    cleanPreferred ? `Prefers: ${cleanPreferred}` : '',
-    cleanNotes,
-    cleanGclid ? `[gclid: ${cleanGclid}]` : '',
-  ].filter(Boolean);
-  const notesWithAttribution = notesParts.join('\n\n');
+  // What the customer wrote, and nothing else. This is what the team reads.
+  const customerNotes = [cleanPreferred ? `Prefers: ${cleanPreferred}` : '', cleanNotes]
+    .filter(Boolean)
+    .join('\n\n');
   // The saved booking keeps the source in its notes (fixed column set, no
   // migration); the team email shows it in its own "Came from" row instead.
-  const notesToSave = [notesWithAttribution, cameFrom ? `[came from: ${cameFrom.oneLine}]` : '']
+  const notesToSave = [customerNotes, cameFrom ? `[came from: ${cameFrom.oneLine}]` : '']
     .filter(Boolean)
     .join('\n\n');
 
@@ -186,7 +201,9 @@ export async function POST(req: NextRequest) {
     time_slot: timeSlot,
     mattresses: mattresses ?? [],
     notes: notesToSave || null,
-    source: source || 'reserve-elmhurst',
+    // Only a source we know. It decides whether a Teams meeting is made and
+    // which page the booking counts under, so it is never taken on trust.
+    source: knownSource(source),
     location: elmhurstStore.slug,
   };
 
@@ -195,6 +212,17 @@ export async function POST(req: NextRequest) {
     reservationId = await insertReservation(record);
   } catch (err) {
     if (err instanceof SlotTakenError) {
+      // Taken by this same visitor a moment ago? Then the first press did go
+      // through and only its answer was lost. Tell them they are booked. The
+      // booking was already reported the first time, so nothing is sent again,
+      // and `duplicate` tells the confirmation page to count nothing either.
+      const own = await findOwnRecentBooking(date, timeSlot, normalizedEmail);
+      if (own !== null) {
+        if (isFormPost(req)) {
+          return NextResponse.redirect(new URL('/locations/elmhurst?reserve=ok', req.url), 303);
+        }
+        return NextResponse.json({ ok: true, duplicate: true, eventId: eid, leadSent });
+      }
       return NextResponse.json(
         { ok: false, error: 'That time was just booked. Please pick another.', code: 'slot_taken' },
         { status: 409 }
@@ -213,6 +241,24 @@ export async function POST(req: NextRequest) {
     );
   }
 
+  // The booking is saved. Reporting it to Google and Meta, and keeping our own
+  // record of where it came from, happens after the customer has their answer
+  // (lib/booking-events.ts), so a slow Google or Meta never keeps them waiting.
+  const offer = offerFromSource(record.source);
+  const mode = modeFromSource(record.source);
+  if (ctx) {
+    after(() =>
+      reportBooking({
+        ctx,
+        eid,
+        reservationId,
+        record: { email: record.email, phone: record.phone, name: record.name },
+        offer,
+        mode,
+      })
+    );
+  }
+
   // Video bookings get a Teams meeting on the Busby calendar, and the link goes
   // into the emails below. Any failure here is logged and the booking carries on
   // without a link: the team alert then says to send one by hand, as before.
@@ -227,7 +273,7 @@ export async function POST(req: NextRequest) {
         timeSlot: record.time_slot,
         mattresses: record.mattresses,
         // The kiosk calendar gets what the customer wrote, not the ad attribution.
-        notes: notesWithAttribution || null,
+        notes: customerNotes || null,
       });
       if (meeting) {
         meetingUrl = meeting.joinUrl;
@@ -249,46 +295,18 @@ export async function POST(req: NextRequest) {
   // The team notification fires unconditionally (they want every booking).
   const emailRl = await rateLimit('reserveEmail', canonicalizeEmail(normalizedEmail));
   if (!emailRl.allowed) {
+    // The booking's number, not the address: logs are no place for a customer's email.
     console.warn('[reserve] per-recipient email cap reached; booking saved without confirmation', {
-      email: canonicalizeEmail(normalizedEmail),
+      reservationId,
     });
   }
 
-  // The GA4 booking conversion goes out from here, where no browser setting can
-  // drop it (lib/ga-server.ts). The page tells the browser not to send its own.
-  const offer = offerFromSource(record.source);
-  const leadPromise = sendServerLead({
-    cookieHeader: req.headers.get('cookie'),
-    leadSource: offer ? BOOKING_OFFERS[offer].source : 'booking',
-    bookingType: isVirtualSource(record.source) ? 'virtual' : 'in-person',
-  });
-
-  // Same for Meta's Schedule (lib/meta-server.ts). The browser pixel sends it too,
-  // with the same event id, and Meta keeps one.
-  const eventId = bookingEventId(reservationId);
-  const schedulePromise = sendServerSchedule({
-    eventId,
-    cookieHeader: req.headers.get('cookie'),
-    ip: getClientIp(req),
-    userAgent: req.headers.get('user-agent'),
-    sourceUrl: bookingPageUrl(req.headers.get('referer')),
-    email: record.email,
-    phone: record.phone,
-    firstName: record.name,
-    fbclid: cleanAttribution?.last?.fbclid || cleanAttribution?.first?.fbclid,
-    optedOut: req.headers.get('sec-gpc') === '1',
-    bookingType: isVirtualSource(record.source) ? 'virtual' : 'in-person',
-    contentCategory: offer ? BOOKING_OFFERS[offer].source : undefined,
-  });
-
-  // Both sends are independent and non-fatal — run them concurrently so the
+  // The two emails are independent and non-fatal. Run them together so the
   // booking response waits on the slower one, not the sum.
-  const [leadSent] = await Promise.all([
-    leadPromise,
-    schedulePromise,
+  await Promise.all([
     sendAdminReservationEmail({
       ...emailPayload,
-      notes: notesWithAttribution || null,
+      notes: customerNotes || null,
       came_from: cameFrom?.lines,
     }).catch((err) =>
       console.error('[reserve] admin notification failed', err)
@@ -304,8 +322,15 @@ export async function POST(req: NextRequest) {
     return NextResponse.redirect(new URL('/locations/elmhurst?reserve=ok', req.url), 303);
   }
 
-  // leadSent: the GA4 conversion is already recorded, so the confirmation page
-  // must not send a second one.
-  // eventId: the browser pixel sends its Schedule with this id so Meta keeps one.
-  return NextResponse.json({ ok: true, leadSent, eventId });
+  // What the confirmation page needs to count this booking once:
+  // - eventId: the browser's Meta event carries it, so Meta keeps one of the two copies.
+  // - leadSent: the server reports to Google Analytics, so the browser must not.
+  // - match: the customer's contact details as hashes, for the Meta and Google
+  //   tags on that page. Only for a visitor whose booking may be reported at all.
+  return NextResponse.json({
+    ok: true,
+    leadSent,
+    eventId: eid,
+    ...(ctx?.sendable ? { match: bookingMatch({ email: record.email, phone: record.phone, name: record.name }) } : {}),
+  });
 }
