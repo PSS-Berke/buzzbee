@@ -346,6 +346,97 @@ test.describe('the switch', () => {
     await expect(link).toBeFocused();
   });
 
+  test('the policy link in the dialog closes it, so the policy can be read', async ({ page, context }) => {
+    await page.goto('/terms');
+    await started(page);
+    const link = page.getByRole('contentinfo').getByRole('button', { name: 'Your privacy choices' });
+    const dialog = page.getByRole('dialog', { name: 'Your privacy choices' });
+    const policy = dialog.getByRole('link', { name: 'Privacy policy' });
+    /** Nothing is left locked, blurred or unable to scroll, and the keyboard is on the page, where it started. */
+    const pageIsUsable = async () => {
+      await expect(dialog).toBeHidden();
+      await expect(page.locator('[inert]')).toHaveCount(0);
+      expect(await page.evaluate(() => document.body.style.overflow)).toBe('');
+      await expect(link).toBeFocused();
+    };
+
+    // The footer and its dialog stay in place while the page above them changes.
+    await link.click();
+    await policy.click();
+    await expect(page).toHaveURL(LOCAL + '/privacy-policy');
+    await expect(page.getByRole('heading', { level: 1, name: 'Privacy Policy' })).toBeVisible();
+    await pageIsUsable();
+
+    // Opened on the policy page itself, the link has nowhere to go. It still closes the dialog.
+    await link.click();
+    await expect(dialog).toBeVisible();
+    await policy.click();
+    await pageIsUsable();
+    await expect(page).toHaveURL(LOCAL + '/privacy-policy');
+
+    // A press that opens the policy in a new tab leaves this page, and the switch, as they were.
+    await page.goto('/terms');
+    await started(page);
+    await link.click();
+    const tab = context.waitForEvent('page');
+    await policy.click({ modifiers: ['ControlOrMeta'] });
+    await expect(await tab).toHaveURL(LOCAL + '/privacy-policy');
+    await expect(dialog).toBeVisible();
+    await expect(page).toHaveURL(LOCAL + '/terms');
+  });
+
+  test('from the press on, nothing more is sent, even while the server is still answering', async ({ page }) => {
+    // The server takes its time. The page reloads only once it has answered.
+    let answer = () => {};
+    const waiting = new Promise<void>((resolve) => (answer = resolve));
+    await page.route('**/api/privacy', async (route) => {
+      await waiting;
+      await route.fulfill({ status: 204 });
+    });
+    const sent = await watch(page);
+    const posts = trackPosts(page);
+    await page.goto(LIVE + '/products/dream');
+    await expect.poll(async () => (await googleQueue(page)).some((e) => e[1] === 'view_item')).toBe(true);
+    await expect.poll(() => posts.length).toBe(1);
+    expect(sent).toEqual([]);
+
+    await page.getByRole('contentinfo').getByRole('button', { name: 'Your privacy choices' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Your privacy choices' });
+    const toggle = dialog.getByRole('switch', { name: 'Share my activity with Google and Meta' });
+    const reloaded = page.waitForEvent('load');
+    await toggle.click();
+
+    // The switch shows the new choice at once and cannot be pressed twice.
+    await expect(toggle).toHaveAttribute('aria-checked', 'false');
+    await expect(toggle).toBeDisabled();
+    await expect(dialog.getByRole('status')).toHaveText('Saving');
+    expect(await state(page)).toMatchObject({ live: true, optedOut: true, tags: false });
+
+    // A video that happens to start in the wait is not reported to anyone.
+    await page.evaluate(() => {
+      const video = document.createElement('video');
+      video.setAttribute('data-video-id', 'during_the_wait');
+      document.querySelector('main')!.prepend(video);
+      video.dispatchEvent(new Event('play'));
+    });
+    await expect.poll(() => names(sent)).toEqual(['skipped:video_start']);
+    const queued = await googleQueue(page);
+    expect(queued.filter((e) => e[1] === 'video_start')).toEqual([]);
+    // Google was told to stop, and that was the last thing it was told.
+    expect(queued.slice(-3)).toEqual([
+      ['consent', 'update', { ad_storage: 'denied', ad_user_data: 'denied', ad_personalization: 'denied', personalization_storage: 'denied' }],
+      ['set', 'ads_data_redaction', true],
+      ['set', 'allow_ad_personalization_signals', false],
+    ]);
+    expect((await metaQueue(page))!.at(-1)).toEqual(['consent', 'revoke']);
+    expect(posts).toHaveLength(1);
+
+    answer();
+    await reloaded;
+    expect(await state(page)).toMatchObject({ optedOut: true, tags: false });
+    expect(await vendorScripts(page)).toEqual([]);
+  });
+
   test('is off and locked when the browser sends Global Privacy Control', async ({ page, context }) => {
     await withGpc(context);
     await page.goto('/privacy-choices');
@@ -367,6 +458,22 @@ test.describe('the switch', () => {
       await expect(toggle).toHaveAttribute('aria-checked', 'false');
       await expect(toggle).toBeDisabled();
       await expect(page.getByRole('main').getByRole('status')).toHaveText('Off for visitors in Europe');
+    } finally {
+      await context.close();
+    }
+  });
+
+  test('gives no answer before the page has started, and none to a browser that runs no script', async ({ browser }) => {
+    // The page as the server sends it is the same for every visitor, opted out or not.
+    const context = await browser.newContext({ javaScriptEnabled: false });
+    try {
+      const page = await context.newPage();
+      await page.goto(LOCAL + '/privacy-choices');
+      const toggle = page.getByRole('switch', { name: 'Share my activity with Google and Meta' });
+      await expect(toggle).toBeDisabled();
+      await expect(toggle).toHaveAttribute('aria-checked', 'false');
+      await expect(page.getByRole('main').getByText(/^(On|Off)$/)).toHaveCount(0);
+      await expect(page.getByRole('main').getByRole('status')).toHaveText('');
     } finally {
       await context.close();
     }
@@ -520,6 +627,29 @@ test.describe('the on-page event list', () => {
     await expect(panel).toContainText('n'.repeat(60) + '…');
     await expect(panel).not.toContainText('n'.repeat(61));
   });
+
+  for (const [name, width, height] of [['a phone', 390, 780], ['a tablet', 768, 900]] as const) {
+    test(`leaves the announcement at the bottom of ${name} screen in reach`, async ({ browser }) => {
+      const context = await browser.newContext({ viewport: { width, height }, timezoneId: 'America/Chicago' });
+      try {
+        const page = await context.newPage();
+        await page.goto(LOCAL + '/products/dream?bb_debug=1');
+        const panel = page.getByRole('region', { name: 'Tracking events' });
+        const notice = page.getByRole('region', { name: 'Site announcement' }).getByRole('link');
+        await expect(panel.getByRole('button', { name: /Google view_item/ })).toBeVisible();
+        await expect(notice).toBeVisible();
+        const list = (await panel.boundingBox())!;
+        const link = (await notice.boundingBox())!;
+        // The list ends above the notice, and stays on the screen.
+        expect(list.y + list.height).toBeLessThanOrEqual(link.y);
+        expect(list.y).toBeGreaterThan(0);
+        // And the notice can be pressed.
+        await notice.click({ trial: true });
+      } finally {
+        await context.close();
+      }
+    });
+  }
 
   test('cannot be opened by a customer on the live site, only by staff', async ({ page, context }) => {
     await page.goto(LIVE + '/terms?bb_debug=1');

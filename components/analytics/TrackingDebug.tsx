@@ -47,7 +47,11 @@ export default function TrackingDebug() {
     <section
       aria-label="Tracking events"
       data-track-off
-      className="fixed bottom-3 left-3 z-[60] flex max-h-[40vh] w-72 max-w-[calc(100vw-1.5rem)] flex-col rounded-xl border border-gray-300 bg-white text-xs text-gray-900 shadow-xl"
+      className="fixed left-3 z-[60] flex max-h-[40vh] w-72 max-w-[calc(100vw-1.5rem)] flex-col rounded-xl border border-gray-300 bg-white text-xs text-gray-900 shadow-xl"
+      // Above the announcement pill and the compare tray, which are fixed along
+      // the bottom of the screen: the pill is centred, so on a phone or a tablet
+      // it reaches under this corner, and the list must not cover its link.
+      style={{ bottom: 'calc(env(safe-area-inset-bottom, 0px) + 5rem)' }}
     >
       <div className="flex items-center justify-between gap-2 border-b border-gray-200 px-3 py-2">
         <h2 className="font-semibold text-navy">Tracking events ({events.length})</h2>

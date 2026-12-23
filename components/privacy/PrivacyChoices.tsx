@@ -22,8 +22,12 @@ import { bbState, setOptOut } from '@/lib/privacy';
  * start without the tags.
  */
 
-/** Is sharing on, off by the visitor's own choice, or off for a reason this switch cannot change? */
-type Sharing = 'on' | 'off' | 'gpc' | 'europe';
+/**
+ * Is sharing on, off by the visitor's own choice, or off for a reason this
+ * switch cannot change? `unknown` is the page as the server sends it, before the
+ * browser has said which.
+ */
+type Sharing = 'unknown' | 'on' | 'off' | 'gpc' | 'europe';
 
 function readSharing(): Sharing {
   const state = bbState();
@@ -32,12 +36,17 @@ function readSharing(): Sharing {
   return state.optedOut ? 'off' : 'on';
 }
 
-// The answer is fixed for a page load: changing it reloads the page.
+// Nothing to listen for: the answer only changes when this switch is pressed,
+// and that reloads the page.
 const never = () => () => {};
 
-/** Only the browser knows. The server draws the common case, and the page corrects itself as it starts. */
+/**
+ * Only the browser knows. The page the server sends is the same for everyone,
+ * so it must not say "On" to a visitor who is opted out: it shows the switch
+ * with no answer, and the browser fills the real one in as the page starts.
+ */
 function useSharing(): Sharing {
-  return useSyncExternalStore(never, readSharing, () => 'on');
+  return useSyncExternalStore(never, readSharing, () => 'unknown');
 }
 
 const WHY_OFF: Partial<Record<Sharing, string>> = {
@@ -45,14 +54,20 @@ const WHY_OFF: Partial<Record<Sharing, string>> = {
   europe: 'Off for visitors in Europe',
 };
 
-function Control({ sharing }: { sharing: Sharing }) {
-  const [saving, setSaving] = useState(false);
+function Control({ sharing, onLeave }: { sharing: Sharing; onLeave?: () => void }) {
+  // What the visitor just picked, from the press until the page reloads with it.
+  const [picked, setPicked] = useState<boolean | null>(null);
   const labelId = useId();
   const statusId = useId();
+  const known = sharing !== 'unknown';
   const locked = sharing === 'gpc' || sharing === 'europe';
   // Move at once when pressed; the page reloads a moment later with the saved choice.
-  const on = saving ? sharing !== 'on' : sharing === 'on';
-  const status = WHY_OFF[sharing] ?? (saving ? 'Saving' : '');
+  const on = picked ?? sharing === 'on';
+  // The knob slides only under the visitor's own press. As the page starts it is
+  // simply drawn where it belongs, and until then it is not drawn at all, so the
+  // switch never shows an answer it does not have.
+  const slide = picked !== null;
+  const status = WHY_OFF[sharing] ?? (picked === null ? '' : 'Saving');
 
   return (
     <div>
@@ -62,7 +77,7 @@ function Control({ sharing }: { sharing: Sharing }) {
         </span>
         <span className="flex flex-shrink-0 items-center gap-2">
           <span aria-hidden="true" className="w-6 text-right text-sm text-gray-700">
-            {on ? 'On' : 'Off'}
+            {known ? (on ? 'On' : 'Off') : ''}
           </span>
           <button
             type="button"
@@ -70,21 +85,21 @@ function Control({ sharing }: { sharing: Sharing }) {
             aria-checked={on}
             aria-labelledby={labelId}
             aria-describedby={statusId}
-            disabled={locked || saving}
+            disabled={!known || locked || picked !== null}
             onClick={() => {
-              setSaving(true);
+              setPicked(!on);
               // Sharing on means the press is an opt-out, and the other way round.
-              void setOptOut(sharing === 'on');
+              void setOptOut(on);
             }}
-            className={`relative inline-flex h-7 w-12 items-center rounded-full transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-navy disabled:cursor-not-allowed disabled:opacity-60 ${
+            className={`relative inline-flex h-7 w-12 items-center rounded-full focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-navy disabled:cursor-not-allowed disabled:opacity-60 ${
               on ? 'bg-navy' : 'bg-gray-500'
-            }`}
+            } ${slide ? 'transition-colors' : ''}`}
           >
             <span
               aria-hidden="true"
-              className={`inline-block h-5 w-5 rounded-full bg-white shadow transition-transform ${
-                on ? 'translate-x-6' : 'translate-x-1'
-              }`}
+              className={`inline-block h-5 w-5 rounded-full bg-white shadow ${on ? 'translate-x-6' : 'translate-x-1'} ${
+                slide ? 'transition-transform' : ''
+              } ${known ? '' : 'invisible'}`}
             />
           </button>
         </span>
@@ -92,7 +107,16 @@ function Control({ sharing }: { sharing: Sharing }) {
       <p id={statusId} role="status" className="mt-2 min-h-5 text-sm text-gray-700">
         {status}
       </p>
-      <Link href="/privacy-policy" className="mt-3 inline-block text-sm text-navy underline hover:text-gold-dark">
+      <Link
+        href="/privacy-policy"
+        onClick={(e) => {
+          // In the dialog, following the link closes it: the policy opens on the
+          // page underneath, which cannot be read or used while the dialog is up.
+          // A press that opens the policy in a new tab leaves this page as it is.
+          if (!(e.metaKey || e.ctrlKey || e.shiftKey || e.altKey)) onLeave?.();
+        }}
+        className="mt-3 inline-block text-sm text-navy underline hover:text-gold-dark"
+      >
         Privacy policy
       </Link>
     </div>
@@ -166,7 +190,7 @@ function ChoicesDialog({ sharing, onClose }: { sharing: Sharing; onClose: () => 
           <h2 id={titleId} className="mb-5 pr-10 font-serif text-2xl text-navy">
             Your privacy choices
           </h2>
-          <Control sharing={sharing} />
+          <Control sharing={sharing} onLeave={onClose} />
         </div>
       </div>
     </div>,

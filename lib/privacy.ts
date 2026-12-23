@@ -132,13 +132,20 @@ function today(): string {
  * with the new choice: the tags are loaded (or not) by the page head, and only a
  * fresh load can take them away. Never rejects.
  *
- * Turning it on also acts on the page as it is, before the reload: both tags are
+ * Turning it on also acts on the page as it is, before the reload: the page's
+ * own switches are turned off so nothing more is sent from here, both tags are
  * told to stop, the booking details kept for the confirmation page are dropped,
  * and the ad click ids this browser remembered are forgotten.
  */
 export async function setOptOut(on: boolean): Promise<void> {
   if (typeof window === 'undefined') return;
   try {
+    if (on) {
+      // First of all, and at once: every sender asks these switches before it
+      // sends (lib/tracker.ts). The reload waits for the server's answer, and
+      // anything the visitor did in that wait would otherwise still go out.
+      window.__bb = { ...bbState(), optedOut: true, tags: false };
+    }
     writeOptOutCookie(on);
     if (on) {
       try {

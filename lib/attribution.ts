@@ -17,8 +17,11 @@
  * What is kept: ad tags, the referring site, the landing page path (no query
  * string), and ad click ids. A click id is the ad platform's own id for one
  * click, so it can point at one person. Click ids stay on the device and are
- * sent to our server only with a booking, an order or a signup. The ones stored
- * are forgotten the moment a visitor opts out (`stripClickIds`). Nothing the
+ * sent to our server only with a booking, an order or a signup. While a visitor
+ * is opted out (our switch, Global Privacy Control, or a visit from Europe) no
+ * new click id is stored, and pressing the switch also forgets the ones stored
+ * before (`stripClickIds`). The tags and the referring site are still kept, so
+ * we still know which ad or link it was, only not which click. Nothing the
  * visitor typed is kept here.
  */
 
@@ -198,11 +201,19 @@ export function sanitizeAttribution(raw: unknown): Attribution | undefined {
 
 // ── Browser side ────────────────────────────────────────────────────────────
 
-/** Younger than 90 days. A touch with no readable time cannot be shown to be that young, so it is treated as old. */
+// A device's clock can be off by hours (a wrong time zone), not by days.
+const CLOCK_SLACK_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Younger than 90 days. A touch with no readable time cannot be shown to be that
+ * young, so it is treated as old. So is one dated more than a day ahead: the
+ * clock was wrong when it was stored, and trusting it would keep the touch for
+ * as long as the clock was ahead, on top of the 90 days.
+ */
 function fresh(t: Touch | undefined, now: number): t is Touch {
   if (!t?.at) return false;
-  const at = Date.parse(t.at);
-  return Number.isFinite(at) && now - at <= MAX_AGE_MS;
+  const age = now - Date.parse(t.at);
+  return Number.isFinite(age) && age <= MAX_AGE_MS && age > -CLOCK_SLACK_MS;
 }
 
 function readStored(key: string): Touch | undefined {
@@ -299,6 +310,11 @@ function isRepeatLoad(): boolean {
 function recordArrival(): void {
   const now = Date.now();
   const tags = readTags();
+  // A visitor who has opted out (the page head worked that out, `window.__bb`):
+  // the ad platform's id for this one click is not kept. What is left still
+  // says which ad or link it was. Read from `window` here because lib/privacy.ts
+  // loads this file.
+  if (window.__bb?.optedOut) for (const k of CLICK_ID_KEYS) delete tags[k];
   const referrer = readReferrer();
   const tagged = Object.keys(tags).length > 0;
   // Our own emails and printed pieces. They show up in the path, but must not
@@ -388,6 +404,8 @@ let arrivalRecorded = false;
  * - never a reload or the back button
  * - a tagged link on our own pages only fills in a visit that had no source
  * - one of our own links (utm_source=busby) joins the path but never becomes "last"
+ * - for a visitor who has opted out, the click id is left out, so an address
+ *   with a click id and nothing else is not an arrival
  */
 export function captureArrival(): void {
   if (typeof window === 'undefined' || arrivalRecorded) return;
@@ -432,8 +450,10 @@ function withoutClickIds(t: Touch): Touch {
 }
 
 /**
- * Forget the ad click ids this browser has stored. Run when a visitor opts out:
- * a click id is what lets an ad platform tie a later booking to one person's click.
+ * Forget the ad click ids this browser has stored. Run when a visitor presses
+ * the opt-out switch: a click id is what lets an ad platform tie a later booking
+ * to one person's click. While the opt-out stands, `captureArrival` stores no
+ * new one.
  */
 export function stripClickIds(): void {
   if (typeof window === 'undefined') return;

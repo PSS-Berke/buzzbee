@@ -17,6 +17,12 @@ import { GA_RESERVED_EVENTS, LIVE_HOST_RE, STORAGE } from './tracking-config';
  *   [tracking preview] google <name> <json>    a preview or a local run
  *   [tracking preview] meta <name> <json>
  *   [tracking preview] skipped <name> <json>   opted out, or a staff browser
+ *
+ * Every event must go through here. The only direct calls to the Google tag and
+ * the Meta pixel that belong anywhere else are not events: the page head starts
+ * the tags (lib/head-snippet.ts), and the opt-out switch tells both to stop the
+ * moment it is pressed (lib/privacy.ts `setOptOut`). Those consent calls live
+ * there because this file loads lib/privacy.ts, so it cannot be loaded by it.
  */
 
 declare global {

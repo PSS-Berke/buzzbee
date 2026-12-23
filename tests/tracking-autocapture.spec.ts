@@ -22,7 +22,7 @@ import {
   type SentEvent,
 } from '../lib/tracker';
 import { EVENT_ID_RE, GA_RESERVED_EVENTS, type BbState } from '../lib/tracking-config';
-import { test, expect, watch, names, type Sent } from './helpers';
+import { test, expect, watch, names, LIVE, type Sent } from './helpers';
 
 /**
  * The clicks the site counts without any code on the page (components/analytics/
@@ -45,6 +45,15 @@ function rawLines(page: Page): string[] {
   const lines: string[] = [];
   page.on('console', (msg) => {
     if (msg.text().startsWith('[tracking preview]')) lines.push(msg.text());
+  });
+  return lines;
+}
+
+/** What the site says out loud when it refuses to send something (off the live site only). */
+function refusals(page: Page): string[] {
+  const lines: string[] = [];
+  page.on('console', (msg) => {
+    if (msg.type() === 'error' && msg.text().startsWith('[tracking]')) lines.push(msg.text());
   });
   return lines;
 }
@@ -212,6 +221,7 @@ test.describe('clicks counted across the site', () => {
     await cancelClicks(page);
     const sent = await watch(page);
     const lines = rawLines(page);
+    const refused = refusals(page);
     await open(page, '/terms');
     await addToMain(
       page,
@@ -221,6 +231,7 @@ test.describe('clicks counted across the site', () => {
        </section>
        <button data-track="no_zone" value="Field words">Plain</button>
        <button data-track="has a, comma">Bad name</button>
+       <button data-track="">Empty name</button>
        <div data-track-off>
          <button data-track="hidden_button">Off button</button>
          <a href="tel:+18448861640">Off call</a>
@@ -232,6 +243,7 @@ test.describe('clicks counted across the site', () => {
     await page.getByRole('link', { name: 'See beds' }).click();
     await page.getByRole('button', { name: 'Plain' }).click();
     await page.getByRole('button', { name: 'Bad name' }).click();
+    await page.getByRole('button', { name: 'Empty name' }).click();
     await page.getByRole('button', { name: 'Off button' }).click();
     await page.getByRole('link', { name: 'Off call' }).click();
     // Something unmarked reports nothing at all.
@@ -244,8 +256,12 @@ test.describe('clicks counted across the site', () => {
       { to: 'meta', name: 'Contact', params: { method: 'phone', target: 'showroom', placement: 'hero' } },
       { to: 'google', name: 'cta_click', params: { cta: 'promo_card', placement: 'hero' } },
       { to: 'google', name: 'cta_click', params: { cta: 'no_zone', placement: 'main' } },
-      // A name that is not a plain label is left out rather than sent.
-      { to: 'google', name: 'cta_click', params: { placement: 'main' } },
+    ]);
+    // A name that is not a plain label, or no name at all, sends nothing: a press
+    // with no name would only add to the count. Whoever wrote it is told why.
+    expect(refused).toEqual([
+      '[tracking] data-track="has a, comma" is not a short plain name, so nothing was sent',
+      '[tracking] data-track="" is not a short plain name, so nothing was sent',
     ]);
     // Never the words on the button, its tooltip, its label, its value or its address.
     expect(lines.join('\n')).not.toMatch(/Book now|Tooltip|Label words|Field words|Plain|utm_source|appointment/);
@@ -270,6 +286,7 @@ test.describe('clicks counted across the site', () => {
 
   test('a video someone chose to watch is reported once; one that plays by itself is not', async ({ page }) => {
     const sent = await watch(page);
+    const refused = refusals(page);
     await open(page, '/terms');
     await addToMain(
       page,
@@ -277,7 +294,8 @@ test.describe('clicks counted across the site', () => {
        <video data-video-id="background_auto" muted autoplay></video>
        <video>no id</video>
        <div data-track-zone="compare_dialog"><video data-video-id="dream_tour"></video></div>
-       <div data-track-off><video data-video-id="switched_off"></video></div>`
+       <div data-track-off><video data-video-id="switched_off"></video></div>
+       <video data-video-id="Dream tour (final)!"></video>`
     );
     await page.evaluate(() => {
       const videos = Array.from(document.querySelectorAll('main video')) as HTMLVideoElement[];
@@ -294,6 +312,26 @@ test.describe('clicks counted across the site', () => {
       { to: 'google', name: 'video_start', params: { video_id: 'dream_tour', placement: 'compare_dialog' } },
       { to: 'google', name: 'video_complete', params: { video_id: 'dream_tour', placement: 'compare_dialog' } },
     ]);
+    // A video whose name is not a plain label is not counted. Said once for its start and once for its end.
+    const why = '[tracking] data-video-id="Dream tour (final)!" is not a short plain name, so nothing was sent';
+    expect(refused).toEqual([why, why]);
+  });
+
+  test('a refused name is not said out loud to customers on the live site', async ({ page }) => {
+    await cancelClicks(page);
+    const said: string[] = [];
+    page.on('console', (msg) => said.push(msg.text()));
+    await open(page, LIVE + '/terms');
+    await addToMain(page, `<button data-track="has a, comma">Bad name</button><button data-track="fine_name">Good name</button>`);
+    await page.getByRole('button', { name: 'Bad name' }).click();
+    await page.getByRole('button', { name: 'Good name' }).click();
+    // The good press reached Google; the bad one went nowhere, quietly.
+    const presses = () =>
+      page.evaluate(() =>
+        (window.dataLayer ?? []).map((entry) => Array.from(entry as ArrayLike<unknown>)).filter((e) => e[1] === 'cta_click')
+      );
+    await expect.poll(presses).toEqual([['event', 'cta_click', { cta: 'fine_name', placement: 'main' }]]);
+    expect(said.filter((line) => line.includes('[tracking'))).toEqual([]);
   });
 });
 

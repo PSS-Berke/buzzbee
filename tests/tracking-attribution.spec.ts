@@ -1,6 +1,6 @@
 import type { Page } from '@playwright/test';
 import { clickIds, CLICK_ID_KEYS, sanitizeAttribution, type Attribution, type Touch } from '../lib/attribution';
-import { test, expect, LIVE, LOCAL } from './helpers';
+import { test, expect, LIVE, LOCAL, withGpc } from './helpers';
 
 /**
  * Where a visitor came from, as the browser remembers it (lib/attribution.ts).
@@ -256,6 +256,25 @@ test('an arrival older than 90 days is removed from the browser', async ({ page 
   expect(path).toEqual([]);
 });
 
+test('an arrival dated in the future is not trusted', async ({ page }) => {
+  await arrive(page, '/terms');
+  // Stored while the device's clock was set far ahead. Trusted, it would be kept until that date and 90 days more.
+  const farAhead = { utm_source: 'google', gclid: 'FutureClick', landing: '/', at: new Date(Date.now() + 400 * DAY).toISOString() };
+  // A clock that is a few hours off (a wrong time zone) is ordinary, and is not thrown away.
+  const hoursAhead = { utm_source: 'bing', msclkid: 'RecentClick', landing: '/studio', at: new Date(Date.now() + DAY / 2).toISOString() };
+  await page.evaluate(
+    ({ farAhead, hoursAhead }) => {
+      for (const key of ['bb_first_touch', 'bb_last_touch']) localStorage.setItem(key, JSON.stringify(farAhead));
+      localStorage.setItem('bb_touches', JSON.stringify([farAhead, hoursAhead]));
+    },
+    { farAhead, hoursAhead }
+  );
+  const { first, last, path } = await arrive(page, '/faq');
+  expect(last).toBeNull();
+  expect(first).toEqual({ landing: '/faq', at: expect.any(String) });
+  expect(path).toEqual([hoursAhead]);
+});
+
 test('a browser that was here before the path was kept starts it from what it has', async ({ page }) => {
   await arrive(page, '/terms');
   const first = { utm_source: 'google', utm_medium: 'cpc', gclid: 'G1', landing: '/', at: new Date(Date.now() - 10 * DAY).toISOString() };
@@ -299,3 +318,36 @@ test('opting out forgets the click ids in every stored arrival', async ({ page }
   expect(last).toMatchObject({ utm_source: 'facebook' });
   expect(path).toHaveLength(2);
 });
+
+for (const who of ['sends Global Privacy Control', 'used the switch'] as const) {
+  test(`a browser that ${who} keeps which ad it was, but never which click`, async ({ page, context }) => {
+    if (who === 'used the switch') await context.addCookies([{ name: 'bb_optout', value: '1', url: LOCAL }]);
+    else await withGpc(context);
+
+    const tagged = await arrive(
+      page,
+      '/terms?utm_source=google&utm_medium=cpc&utm_campaign=spring&gad_source=1&gad_campaignid=2233&gclid=GoogleClick1&fbclid=MetaClick2&ScCid=SnapClick3',
+      'https://www.google.com/search?q=mattress'
+    );
+    expect(await page.evaluate(() => window.__bb?.optedOut)).toBe(true);
+    const kept = {
+      utm_source: 'google',
+      utm_medium: 'cpc',
+      utm_campaign: 'spring',
+      gad_source: '1',
+      gad_campaignid: '2233',
+      referrer: 'https://www.google.com/search',
+      landing: '/terms',
+      at: expect.any(String),
+    };
+    // toEqual, not toMatchObject: no click id may be there under any name.
+    expect(tagged.last).toEqual(kept);
+    expect(tagged.first).toEqual(kept);
+    expect(tagged.path).toEqual([kept]);
+
+    // A click id and nothing else says nothing we may keep, so it is not an arrival.
+    const after = await arrive(page, '/faq?gclid=GoogleClick4');
+    expect(after).toEqual(tagged);
+    expect(JSON.stringify(after)).not.toMatch(/Click\d/);
+  });
+}

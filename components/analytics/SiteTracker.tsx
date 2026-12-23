@@ -5,7 +5,7 @@ import { usePathname } from 'next/navigation';
 import { useEffect, useSyncExternalStore } from 'react';
 import { trackContactClick, trackCta, trackDirections, trackSocialClick, trackVideo } from '@/lib/events';
 import { refreshOptOut } from '@/lib/privacy';
-import { debugOn, ensureArrival, subscribeDebug } from '@/lib/tracker';
+import { debugOn, ensureArrival, isLiveSite, label, subscribeDebug } from '@/lib/tracker';
 import { CONTACT_TARGETS, SOCIAL_HOSTS } from '@/lib/tracking-config';
 
 /**
@@ -29,6 +29,8 @@ import { CONTACT_TARGETS, SOCIAL_HOSTS } from '@/lib/tracking-config';
  *   data-track-zone="name"   say where on the page everything inside sits
  *   data-track-off           count nothing inside
  *   data-video-id="name"     count this video's first play and first full watch
+ * A name is a short plain label (letters, digits, spaces and _ : . / -, up to
+ * 64). Anything else is refused: nothing is sent for that button or video.
  */
 
 // Loaded only when someone asks for it with ?bb_debug=1, so customers never download it.
@@ -66,6 +68,21 @@ function phoneTarget(number: string): string {
 function isMapsLink(host: string, path: string): boolean {
   if (host === 'maps.google.com' || host === 'maps.app.goo.gl' || host === 'maps.apple.com') return true;
   return (host === 'google.com' || host === 'goo.gl') && (path === '/maps' || path.startsWith('/maps/'));
+}
+
+/**
+ * The name a page gave a button or a video, when it is one we can report. An
+ * empty or mistyped name is refused: sending the event without it would add to
+ * the count with nothing to show which button or video it was. Off the live
+ * site the refusal is said out loud, where whoever wrote the name will see it.
+ */
+function nameOn(el: Element, attribute: 'data-track' | 'data-video-id'): string | undefined {
+  const written = el.getAttribute(attribute) ?? '';
+  const name = label(written);
+  if (!name && !isLiveSite()) {
+    console.error(`[tracking] ${attribute}=${JSON.stringify(written.slice(0, 80))} is not a short plain name, so nothing was sent`);
+  }
+  return name;
 }
 
 /** Report a link if it is one of the kinds we count. Answers whether it was. */
@@ -118,7 +135,8 @@ function onClick(event: MouseEvent) {
     const link = target.closest('a[href]');
     if (link && reportLink(link)) return;
     const marked = target.closest('[data-track]');
-    if (marked) trackCta({ cta: marked.getAttribute('data-track') ?? '', placement: placementOf(marked) });
+    const cta = marked && nameOn(marked, 'data-track');
+    if (marked && cta) trackCta({ cta, placement: placementOf(marked) });
   } catch {
     /* counting a click must never get in the way of the click */
   }
@@ -132,16 +150,16 @@ function onVideo(event: Event) {
   try {
     if (onStaffPage()) return;
     const video = event.target;
-    if (!(video instanceof HTMLVideoElement)) return;
-    const id = video.getAttribute('data-video-id');
-    if (!id || video.closest('[data-track-off]')) return;
+    if (!(video instanceof HTMLVideoElement) || !video.hasAttribute('data-video-id')) return;
+    if (video.closest('[data-track-off]')) return;
     // A silent clip that starts or repeats by itself is decoration. Nobody chose to watch it.
     if (video.muted && (video.autoplay || video.loop)) return;
     const finished = event.type === 'ended';
     const seen = finished ? completed : started;
     if (seen.has(video)) return;
     seen.add(video);
-    trackVideo(finished ? 'complete' : 'start', { video_id: id, placement: placementOf(video) });
+    const id = nameOn(video, 'data-video-id');
+    if (id) trackVideo(finished ? 'complete' : 'start', { video_id: id, placement: placementOf(video) });
   } catch {
     /* counting must never get in the way of the video */
   }
