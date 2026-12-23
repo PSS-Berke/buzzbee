@@ -1,5 +1,18 @@
 @import "tailwindcss";
 
+/* Arial, sized to take up the same room as Josefin Sans, shown for the instant
+   before that font arrives so the text does not jump when it does. The numbers
+   are the ones the site used while the font came from Google Fonts (see
+   app/layout.tsx). */
+@font-face {
+  font-family: "Josefin Sans Fallback";
+  src: local("Arial");
+  ascent-override: 73.32%;
+  descent-override: 24.44%;
+  line-gap-override: 0%;
+  size-adjust: 102.29%;
+}
+
 :root {
   --background: #ffffff;
   --foreground: #203552;

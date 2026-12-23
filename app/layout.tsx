@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { SITE_URL } from "@/lib/site";
-import { Lato, Josefin_Sans, Playfair_Display } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 import Header from "@/components/layout/Header";
 import Footer from "@/components/layout/Footer";
@@ -12,22 +12,53 @@ import { Analytics } from "@vercel/analytics/next";
 import SiteTracker from "@/components/analytics/SiteTracker";
 import { headSnippet } from "@/lib/head-snippet";
 
-const lato = Lato({
+// The three typefaces, served from this repository (app/fonts) and not fetched
+// from Google Fonts while the site is being built. Google now and then answers
+// with font addresses this version of Next cannot read, and the whole build
+// failed whenever it did. These are the same files Google served, Latin letters
+// only, which covers everything the site says.
+const lato = localFont({
   variable: "--font-lato",
-  subsets: ["latin"],
-  weight: ["300", "400", "700", "900"],
+  src: [
+    { path: "./fonts/lato-300.woff2", weight: "300", style: "normal" },
+    { path: "./fonts/lato-400.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/lato-700.woff2", weight: "700", style: "normal" },
+    { path: "./fonts/lato-900.woff2", weight: "900", style: "normal" },
+  ],
+  display: "swap",
+  adjustFontFallback: "Arial",
 });
 
-const josefinSans = Josefin_Sans({
+// One file holds every weight of these two. Each weight the site uses is
+// listed on its own, as before, so the weights in between still round to the
+// same one.
+const josefinSans = localFont({
   variable: "--font-josefin",
-  subsets: ["latin"],
-  weight: ["300", "400", "600", "700"],
+  src: [
+    { path: "./fonts/josefin-sans.woff2", weight: "300", style: "normal" },
+    { path: "./fonts/josefin-sans.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/josefin-sans.woff2", weight: "600", style: "normal" },
+    { path: "./fonts/josefin-sans.woff2", weight: "700", style: "normal" },
+  ],
+  display: "swap",
+  // The stand-in shown for the instant before this font arrives is sized in
+  // app/globals.css ("Josefin Sans Fallback"). Left to itself Next would size
+  // it from the file's thinnest weight and the text would jump when the real
+  // font swaps in.
+  adjustFontFallback: false,
+  fallback: ["Josefin Sans Fallback"],
 });
 
-const playfairDisplay = Playfair_Display({
+const playfairDisplay = localFont({
   variable: "--font-playfair",
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+  src: [
+    { path: "./fonts/playfair-display.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/playfair-display.woff2", weight: "500", style: "normal" },
+    { path: "./fonts/playfair-display.woff2", weight: "600", style: "normal" },
+    { path: "./fonts/playfair-display.woff2", weight: "700", style: "normal" },
+  ],
+  display: "swap",
+  adjustFontFallback: "Times New Roman",
 });
 
 export const viewport: Viewport = {
