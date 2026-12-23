@@ -292,6 +292,12 @@ function howMany(next: () => number, rate: number): number {
  * "through" a day beside its spend, as the real one does most mornings.
  */
 export const SPEND_DAYS_BEHIND = 2;
+/**
+ * How many days back the sample's first import reaches. Ad spend is known from
+ * the first file on and not before, so on the longest range the page also shows
+ * from which day, as the real one does for its first year.
+ */
+export const SPEND_DAYS_IMPORTED = 300;
 
 /** Everything that "happened" on the day `daysAgo` days before `lastDay`, the last day of the period on screen. */
 function sampleDay(lastDay: string, daysAgo: number): SampleDay {
@@ -378,8 +384,8 @@ function sampleDay(lastDay: string, daysAgo: number): SampleDay {
     const clicks = Math.round(cost / between(next, 140, 260));
     out.spend.push({ day, platform, campaign_key: key, campaign, cost_cents: cost, clicks, impressions: clicks * between(next, 18, 40) });
   };
-  // The newest days are not "imported" yet (`SPEND_DAYS_BEHIND`).
-  if (daysAgo >= SPEND_DAYS_BEHIND) {
+  // The newest days are not "imported" yet, and the oldest never were.
+  if (daysAgo >= SPEND_DAYS_BEHIND && daysAgo < SPEND_DAYS_IMPORTED) {
     spend('google', '21334455667', 'Mattress Store Search', 3600, 6400);
     spend('google', '21334455668', 'Busby Brand', 500, 1100);
     spend('meta', '120210000000001', 'Spring Sale Video', 2400, 4800);

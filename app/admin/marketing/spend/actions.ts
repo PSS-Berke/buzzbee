@@ -25,7 +25,8 @@ import { saveSpend } from '@/lib/spend';
 // Some rows are only found out when saving: a row that names its campaign by
 // name, on a day that already holds the same campaign under its id, is left
 // out so the day is not counted twice. Those rows join the skipped ones in the
-// report (lib/link-shapes.ts `savedSpendReport`).
+// report, and the ones that replaced a different amount are noted in it
+// (lib/link-shapes.ts `savedSpendReport`).
 
 const PATH = '/admin/marketing/spend';
 

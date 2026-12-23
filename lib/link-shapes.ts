@@ -469,7 +469,7 @@ export function qrSvg(size: number, path: string, pixels = 1024): string {
 // The platforms a line of spend can be filed under are one list, shared with
 // the report that looks the spend up again (lib/ad-platforms.ts says why).
 // Imported here, beside the one part of this file that uses it.
-import { isOtherPlatform, otherPlatform, platformOfFileWord, type SpendPlatform } from './ad-platforms';
+import { isOtherPlatform, otherPlatform, platformOfFileWord, platformOfLoneFileWord, type SpendPlatform } from './ad-platforms';
 
 export type { SpendPlatform };
 
@@ -485,6 +485,9 @@ export interface SpendRow {
   clicks: number | null;
   impressions: number | null;
 }
+
+/** What names a row in the `ad_spend` table. */
+export type SpendRowKey = Pick<SpendRow, 'day' | 'campaign_key'> & { platform: string };
 
 export type SpendShape = 'simple' | 'google' | 'meta';
 
@@ -526,7 +529,13 @@ export type SpendNoteReason =
    * A spreadsheet rewrote the campaign id as 1.20216E+17, which is no longer
    * the id and is the same for many campaigns. The campaign's name is the key.
    */
-  'rounded_id';
+  | 'rounded_id'
+  /**
+   * Found when saving, not when reading: that day already held another amount
+   * for the campaign, which this one replaced (lib/spend-queries.ts
+   * `upsertSpend`).
+   */
+  | 'new_amount';
 
 export interface SpendNote {
   line: number;
@@ -759,7 +768,8 @@ function spendCount(text: string | undefined): number | null {
  * Whole words only: "Metal signs" and "Bingo night" name no platform. A name
  * written as one word or as two still counts ("GoogleAds", "Tik Tok"). A
  * single letter names a platform only at the start of the cell: "X" and "X Ads"
- * are the platform, "Brand X" is not.
+ * are the platform, "Brand X" is not. "Threads" and "Messenger" name one only
+ * when the cell says nothing else but "ads": "City Messenger" is a paper.
  */
 export function spendPlatform(text: string): SpendPlatform {
   const words = text.toLowerCase().split(/[^a-z]+/).filter(Boolean);
@@ -770,7 +780,9 @@ export function spendPlatform(text: string): SpendPlatform {
     if (platform) return platform;
   }
   // "Tik Tok" and "Next Door": the cell as a whole is the name.
-  return (words.length > 1 ? named(words.join('')) : undefined) ?? otherPlatform(text);
+  const whole = words.join('');
+  const alone = platformOfLoneFileWord(whole) ?? platformOfLoneFileWord(whole.replace(/ads?$/, ''));
+  return (words.length > 1 ? named(whole) : undefined) ?? alone ?? otherPlatform(text);
 }
 
 /**
@@ -1026,20 +1038,25 @@ export function spendReport(parsed: SpendParse): Omit<SpendReport, 'status'> {
  * id (lib/spend-queries.ts `upsertSpend`). They move from "read" to "skipped",
  * each with the line of the file it came from. When every row was left out,
  * nothing was imported and the report says so.
+ *
+ * `changed` are the rows that replaced another amount for the same day and
+ * campaign. They are saved like any other, and noted.
  */
 export function savedSpendReport(
   parsed: SpendParse,
-  saved: { written: number; held: ReadonlyArray<{ day: string; platform: string; campaign_key: string }> }
+  saved: { written: number; held: readonly SpendRowKey[]; changed: readonly SpendRowKey[] }
 ): SpendReport {
-  const spot = (row: { day: string; platform: string; campaign_key: string }) =>
-    `${row.day}\u0001${row.platform}\u0001${row.campaign_key}`;
+  const spot = (row: SpendRowKey) => `${row.day}\u0001${row.platform}\u0001${row.campaign_key}`;
   const lineOf = new Map(parsed.rows.map((row, i) => [spot(row), parsed.lines[i]]));
-  const held: SpendSkip[] = saved.held.map((row) => ({ line: lineOf.get(spot(row)) ?? 0, reason: 'has_ids' }));
+  const lines = <Reason extends string>(rows: readonly SpendRowKey[], reason: Reason) =>
+    rows.map((row) => ({ line: lineOf.get(spot(row)) ?? 0, reason }));
+  const inOrder = <Item extends { line: number }>(items: Item[]) => items.sort((a, b) => a.line - b.line);
   return {
     ...spendReport(parsed),
     status: saved.written > 0 ? 'saved' : 'no_rows',
-    read: parsed.rows.length - held.length,
+    read: parsed.rows.length - saved.held.length,
     written: saved.written,
-    skipped: groupSkips([...parsed.skipped, ...held].sort((a, b) => a.line - b.line)),
+    skipped: groupSkips(inOrder([...parsed.skipped, ...lines(saved.held, 'has_ids')])),
+    noted: groupSkips(inOrder([...parsed.notes, ...lines(saved.changed, 'new_amount')])),
   };
 }

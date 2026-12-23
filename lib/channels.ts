@@ -31,6 +31,8 @@ import { CLICK_ID_KEYS, UTM_VOCAB } from './tracking-config';
  * - QR codes, mailers, TV and the like are "Offline"
  * - a medium that names its channel outright (email, text message, social ad)
  *   is believed before the site it names
+ * - a banner on one of Meta's sites is a social ad, which is what Meta's click
+ *   id makes of it. Google would call it a banner ad
  * - AI assistants are found by their address, because they rarely tag links
  * - a search engine's mail, documents, chat, sign-in and help pages are not its
  *   search page
@@ -273,6 +275,8 @@ const META_SOURCES = new Map<string, string>([
   ['an', 'Meta Audience Network'],
   ['msg', 'Messenger'],
   ['messenger', 'Messenger'],
+  // What Meta's own ad links write for an ad shown on Threads.
+  ['th', 'Threads'],
 ]);
 
 /** One of Meta's sites written out as an address, as some links have it in utm_source. */
@@ -312,9 +316,9 @@ function beginsWithOneOf(words: ReadonlySet<string>, source: string): boolean {
   return words.has(first) || words.has(first.replace(/ads?$/, ''));
 }
 
-/** Does this utm_source (lower case) name one of Meta's sites? "th" is what Meta's own ad links write for Threads. */
+/** Does this utm_source (lower case) name one of Meta's sites? */
 function namesMetaSite(source: string): boolean {
-  return META_SOURCES.has(source) || source === 'th' || META_ADDRESS_RE.test(source) || beginsWithOneOf(META_WORDS, source);
+  return META_SOURCES.has(source) || META_ADDRESS_RE.test(source) || beginsWithOneOf(META_WORDS, source);
 }
 
 /**
@@ -390,6 +394,17 @@ function asRead(touch: Touch): { t: Touch; passedOn: boolean } {
   return { t: rest, passedOn: true };
 }
 
+/**
+ * Did an arrival with Meta's click id (or the name of one that was taken out)
+ * come from a Meta ad? This is the question the name and the bucket ask, handed
+ * on for the reports, which look an ad's cost up on its own platform. While
+ * they answered it for themselves, a partner's ad that was clicked in Instagram
+ * was named "Partner ad" here and counted as one of Meta's own there.
+ */
+export function isMetaAd(touch: Touch): boolean {
+  return Boolean(asRead(touch).t.fbclid);
+}
+
 /** Where a link with Meta's click id was clicked, as far as the site it came from says. */
 function metaPlace(ref: string | undefined): 'Instagram' | 'Facebook' | 'Facebook or Instagram' {
   if (ref?.includes('instagram')) return 'Instagram';
@@ -450,6 +465,10 @@ export function channelGroup(touch?: Touch): ChannelGroup {
     // By the site alone. Google would also go by a campaign's name; we do not
     // (see the top of this file).
     const shopping = kind === 'shopping';
+    // A banner on one of Meta's sites. Clicked there it arrives with Meta's
+    // click id and is a social ad by step 1. The link builder shows this bucket
+    // before anybody has clicked, so it says the same without the id.
+    if (display && namesMetaSite(source)) return 'Paid Social';
     if (paid) {
       if (shopping) return 'Paid Shopping';
       // "microsoft" is how some tag Bing ads. Not in Google's list, and not
@@ -628,6 +647,9 @@ function builderName(source: string | undefined, medium: string | undefined, ad:
  *   "microsoft" shows its tags).
  * - A Meta site tagged "paid social", with a space, was a social ad to the
  *   bucket and "(not an ad)" to the name. It is an ad to both now.
+ * - "th", which Meta's own ad links write for Threads, had no name: an ad there
+ *   showed its raw tags ("th / paid_social"), or was called a "Facebook or
+ *   Instagram ad" with Meta's click id. It reads "Threads ad" now.
  * - Meta's click id no longer makes an ad by itself (`isMetaAdClick`). The old
  *   rules called every arrival that carried one a "Facebook ad", an "Instagram
  *   ad" or a "Facebook or Instagram ad". Now:
