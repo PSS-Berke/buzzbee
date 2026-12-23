@@ -1,16 +1,24 @@
 import 'server-only';
+import { mq } from './marketing-db';
+import { recordSkipWith, sendOnceWith } from './send-steps';
 
 // Sends one conversion to Google or Meta exactly once.
 //
-// What this module will do (Step B2 fills it in): before a send, claim a row in
-// the `tracking_sends` table for (platform, event, ref). A second request for
-// the same conversion (a reload, a webhook retry, two servers at once) finds the
-// row taken and sends nothing. Afterwards the row records how the send went, so
-// the admin health page can show what reached each platform and what did not.
+// Before a send, `sendOnce` claims a row in the `tracking_sends` table for
+// (platform, event, ref). A second request for the same conversion (a reload, a
+// webhook retry, two servers at once) finds the row taken and sends nothing.
+// Afterwards the row records how the send went, so the admin health page can
+// show what reached each platform and what did not.
 //
-// Step A (foundation): the types and signatures are final. The bodies below keep
-// no record yet. `sendOnce` simply runs the send on the live site and reports
-// how it went; nothing calls it until Step C.
+// A send that failed can be claimed again later. One that timed out cannot: the
+// platform may have it, and a second copy would count the booking twice. The
+// exception is `dedupeSafe`, for events the platform itself drops a repeat of.
+//
+// Only the live site sends or writes. Callers run this after the customer has
+// their answer, and nothing here can throw.
+//
+// The steps themselves (claim, send, write down) are in lib/send-steps.ts, where
+// tests run them against a real database. This file gives them the live one.
 
 export type Platform = 'ga4' | 'meta';
 
@@ -52,21 +60,19 @@ export interface SendKey {
   onClaimError?: 'send' | 'skip';
 }
 
-/** Never throws. Off the live site `send` is never called. */
+/** Never throws. Off the live site `send` is never called and the database is not touched. */
 export async function sendOnce(key: SendKey, send: () => Promise<SendResult>): Promise<SendOutcome> {
-  void key;
   if (process.env.VERCEL_ENV !== 'production') return { state: 'off' };
-  try {
-    const result = await send();
-    if (result.ok) return { state: 'ok' };
-    return { state: result.timeout ? 'unknown' : 'failed', detail: result.detail };
-  } catch {
-    return { state: 'failed', detail: 'network' };
-  }
+  return sendOnceWith(mq, key, send);
 }
 
-/** Record that a conversion was deliberately not sent, and why. Never throws. Does nothing until Step B2. */
+/**
+ * Record that a conversion was deliberately not sent, and why (`opted_out`,
+ * `internal`, `bot`...), so the health page can count skips apart from
+ * failures. The reason is kept only if it is one short word. Live site only.
+ * Never throws.
+ */
 export async function recordSkip(key: Pick<SendKey, 'platform' | 'event' | 'ref'>, reason: string): Promise<void> {
-  void key;
-  void reason;
+  if (process.env.VERCEL_ENV !== 'production') return;
+  await recordSkipWith(mq, key, reason);
 }
