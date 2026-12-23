@@ -59,7 +59,7 @@ export async function sendOnceWith(
   let claimed = true;
   try {
     const attempt = await within(ledgerMs, claimSend(q, key));
-    // No row came back: this conversion already went out, or is going out right now.
+    // No claim: this conversion already went out, may have gone out, or is going out right now.
     if (attempt === null) return { state: 'duplicate' };
   } catch (err) {
     console.error(`${TAG} could not claim ${label(key)}`, why(err));
@@ -96,7 +96,9 @@ export async function sendOnceWith(
     );
   } catch (err) {
     // The send itself is done. Only its line in the log is missing. If the
-    // claim was made, the "pending" row it leaves can be taken over after ten minutes.
+    // claim was made, the "pending" row it leaves is dealt with after ten
+    // minutes by the next claim: taken over where the platform drops a repeat
+    // by itself, written down as "no answer" and left alone where it does not.
     console.error(`${TAG} could not record ${label(key)} as ${outcome.state}${claimed ? '' : ' (no claim)'}`, why(err));
   }
   return outcome;

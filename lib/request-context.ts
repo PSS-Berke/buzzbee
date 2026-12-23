@@ -20,13 +20,16 @@ import { contextFrom, contextRowFrom } from './request-shapes';
 //   own opt-out cookie, or is in Europe (where a yes is needed first).
 // - internal: a staff browser, marked with a cookie by /admin and the showroom
 //   tablet.
-// - bot: a crawler or a test browser, or a request that names no browser.
+// - bot: a crawler, a test browser or a program that is no browser at all
+//   (curl, a script), or a request that names no browser.
 // - sendable: live, a person, not staff, not opted out. Nothing goes to Google
 //   or Meta from the server unless this is true.
 //
 // For an opted-out visitor the Google and Meta browser ids, the ad click ids
 // (the ones inside the arrivals too) and the IP address are left out of the
-// answer altogether, so no later step can store or send them by mistake.
+// answer altogether, so no later step can store or send them by mistake. An
+// arrival keeps only the kinds of click id it had ("fbclid"), which say that
+// it was an ad and nothing about which click.
 //
 // The reading itself is done by lib/request-shapes.ts, which needs no server
 // and so can be tested with plain values. This file only collects the request's
@@ -64,10 +67,11 @@ export interface RequestContext {
   /**
    * What the form sent, cleaned. For an opted-out visitor every ad click id has
    * been taken out of these arrivals; the tags, the referring site and the
-   * landing page are still there. So do not work out the plain name of a visit
-   * from here: without its click id an ad can read as "not an ad". Use `channel`
-   * and `channelGroup`, which were read before the ids were removed. For
-   * anything stored or sent, take the ids from `clickIds`.
+   * landing page are still there, and so is the kind of each id that was
+   * (`click_kinds`), so lib/channels.ts names and sorts such an arrival as it
+   * did with the id in place. For the credited arrival use `channel` and
+   * `channelGroup` all the same: they are what gets saved. For anything stored
+   * or sent, take the ids from `clickIds`.
    */
   attribution?: Attribution;
   /**
@@ -75,7 +79,8 @@ export interface RequestContext {
    * not our own link and not a return from a payment page (when every arrival
    * was one of those, the last of them). The rule is the same whether the
    * browser sent its whole list of arrivals or only the first and the latest.
-   * For an opted-out visitor it holds no ad click id either.
+   * For an opted-out visitor it holds no ad click id either, only which kinds
+   * it had.
    */
   credited?: Touch;
   /** Plain name of that arrival, e.g. "Instagram ad". Right for an opted-out visitor too. */

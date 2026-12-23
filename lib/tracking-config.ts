@@ -72,6 +72,23 @@ export const CLICK_ID_KEYS = [
   'srsltid',
 ] as const;
 
+/**
+ * Where an arrival keeps what is left of its ad click ids once they are taken
+ * out (for an opted-out visitor, and from our own records after 100 days): the
+ * names of the kinds it had, from the list above, with a space between them,
+ * e.g. "gclid fbclid". Never a value.
+ *
+ * Without it, an ad known only by its click id (a Meta ad whose link carried
+ * no tags) would read as a typed address or an ordinary link from then on, and
+ * the reports would file it there. A name from this list says which ad
+ * platform's click it was, the same for everyone who ever clicked one of its
+ * ads. It cannot point at a click or at a person, so the policy's promise
+ * holds: what is left says which campaign or site brought you, not which click.
+ *
+ * lib/attribution.ts `withoutClickIds` writes it and lib/channels.ts reads it.
+ */
+export const CLICK_KINDS_KEY = 'click_kinds';
+
 /** An arrival older than this no longer gets credit for a booking or an order. */
 export const TOUCH_MAX_AGE_DAYS = 90;
 /** How many arrivals are remembered per browser. The oldest drop off. */
@@ -148,8 +165,98 @@ export const CONSENT_COUNTRIES = [
 
 // ── Not people ──────────────────────────────────────────────────────────────
 
-/** Crawlers, uptime checks and test browsers. Their visits are never reported. */
-export const BOT_UA_RE = /bot|crawl|spider|slurp|headless|lighthouse|preview/i;
+/**
+ * Programs that fetch a page without being a browser: command-line tools, the
+ * request libraries of the common programming languages, and testing tools.
+ * Each begins its name for itself with one of these words ("curl/8.5.0",
+ * "python-requests/2.31", "Go-http-client/2.0", "Java/17", plain "node").
+ *
+ * They are only looked for at the very start of the name, and only as a whole
+ * word or with a number behind it ("python3-requests"), never as the start of
+ * a longer word. Every browser people use, the ones inside the Instagram,
+ * Facebook and TikTok apps too, starts its name with "Mozilla/" (a very old
+ * Opera with "Opera/"), so a person's browser can never match here, whatever
+ * words its name goes on to hold.
+ *
+ * Each entry is a piece of a pattern, so a dot is written "\\.".
+ */
+const NOT_A_BROWSER = [
+  'curl',
+  'libcurl',
+  'pycurl',
+  'wget',
+  'httpie',
+  'python',
+  'aiohttp',
+  'scrapy',
+  'go-http-client',
+  'node',
+  'nodejs',
+  'undici',
+  'axios',
+  'got',
+  'deno',
+  'bun',
+  'okhttp',
+  'dalvik',
+  'java',
+  'apache-httpclient',
+  'libwww-perl',
+  'lwp',
+  'ruby',
+  'faraday',
+  'http\\.rb',
+  'rest-client',
+  'php',
+  'guzzlehttp',
+  'dart',
+  'restsharp',
+  'reqwest',
+  'postmanruntime',
+  'insomnia',
+  'k6',
+] as const;
+
+/**
+ * Words a robot puts anywhere in its name: "Googlebot", "HeadlessChrome".
+ *
+ * Two of them are not robots' words but are just as sure a sign. "PowerShell"
+ * is Windows' command line, which calls itself "Mozilla/5.0 (...)
+ * WindowsPowerShell/5.1". "CFNetwork" is the part of an iPhone or Mac app that
+ * fetches an address with no page around it ("MyApp/1.0 CFNetwork/1410
+ * Darwin/22.6"); Safari and the browsers inside apps never put it in theirs.
+ */
+const ROBOT_WORDS = ['crawl', 'spider', 'slurp', 'headless', 'phantomjs', 'lighthouse', 'preview', 'powershell', 'cfnetwork'] as const;
+
+/**
+ * "bot" anywhere in the name, unless it is the end of "cubot". Cubot makes
+ * Android phones, and Chrome on one of them calls itself "... Android 11;
+ * CUBOT KINGKONG 5 Pro ...": a person, whose booking must be reported like
+ * anyone's. Every other name with "bot" in it still counts, "YouBot" too.
+ *
+ * Spelled out as two cases: "bot" at the very start or after anything but a
+ * "u", or "ubot" at the very start or after anything but a "c". The short way
+ * to write "not after cu" is one of the newer pattern features this file must
+ * do without (see below).
+ */
+const BOT_WORD = '(?:^|[^u])bot|(?:^|[^c])ubot';
+
+/**
+ * Crawlers, uptime checks, test browsers, and programs that are no browser at
+ * all. Their visits are never reported.
+ *
+ * Two kinds of match: a word a robot puts anywhere in its name, or a program's
+ * own name at the start (the lists above). Written without the newer pattern
+ * features, because this file also runs in visitors' browsers, and an old
+ * phone refuses a whole page over one pattern it cannot read.
+ *
+ * A request that names no browser at all is decided in lib/request-shapes.ts
+ * `isBotUserAgent`, not here.
+ */
+export const BOT_UA_RE = new RegExp(
+  `${BOT_WORD}|${ROBOT_WORDS.join('|')}|^\\s*(?:${NOT_A_BROWSER.join('|')})(?![a-z])`,
+  'i'
+);
 /**
  * Apps that open a link only to draw its preview card (a text message, a chat, a
  * social post). Not a person clicking, so a short link does not count them.
@@ -356,7 +463,12 @@ export interface BookingHandoff {
   mode: 'in-person' | 'virtual';
   /** The offer page the booking was made on, if any. */
   offer?: string;
-  /** The same booking sent twice. Nothing is counted for the second one. */
+  /**
+   * The visitor's own booking, already made from another form in the last 30
+   * minutes (a reloaded page, another tab or device). It was counted when it
+   * was made, so nothing is counted for this one. The same form sent twice is
+   * not this: it gets its first answer again.
+   */
   duplicate: boolean;
   match?: UserMatch;
   /** When the form wrote this, in milliseconds. Ignored after 30 minutes. */

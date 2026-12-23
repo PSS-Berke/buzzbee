@@ -1,6 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
-import type { Touch } from '../lib/attribution';
+import { withoutClickIds, type Touch } from '../lib/attribution';
 import type { AdSpendRow, TrackingContextInput } from '../lib/marketing-db';
 import {
   COLUMNS,
@@ -11,6 +11,9 @@ import {
   STAFF,
   UNKNOWN,
   WAIT_BUCKETS,
+  WAIT_COUNTED_FROM,
+  WAIT_DESCRIBED_AS,
+  WAIT_TABLE_HEAD,
   adPlatform,
   addDays,
   addMonths,
@@ -672,11 +675,59 @@ test.describe('who gets the credit', () => {
     const rows = groupRows(toConversions({ bookings: [tagged] }), SPEND, { credit: 'last', by: 'campaign' });
     expect(row(rows, 'Spring Sale Video')).toMatchObject({ bookings: 1, spend: 6_000, cost: 6_000 });
     // An earlier arrival of the same visitor has no saved channel to fall back on.
+    // In a record cleaned before the kinds of click id were kept, it is misfiled for good.
     const later: Touch = { ...googleAd, at: '2026-08-01T15:30:00.000Z' };
     const two: BookingReportRow = { ...old, ...record(later, 'Paid Search', 'Google ad', { touches: [after, later] }) };
     const [twice] = toConversions({ bookings: [two] });
     expect(creditsFor(twice, 'first')).toEqual([{ weight: 1, group: 'Organic Social', touch: after }]);
     expect(creditsFor(twice, 'last')).toEqual([{ weight: 1, group: 'Paid Search', touch: later, saved: true }]);
+  });
+
+  test('a record cleaned of its click ids from now on sorts right by itself: every arrival keeps the kind of id it had', () => {
+    // The same visitor as above: an Instagram ad with no tags, then a Google ad that got the booking.
+    const metaAd: Touch = { fbclid: 'click-f-2', referrer: 'https://l.instagram.com/', landing: '/sale-booking', at: '2026-08-01T15:00:00.000Z' };
+    const laterAd: Touch = { ...googleAd, at: '2026-08-01T15:30:00.000Z' };
+    const booking = (touches: Touch[]): BookingReportRow => ({
+      ...record(laterAd, 'Paid Search', 'Google ad', { touches }),
+      id: 11,
+      day: '2026-08-01',
+      at: '2026-08-01T16:00:00Z',
+      ...NO_OUTCOME,
+    });
+    const [fresh] = toConversions({ bookings: [booking([metaAd, laterAd])] });
+    // As the nightly clean-up and an opted-out browser leave it.
+    const cleaned = [metaAd, laterAd].map(withoutClickIds);
+    expect(cleaned[0]).toEqual({ click_kinds: 'fbclid', referrer: 'https://l.instagram.com/', landing: '/sale-booking', at: '2026-08-01T15:00:00.000Z' });
+    const [kept] = toConversions({ bookings: [booking(cleaned)] });
+
+    // The earlier ad is not the credited arrival, so nothing saved speaks for it. Its own record does.
+    expect(creditsFor(kept, 'first')).toEqual([{ weight: 1, group: 'Paid Social', touch: cleaned[0] }]);
+    for (const c of CREDITS) {
+      expect(creditsFor(kept, c.key).map((share) => [share.group, share.weight, share.saved]), c.key).toEqual(
+        creditsFor(fresh, c.key).map((share) => [share.group, share.weight, share.saved])
+      );
+      // The table by channel and by landing page is the same before and after the clean-up.
+      for (const by of ['channel', 'landing', 'campaign'] as const) {
+        const table = (conv: Conversion) => groupRows([conv], SPEND, { credit: c.key, by }).map((r) => [r.label, r.bookings, r.spend]);
+        expect(table(kept), `${c.key} by ${by}`).toEqual(table(fresh));
+      }
+    }
+
+    // An ad that came with a click id and nothing else, before an email that got the booking.
+    // Cleaned without its kind it is a landing page and a time: a typed address, which stands back.
+    const bareAd: Touch = { gclid: 'click-g-9', landing: '/sale-booking', at: '2026-06-03T15:00:00.000Z' };
+    const email: Touch = { utm_source: 'newsletter', utm_medium: 'email', landing: '/', at: '2026-06-05T15:00:00.000Z' };
+    const emailed = (touches: Touch[]): Conversion =>
+      toConversions({ bookings: [{ ...record(email, 'Email', 'Email', { touches }), id: 12, day: '2026-06-05', at: '2026-06-05T16:00:00Z', ...NO_OUTCOME }] })[0];
+    const groups = (conv: Conversion, credit: ReportParams['credit']) => creditsFor(conv, credit).map((share) => [share.group, share.weight]);
+    const withKind = emailed([withoutClickIds(bareAd), email]);
+    const withoutKind = emailed([{ landing: bareAd.landing, at: bareAd.at }, email]);
+    expect(groups(withKind, 'first')).toEqual([['Paid Search', 1]]);
+    expect(groups(withKind, 'linear')).toEqual([['Paid Search', 0.5], ['Email', 0.5]]);
+    expect(groups(withKind, 'last')).toEqual([['Email', 1]]);
+    for (const c of CREDITS) expect(groups(withKind, c.key), c.key).toEqual(groups(emailed([bareAd, email]), c.key));
+    // How such a record read before: the email took all of it, under every rule.
+    for (const c of CREDITS) expect(groups(withoutKind, c.key), c.key).toEqual([['Email', 1]]);
   });
 
   test('an ad visit whose link had no tags is still the credited one once its click id is gone', () => {
@@ -851,6 +902,17 @@ test.describe('ad platforms and campaigns', () => {
     expect(adPlatform({ utm_source: 'Facebook' })).toBe('meta');
     expect(adPlatform(googleSearch)).toBeUndefined();
     expect(adPlatform(undefined)).toBeUndefined();
+    // Once the click ids are taken out of our records, the kind each arrival had still ties it to its platform.
+    expect(adPlatform({ click_kinds: 'fbclid', landing: '/' })).toBe('meta');
+    expect(adPlatform({ click_kinds: 'ttclid', utm_source: 'google' })).toBe('tiktok');
+    const everyKind: Touch[] = [
+      { gclid: 'g' }, { gbraid: 'g' }, { wbraid: 'g' }, { dclid: 'd' }, { msclkid: 'm' }, { fbclid: 'f' }, { ttclid: 't' }, { twclid: 't' },
+      { li_fat_id: 'l' }, { epik: 'e' }, { sccid: 's' }, { rdt_cid: 'r' }, { srsltid: 's' }, { srsltid: 's', utm_source: 'bing' }, { fbclid: 'f', gclid: 'g' },
+    ];
+    for (const touch of everyKind) {
+      expect(adPlatform(withoutClickIds(touch)), JSON.stringify(touch)).toBe(adPlatform(touch));
+      expect(campaignKey(withoutClickIds({ ...touch, utm_campaign: 'Brand' }))).toBe('brand');
+    }
   });
 
   test("a campaign's key is its id when the link carried one, else its name, lower case", () => {
@@ -1379,6 +1441,60 @@ test.describe('the charts', () => {
     expect(daysToBook(toConversions({ bookings: [untimed] }))).toMatchObject({ counted: 0, outOf: 1 });
   });
 
+  test('the wait is counted from the first visit, also when that was a typed address, and the credit stays where it was', () => {
+    // Typed the address on Nov 20, clicked the Google ad on Nov 28, booked on Dec 3.
+    // The browser lists only the ad. The site saves the typed visit in front of it, for its date.
+    const typed: Touch = { landing: '/', at: '2026-11-20T18:00:00.000Z', date_only: true };
+    const withFirstVisit: BookingReportRow = { ...BOOKINGS[0], touches: [typed, googleAd, bookmark] };
+    const [counted] = toConversions({ bookings: [withFirstVisit] });
+    const [asBefore] = toConversions({ bookings: [BOOKINGS[0]] });
+    const bucket = (conv: Conversion) => daysToBook([conv]).buckets.find((b) => b.count === 1)?.label;
+    // Thirteen days from the first visit. Saved without it, the same booking read as five days from the ad.
+    expect(bucket(counted)).toBe('8 to 14 days');
+    expect(bucket(asBefore)).toBe('4 to 7 days');
+    // The chart's words for what it counts from: its caption, its table's first column, its description.
+    expect([WAIT_COUNTED_FROM, WAIT_TABLE_HEAD, WAIT_DESCRIBED_AS]).toEqual([
+      'From the first visit on record',
+      'First visit to booking',
+      'Counted from the first visit on record',
+    ]);
+    for (const words of [WAIT_COUNTED_FROM, WAIT_TABLE_HEAD, WAIT_DESCRIBED_AS]) expect(words).not.toMatch(/ad or link/i);
+
+    // Who gets the booking is the same with the first visit saved as without it, under every rule and in every table.
+    for (const c of CREDITS) {
+      expect(creditsFor(counted, c.key), c.key).toEqual(creditsFor(asBefore, c.key));
+      for (const d of DIMENSIONS) {
+        const table = (conv: Conversion) => groupRows([conv], SPEND, { credit: c.key, by: d.key }).map((r) => [r.label, numbers(r)]);
+        expect(table(counted), `${c.key} by ${d.key}`).toEqual(table(asBefore));
+      }
+    }
+    // Also when nothing after it came through an ad: our own email keeps what it had.
+    const own: BookingReportRow = { ...BOOKINGS[0], ...record(ownEmail, 'Own', 'Email', { touches: [typed, ownEmail] }) };
+    const ownBefore: BookingReportRow = { ...own, touches: [ownEmail] };
+    for (const c of CREDITS) {
+      expect(creditsFor(toConversions({ bookings: [own] })[0], c.key), c.key).toEqual(creditsFor(toConversions({ bookings: [ownBefore] })[0], c.key));
+      expect(creditsFor(toConversions({ bookings: [own] })[0], c.key).map((share) => share.group), c.key).toEqual(['Own']);
+    }
+    // And when nothing usable was saved beside the list, so every arrival is sorted from the list alone.
+    const unsaved: Conversion = { ...counted, storedGroup: UNKNOWN };
+    for (const c of CREDITS) expect(creditsFor(unsaved, c.key).map((share) => share.touch), c.key).not.toContainEqual(typed);
+    // A typed visit that looks just like the credited arrival is not taken for it.
+    const sameLanding: Touch = { landing: '/sale-booking', at: '2026-11-20T18:00:00.000Z', date_only: true };
+    const bare: Touch = { click_kinds: 'gclid', landing: '/sale-booking', at: '2026-11-28T15:00:00.000Z' };
+    const [alike] = toConversions({ bookings: [{ ...BOOKINGS[0], ...record({ landing: '/sale-booking' }, 'Paid Search', 'Google ad', { touches: [sameLanding, bare] }) }] });
+    for (const c of CREDITS) expect(creditsFor(alike, c.key), c.key).toEqual([{ weight: 1, group: 'Paid Search', touch: bare, saved: true }]);
+    // Nor when it is the only entry that looks like the saved record, in a list that is not this
+    // booking's story (no arrival in it is the credited one). The first visit was never an arrival
+    // the site chose from, so the list is not trusted and the saved record takes all of it.
+    const elsewhere: Touch = { utm_source: 'newsletter', utm_medium: 'email', landing: '/appointment', at: '2026-11-29T15:00:00.000Z' };
+    const [onlyTheFirstVisit] = toConversions({ bookings: [{ ...BOOKINGS[0], ...record({ landing: '/sale-booking' }, 'Paid Search', 'Google ad', { touches: [sameLanding, elsewhere] }) }] });
+    for (const c of CREDITS) {
+      expect(creditsFor(onlyTheFirstVisit, c.key), c.key).toEqual([{ weight: 1, group: 'Paid Search', touch: onlyTheFirstVisit.stored, saved: true }]);
+    }
+    // The wait is still counted from it.
+    expect(bucket(onlyTheFirstVisit)).toBe('8 to 14 days');
+  });
+
   test('when people book, by weekday and hour in Chicago', () => {
     const grid = bookingTimes(convs);
     expect(grid.total).toBe(5);
@@ -1861,6 +1977,18 @@ test.describe('the report queries', () => {
     const withoutTerm: Touch = { ...googleAd };
     delete withoutTerm.utm_term;
     expect(clean.touches).toEqual([withoutTerm, { landing: '/ok' }]);
+
+    // What the site itself writes into an arrival comes back as written: the
+    // first visit kept for its date, and the kinds of click id an arrival had.
+    // Anything else under those two names does not.
+    const ours = [
+      { landing: '/', at: '2026-01-02T18:00:00.000Z', date_only: true },
+      { landing: '/sale-booking', click_kinds: 'gclid fbclid' },
+      { landing: '/a', date_only: 'yes', click_kinds: 'Cj0-A_Real_Click_Id' },
+    ];
+    await db.q`update tracking_context set touches = ${JSON.stringify(ours)}::jsonb where kind = 'booking' and ref = ${String(id)}`;
+    const [kept] = await bookingRows(db.q, '2026-01-10', '2026-01-10');
+    expect(kept.touches).toEqual([ours[0], ours[1], { landing: '/a' }]);
 
     await db.q`update tracking_context set touches = '{"not":"a list"}'::jsonb where kind = 'booking' and ref = ${String(id)}`;
     const [broken] = await bookingRows(db.q, '2026-01-10', '2026-01-10');

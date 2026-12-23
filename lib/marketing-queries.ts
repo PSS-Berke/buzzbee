@@ -13,7 +13,7 @@
 import type { ContextKind, TrackingContextInput, TrackingContextRow } from './marketing-db';
 import type { Platform } from './send-once';
 import type { Q } from './sql-types';
-import { CLICK_ID_KEYS, RETENTION } from './tracking-config';
+import { CLICK_ID_KEYS, CLICK_KINDS_KEY, RETENTION } from './tracking-config';
 
 // ── The log of sends ────────────────────────────────────────────────────────
 
@@ -25,32 +25,59 @@ export interface SendRef {
 }
 
 /**
+ * What the log says of a try that was claimed and never heard from again: the
+ * server that made it stopped before it could write down how the send went.
+ */
+export const NO_ANSWER = 'no_answer';
+
+/**
  * Claim the right to send one conversion. Returns which try this is (1 for the
- * first), or null when it must not be sent: it already went out, or another
- * request is sending it right now.
+ * first), or null when it must not be sent: it already went out, it may have
+ * gone out, or another request is sending it right now.
  *
  * The claim is one statement, so two requests arriving together cannot both
- * win: the database lets exactly one of them write the row. A claim can be
- * taken over in three cases only:
+ * win: the database lets one of them at a time write the row, and the second
+ * is answered by the row the first one left. A claim can be taken over in
+ * three cases only:
  * - the last try failed, so nothing reached the platform
- * - a try has been "pending" for over 10 minutes, so the server that made it died
  * - the last try timed out and `dedupeSafe` says the platform drops a repeat by
  *   itself, so sending again cannot count twice
+ * - a try has been "pending" for over 10 minutes (the server that made it
+ *   died), and `dedupeSafe` says the same
  * A send that worked, was skipped, or timed out without `dedupeSafe` is final.
+ *
+ * So is a try left "pending" for over 10 minutes without `dedupeSafe`. A server
+ * can die after the platform took the event and before it wrote that down, so
+ * nobody knows whether this one arrived. That is what "unknown" means, and a
+ * refund or a lead sent to Google Analytics a second time would be counted a
+ * second time. The same statement that refuses the claim therefore writes the
+ * row down as "unknown" (reason "no_answer", the count of tries left as it
+ * was, and the time of that try kept, so the health page goes on counting it
+ * on the day it was made). From then on it is final like any timed-out send.
+ * If the first server turns up after all and reports that the platform took
+ * the event, `finishSend` still records that.
  */
 export async function claimSend(q: Q, key: SendRef & { dedupeSafe?: boolean }): Promise<number | null> {
-  const rows = await q<{ attempts: number }>`
-    insert into tracking_sends (platform, event, ref, state)
+  const safe = Boolean(key.dedupeSafe);
+  // Of the rows the "where" lets through, only one kind is not taken over: a
+  // stale "pending" row whose send may not be repeated. `s` is the row as it
+  // stood before this statement.
+  const rows = await q<{ attempts: number; state: string }>`
+    insert into tracking_sends as s (platform, event, ref, state)
     values (${key.platform}, ${key.event}, ${key.ref}, 'pending')
     on conflict (platform, event, ref) do update
-      set state = 'pending', attempts = tracking_sends.attempts + 1, last_at = now(),
-          status = null, detail = null, ms = null
-      where tracking_sends.state = 'failed'
-         or (tracking_sends.state = 'pending' and tracking_sends.last_at < now() - interval '10 minutes')
-         or (tracking_sends.state = 'unknown' and ${Boolean(key.dedupeSafe)}::boolean)
-    returning attempts
+      set state    = case when s.state = 'pending' and not ${safe}::boolean then 'unknown' else 'pending' end,
+          attempts = case when s.state = 'pending' and not ${safe}::boolean then s.attempts else s.attempts + 1 end,
+          last_at  = case when s.state = 'pending' and not ${safe}::boolean then s.last_at else now() end,
+          detail   = case when s.state = 'pending' and not ${safe}::boolean then ${NO_ANSWER}::text else null end,
+          status = null, ms = null
+      where s.state = 'failed'
+         or (s.state = 'pending' and s.last_at < now() - interval '10 minutes')
+         or (s.state = 'unknown' and ${safe}::boolean)
+    returning attempts, state
   `;
-  return rows.length ? Number(rows[0].attempts) : null;
+  // A row that came back "unknown" was written down, not won.
+  return rows.length && rows[0].state === 'pending' ? Number(rows[0].attempts) : null;
 }
 
 /** The largest whole number an `int` column takes. */
@@ -66,7 +93,10 @@ function wholeNumber(value: number | undefined): number | null {
  * Only a row still marked "pending" is changed, with one exception: "ok" always
  * wins. If a slow server's claim was taken over, its late "failed" must not
  * undo the other server's "ok" (that would invite a third send), while a late
- * "ok" is the truth and stops any further try.
+ * "ok" is the truth and stops any further try. The same holds for a slow
+ * server whose claim was written off as "unknown" (`claimSend`): its late "ok"
+ * is recorded, its late "failed" is not, so nothing is ever sent on the
+ * strength of it.
  */
 export async function finishSend(
   q: Q,
@@ -193,6 +223,15 @@ export const CONTEXT_SWEEP_DAYS = 265;
  * and Meta's browser ids, the ad click ids, and the click ids inside each
  * arrival. What stays is what the reports need: the channel, the campaign, the
  * page, the device.
+ *
+ * Each arrival also keeps the names of the kinds of click id it had, in
+ * `click_kinds` ("gclid fbclid"), never a value. An ad whose link carried
+ * nothing but a click id would otherwise read as a typed address from then on,
+ * and a report by first visit would file it there. The names are written here
+ * exactly as lib/attribution.ts `withoutClickIds` writes them for an opted-out
+ * visitor: the kinds in the order of the one list, added to any the arrival
+ * already kept. A click id counts when it is a text that is not empty, which is
+ * the only form the site saves one in.
  */
 export async function blankOldContextIds(
   q: Q,
@@ -203,6 +242,10 @@ export async function blankOldContextIds(
   // The click-id names travel as one list value, so the statement always
   // follows the one list in lib/tracking-config.ts.
   const keys = [...CLICK_ID_KEYS];
+  // For each arrival the statement takes the click ids out and lays
+  // `{"click_kinds": "gclid fbclid"}` over what is left, made from the ids the
+  // arrival held and the kinds it already named. An arrival that had neither
+  // gets nothing laid over it.
   const rows = await q<{ n: number }>`
     with done as (
       update tracking_context
@@ -210,7 +253,16 @@ export async function blankOldContextIds(
              click_ids = '{}'::jsonb,
              touches = case when jsonb_typeof(touches) = 'array' then coalesce((
                  select jsonb_agg(
-                          case when jsonb_typeof(t.touch) = 'object' then t.touch - ${keys}::text[] else t.touch end
+                          case when jsonb_typeof(t.touch) = 'object'
+                               then (t.touch - ${keys}::text[]) || coalesce((
+                                      select jsonb_build_object(${CLICK_KINDS_KEY}::text, string_agg(k.name, ' ' order by k.place))
+                                        from unnest(${keys}::text[]) with ordinality as k(name, place)
+                                       where (jsonb_typeof(t.touch -> k.name) = 'string' and t.touch ->> k.name <> '')
+                                          or (jsonb_typeof(t.touch -> ${CLICK_KINDS_KEY}::text) = 'string'
+                                              and k.name = any(string_to_array(t.touch ->> ${CLICK_KINDS_KEY}::text, ' ')))
+                                      having count(*) > 0
+                                    ), '{}'::jsonb)
+                               else t.touch end
                           order by t.position)
                    from jsonb_array_elements(touches) with ordinality as t(touch, position)
                ), '[]'::jsonb) else '[]'::jsonb end
