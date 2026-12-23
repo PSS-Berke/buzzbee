@@ -1,10 +1,11 @@
 import 'server-only';
 import type { SpendRow } from './link-shapes';
 import { readDb, reading, saving, writeDb } from './links';
+import { lastWholeDays, toConversions, unmatchedSpend } from './marketing-report-math';
+import { conversionRows, spendRows } from './marketing-reports';
 import {
   spendByMonth,
   spendCoverage,
-  unmatchedSpend,
   upsertSpend,
   type SpendCoverageRow,
   type SpendHeldRow,
@@ -51,7 +52,21 @@ export function readSpendCoverage(): Promise<SpendCoverageRow[] | null> {
   return reading('how far spend reaches', () => spendCoverage(readDb));
 }
 
-/** Campaigns with spend that match no booking, order or signup, or null when it could not be loaded. */
-export function readUnmatchedSpend(from: string, to: string): Promise<UnmatchedSpendRow[] | null> {
-  return reading('unmatched spend', () => unmatchedSpend(readDb, from, to));
+/**
+ * Campaigns with spend in the last `days` whole days that brought no booking,
+ * no paid order and no signup, or null when it could not be loaded.
+ *
+ * It is worked out by the overview's own rule, from the very rows the overview
+ * reads for the same days (lib/marketing-reports.ts), so the two screens
+ * cannot disagree about a campaign. A checkout that was opened and never paid
+ * is not among those rows, and a staff test booking is never a campaign's.
+ */
+export async function readUnmatchedSpend(days: number): Promise<UnmatchedSpendRow[] | null> {
+  // The time is read here and not in the page, as lib/marketing-reports.ts does.
+  const { from, to } = lastWholeDays(days, new Date());
+  const [conversions, spend] = await Promise.all([conversionRows(from, to), spendRows(from, to)]);
+  const { bookings, orders, signups } = conversions;
+  // A part that could not be read would make every campaign look as if it brought nobody.
+  if (!spend || !bookings || !orders || !signups) return null;
+  return reading('campaigns that brought nobody', async () => unmatchedSpend(toConversions({ bookings, orders, signups }), spend));
 }

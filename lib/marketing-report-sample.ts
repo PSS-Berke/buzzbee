@@ -286,9 +286,16 @@ function howMany(next: () => number, rate: number): number {
   return Math.max(0, whole + (next() < rate - whole ? 1 : 0) + (next() < 0.18 ? 1 : 0) - (next() < 0.22 ? 1 : 0));
 }
 
-/** Everything that "happened" on the day `daysAgo` days before `today`. */
-function sampleDay(today: string, daysAgo: number): SampleDay {
-  const day = addDays(today, -daysAgo);
+/**
+ * How many of the newest days have no ad spend yet. Spend is imported by hand
+ * and always runs a little behind, so the sample does too: the page then shows
+ * "through" a day beside its spend, as the real one does most mornings.
+ */
+export const SPEND_DAYS_BEHIND = 2;
+
+/** Everything that "happened" on the day `daysAgo` days before `lastDay`, the last day of the period on screen. */
+function sampleDay(lastDay: string, daysAgo: number): SampleDay {
+  const day = addDays(lastDay, -daysAgo);
   // Multiplying by a large odd number scatters neighbouring days across the
   // generator's whole range. Seeds one apart would give days that look alike.
   const next = numbers(Math.imul(daysAgo + 1, 0x9e3779b1));
@@ -371,12 +378,15 @@ function sampleDay(today: string, daysAgo: number): SampleDay {
     const clicks = Math.round(cost / between(next, 140, 260));
     out.spend.push({ day, platform, campaign_key: key, campaign, cost_cents: cost, clicks, impressions: clicks * between(next, 18, 40) });
   };
-  spend('google', '21334455667', 'Mattress Store Search', 3600, 6400);
-  spend('google', '21334455668', 'Busby Brand', 500, 1100);
-  spend('meta', '120210000000001', 'Spring Sale Video', 2400, 4800);
-  spend('meta', '120210000000002', 'Retargeting Visitors', 500, 1400);
-  // A campaign that was paid for and brought no tracked visit, as every ad account has.
-  if (daysAgo % 3 === 0) spend('meta', '120210000000003', 'Video Views Test', 300, 800);
+  // The newest days are not "imported" yet (`SPEND_DAYS_BEHIND`).
+  if (daysAgo >= SPEND_DAYS_BEHIND) {
+    spend('google', '21334455667', 'Mattress Store Search', 3600, 6400);
+    spend('google', '21334455668', 'Busby Brand', 500, 1100);
+    spend('meta', '120210000000001', 'Spring Sale Video', 2400, 4800);
+    spend('meta', '120210000000002', 'Retargeting Visitors', 500, 1400);
+    // A campaign that was paid for and brought no tracked visit, as every ad account has.
+    if (daysAgo % 3 === 0) spend('meta', '120210000000003', 'Video Views Test', 300, 800);
+  }
 
   return out;
 }

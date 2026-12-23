@@ -2,11 +2,12 @@ import Link from 'next/link';
 import { ArrowDown, ArrowUp, ChevronDown, ChevronUp, ChevronsUpDown, FlaskConical, Minus } from 'lucide-react';
 import { BookingTimes, TREND_TITLES, TrendChart, WaitBars } from '@/components/admin/charts';
 import {
-  COLUMNS,
+  ALL_ROW_COST,
   CREDITS,
   DIMENSIONS,
   RANGES,
   WAIT_COUNTED_FROM,
+  columnsFor,
   fmtChange,
   fmtCount,
   fmtDay,
@@ -122,7 +123,7 @@ function Empty({ failed }: { failed: boolean }) {
 }
 
 // Ten columns have to fit a laptop screen. So the number columns are kept
-// narrow, and their headings may break onto a second line ("Showroom / sales")
+// narrow, and their headings break onto a second line ("Online / sales")
 // before the table is made to scroll sideways.
 const HEAD = 'py-3 font-semibold text-navy align-bottom leading-tight';
 const NAME_CELL = 'px-4';
@@ -138,21 +139,47 @@ const SHORT_NAME = 'max-xl:min-w-36 xl:whitespace-nowrap';
 const LONG_NAME = 'min-w-36 xl:min-w-56 max-w-xs break-words';
 
 /**
+ * The two lines a number column's heading is written on. It breaks in one
+ * place only: after its opening words when it has them ("Of these: / showed
+ * up"), else before its last word ("Cost per / booking"). A one-word heading
+ * has no second line.
+ */
+function headLines(label: string): [string, string | undefined] {
+  const opening = label.indexOf(': ');
+  if (opening !== -1) return [label.slice(0, opening + 1), label.slice(opening + 2)];
+  const words = label.split(' ');
+  const lastWord = words.length > 1 ? words.pop() : undefined;
+  return [words.join(' '), lastWord];
+}
+
+/**
  * A column heading that sorts the table by its column. Pressing the open one
  * turns the order around.
  *
  * Over a number column the arrow sits before the heading and never leaves it,
- * and the heading can break in one place only, before its last word ("Cost per
- * / booking"). Both lines then end where the numbers under them end.
+ * and the heading breaks in one place only (`headLines`). Both lines then end
+ * where the numbers under them end. `note` is a smaller line under the heading
+ * and part of it: how far the ad spend reaches ("through Dec 20").
  */
-function SortHead({ params, column, label, numeric }: { params: ReportParams; column: SortKey; label: string; numeric: boolean }) {
+function SortHead({
+  params,
+  column,
+  label,
+  numeric,
+  note,
+}: {
+  params: ReportParams;
+  column: SortKey;
+  label: string;
+  numeric: boolean;
+  note?: string;
+}) {
   const open = params.sort === column;
   const usual = column === 'name' ? 'asc' : 'desc';
   const next = open ? (params.dir === 'asc' ? 'desc' : 'asc') : usual;
   const Icon = !open ? ChevronsUpDown : params.dir === 'asc' ? ChevronUp : ChevronDown;
   const arrow = <Icon aria-hidden="true" size={14} className={`inline-block align-[-2px] ${open ? 'text-navy' : 'text-gray-500'}`} />;
-  const words = label.split(' ');
-  const lastWord = words.length > 1 ? words.pop() : undefined;
+  const [firstLine, secondLine] = headLines(label);
   return (
     <th
       scope="col"
@@ -168,9 +195,9 @@ function SortHead({ params, column, label, numeric }: { params: ReportParams; co
         {numeric ? (
           <>
             <span className="whitespace-nowrap">
-              {arrow} {words.join(' ')}
+              {arrow} {firstLine}
             </span>
-            {lastWord && ` ${lastWord}`}
+            {secondLine && <> <span className="whitespace-nowrap">{secondLine}</span></>}
           </>
         ) : (
           <>
@@ -178,6 +205,13 @@ function SortHead({ params, column, label, numeric }: { params: ReportParams; co
           </>
         )}
       </Link>
+      {/* The space keeps the two apart when the heading is read out as one name. */}
+      {note && (
+        <>
+          {' '}
+          <span className="block mt-0.5 text-xs font-normal text-gray-600 whitespace-nowrap">{note}</span>
+        </>
+      )}
     </th>
   );
 }
@@ -198,7 +232,17 @@ export default async function MarketingOverviewPage({
   const { periods, tiles, trend, table, wait, times } = overview;
   const range = RANGES.find((r) => r.key === params.range) ?? RANGES[1];
   const dimension = DIMENSIONS.find((d) => d.key === params.by) ?? DIMENSIONS[0];
+  // A breakdown that spend cannot be split by has no spend columns.
+  const columns = columnsFor(params.by);
   const twoYears = periods.from.slice(0, 4) !== periods.to.slice(0, 4);
+  /**
+   * How far the ad spend reaches, in words, when its newest days are still to
+   * be imported. It stands beside every name of a number built on that spend,
+   * and is all the page says about it: the number under it is for those days.
+   */
+  const through = (day: string | null) =>
+    day ? `through ${fmtDay(day, { year: day.slice(0, 4) !== periods.to.slice(0, 4) })}` : undefined;
+  const spendNote = through(overview.spendThrough);
   const trendEmpty = trend ? trend.points.every((p) => p.bookings === 0 && p.orders === 0) : false;
   const trendTitle = TREND_TITLES[trend?.grain ?? trendGrain(periods.days)];
 
@@ -227,7 +271,16 @@ export default async function MarketingOverviewPage({
         <dl className="mb-10 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3">
           {tiles.map((tile) => (
             <div key={tile.key} className="bg-white rounded-xl border border-gray-200 p-4">
-              <dt className="text-sm text-gray-600">{tile.label}</dt>
+              <dt className="text-sm text-gray-600">
+                {tile.label}
+                {/* On a line of its own under the name, as over the table's two spend columns. The space keeps the two apart when read out. */}
+                {tile.through && (
+                  <>
+                    {' '}
+                    <span className="block text-xs">{through(tile.through)}</span>
+                  </>
+                )}
+              </dt>
               <dd className="mt-1">
                 {tile.failed ? (
                   <span className="block py-1 text-sm text-gray-600">Could not load</span>
@@ -265,15 +318,22 @@ export default async function MarketingOverviewPage({
                 <thead className="bg-gray-50 border-b border-gray-200">
                   <tr>
                     <SortHead params={params} column="name" label={dimension.label} numeric={false} />
-                    {COLUMNS.map((c) => (
-                      <SortHead key={c.key} params={params} column={c.key} label={c.label} numeric />
+                    {columns.map((c) => (
+                      <SortHead
+                        key={c.key}
+                        params={params}
+                        column={c.key}
+                        label={c.label}
+                        numeric
+                        note={c.key === 'spend' || c.key === 'cost' ? spendNote : undefined}
+                      />
                     ))}
                   </tr>
                 </thead>
                 <tbody>
                   {table.rows.length === 0 && (
                     <tr>
-                      <td colSpan={COLUMNS.length + 1} className="px-4 py-10 text-center text-gray-600">
+                      <td colSpan={columns.length + 1} className="px-4 py-10 text-center text-gray-600">
                         No data yet
                       </td>
                     </tr>
@@ -289,7 +349,7 @@ export default async function MarketingOverviewPage({
                         {row.label}
                         {row.detail && <div className="text-xs font-normal text-gray-600 mt-0.5">{row.detail}</div>}
                       </th>
-                      {COLUMNS.map((c) => (
+                      {columns.map((c) => (
                         <td key={c.key} className={`${NUMBER_CELL} py-2.5 text-gray-600 tabular-nums whitespace-nowrap`}>
                           {shown(row[c.key], c.money, table.unread.includes(c.key))}
                         </td>
@@ -303,14 +363,19 @@ export default async function MarketingOverviewPage({
                       <th scope="row" className={`${NAME_CELL} py-3 text-left font-semibold text-navy`}>
                         All
                       </th>
-                      {COLUMNS.map((c) =>
+                      {columns.map((c) =>
                         table.unread.includes(c.key) ? (
                           // The same words as on this number's tile, so an empty column is not read as "no ad spend".
                           <td key={c.key} className={`${NUMBER_CELL} py-3 text-xs text-gray-600`}>
                             Could not load
                           </td>
                         ) : (
-                          <td key={c.key} className={`${NUMBER_CELL} py-3 font-semibold text-navy tabular-nums whitespace-nowrap`}>
+                          // Under "Cost per booking" this row holds all ad spend over every booking, as its tile does. The title says so.
+                          <td
+                            key={c.key}
+                            title={c.key === 'cost' ? ALL_ROW_COST : undefined}
+                            className={`${NUMBER_CELL} py-3 font-semibold text-navy tabular-nums whitespace-nowrap`}
+                          >
                             {shown(table.total[c.key], c.money)}
                           </td>
                         )

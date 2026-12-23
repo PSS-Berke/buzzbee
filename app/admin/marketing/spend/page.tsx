@@ -1,3 +1,4 @@
+import { adPlatformLabel, isOtherPlatform } from '@/lib/ad-platforms';
 import { SAMPLE_SPEND_COVERAGE, SAMPLE_SPEND_MONTHS, SAMPLE_UNMATCHED_SPEND } from '@/lib/link-samples';
 import { reportDay } from '@/lib/link-shapes';
 import { sampleMode } from '@/lib/sample-mode';
@@ -10,7 +11,9 @@ import SpendImport from './SpendImport';
 // and Meta export, so the reports can show what a booking costs. Below the
 // import: how far each platform's spend reaches, spend by month, and the
 // campaigns that cost money but match no booking, order or signup (usually an
-// ad whose link does not carry the campaign's id or name).
+// ad whose link does not carry the campaign's id or name). That last list is
+// worked out by the overview's own rule (lib/spend.ts `readUnmatchedSpend`),
+// so a campaign listed here is one the overview shows with nothing beside it.
 //
 // Staff only, and it reads the database on every visit: never built ahead of
 // time. Without a database each part says it could not be loaded and the
@@ -20,20 +23,15 @@ export const dynamic = 'force-dynamic';
 
 export const metadata = { title: 'Ad spend · Admin · Busby' };
 
-/** How far back the month table goes, and how far back unmatched campaigns are looked for. */
+/** How far back the month table goes. */
 const MONTHS_SHOWN = 12;
+/** How many whole days back unmatched campaigns are looked for: the overview's "90 days". */
 const UNMATCHED_DAYS = 90;
 /** Spend older than this is marked as due for a new import. */
 const STALE_DAYS = 7;
 
-const PLATFORMS: Record<string, string> = {
-  google: 'Google Ads',
-  meta: 'Meta (Facebook and Instagram)',
-  microsoft: 'Microsoft (Bing)',
-  other: 'Other',
-};
-
-const platformName = (platform: string) => PLATFORMS[platform] ?? platform;
+// A platform is named as the overview names it: one list for both screens (lib/ad-platforms.ts).
+const platformName = adPlatformLabel;
 
 function fmtMoney(cents: number): string {
   return (cents / 100).toLocaleString('en-US', { style: 'currency', currency: 'USD' });
@@ -54,11 +52,6 @@ function fmtMonth(month: string): string {
   return utc(`${month}-01`).toLocaleDateString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' });
 }
 
-/** A day `days` before `day`, both YYYY-MM-DD. */
-function daysBefore(day: string, days: number): string {
-  return new Date(utc(day).getTime() - days * 86_400_000).toISOString().slice(0, 10);
-}
-
 /** The first day of the month `months` before the month of `day`. */
 function monthsBefore(day: string, months: number): string {
   const d = utc(day);
@@ -75,18 +68,24 @@ function Coverage({ rows, today }: { rows: SpendCoverageRow[] | null; today: str
       {rows.map((row) => {
         const behind = Math.round((utc(today).getTime() - utc(row.last_day).getTime()) / 86_400_000);
         const stale = behind > STALE_DAYS;
+        // What is on no list is a mailer's bill or a radio spot: single lines, not a platform's
+        // file that runs up to a day. Nothing is due for it, so it is not marked as behind (the
+        // overview leaves it out of "through" for the same reason).
+        const hasFile = !isOtherPlatform(row.platform);
         return (
           <li key={row.platform} className="bg-white rounded-xl border border-gray-200 p-4 text-sm">
             <div className="text-xs uppercase tracking-wider text-gray-600 font-semibold">{platformName(row.platform)}</div>
             <div className="text-navy mt-1 font-medium">Through {fmtDay(row.last_day)}</div>
             <div className="text-xs text-gray-600 mt-0.5">Since {fmtDay(row.first_day)}</div>
-            <div
-              className={`mt-2 inline-block px-2 py-0.5 rounded-full text-xs font-medium border ${
-                stale ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-green-50 text-green-700 border-green-200'
-              }`}
-            >
-              {behind <= 0 ? 'Up to date' : behind === 1 ? '1 day behind' : `${behind} days behind`}
-            </div>
+            {hasFile && (
+              <div
+                className={`mt-2 inline-block px-2 py-0.5 rounded-full text-xs font-medium border ${
+                  stale ? 'bg-amber-50 text-amber-800 border-amber-200' : 'bg-green-50 text-green-700 border-green-200'
+                }`}
+              >
+                {behind <= 0 ? 'Up to date' : behind === 1 ? '1 day behind' : `${behind} days behind`}
+              </div>
+            )}
           </li>
         );
       })}
@@ -102,14 +101,13 @@ export default async function MarketingSpendPage({
   const demo = sampleMode((await searchParams).demo);
   const today = reportDay();
   const monthsFrom = monthsBefore(today, MONTHS_SHOWN - 1);
-  const unmatchedFrom = daysBefore(today, UNMATCHED_DAYS - 1);
 
   const [coverage, months, unmatched] = demo
     ? [SAMPLE_SPEND_COVERAGE, SAMPLE_SPEND_MONTHS, SAMPLE_UNMATCHED_SPEND]
     : await Promise.all([
         readSpendCoverage(),
         readSpendByMonth(monthsFrom, today),
-        readUnmatchedSpend(unmatchedFrom, today),
+        readUnmatchedSpend(UNMATCHED_DAYS),
       ]);
 
   return (
