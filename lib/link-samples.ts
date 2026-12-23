@@ -1,15 +1,10 @@
 // Made-up rows for the "Links and QR" and "Ad spend" admin pages, shown when a
-// page is opened with ?demo=1 anywhere but the live site. They exist so the
-// layout can be checked without a database. Every page that shows them says
-// "Sample data" at the top.
+// page is opened with ?demo=1 anywhere but the live site (lib/sample-mode.ts
+// decides). They exist so the layout can be checked without a database. Every
+// page that shows them says "Sample data" at the top.
 
 import type { ShortLinkWithClicks } from './link-queries';
 import type { SpendCoverageRow, SpendMonthRow, UnmatchedSpendRow } from './spend-queries';
-
-/** True when a page should show sample rows: `?demo=1`, and never on the live site. */
-export function sampleMode(demo: string | string[] | undefined): boolean {
-  return process.env.VERCEL_ENV !== 'production' && demo === '1';
-}
 
 const at = (iso: string) => new Date(iso);
 

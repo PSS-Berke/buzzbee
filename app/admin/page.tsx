@@ -202,8 +202,15 @@ export default async function AdminPage() {
         <section className="mb-12">
           {/* The heading says it outright: five views by one shopper are five here. */}
           <h2 className="text-xl font-serif text-navy mb-1">Step counts (events, not visitors)</h2>
-          <p className="text-sm text-gray-600 mb-3">
+          <p className="text-sm text-gray-600 mb-1">
             Last {SUMMARY_DAYS} days, by where the visitor came from. Sales are after refunds, tax included.
+          </p>
+          {/* The two halves of a row are not counted alike: a step is only saved for a shopper who
+              may be counted, and an order is always saved. Said here, or a row with three orders
+              and one checkout reads like a fault. */}
+          <p className="text-sm text-gray-600 mb-3">
+            Steps leave out staff and shoppers who opted out. Orders count every order, so a row can show more orders
+            than checkouts.
           </p>
           <div
             tabIndex={0}

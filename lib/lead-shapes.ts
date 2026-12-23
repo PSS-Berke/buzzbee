@@ -13,7 +13,10 @@
 import { getProductBySlug } from '../data/products';
 import type { Touch } from './attribution';
 import { metaContact } from './order-events';
-// Types only, so nothing from the quiz's screens or the server-only modules is loaded here.
+// The quiz's own lines, from the small file that holds them and loads nothing
+// else: none of the quiz's questions, scoring or drawings comes along.
+import { QUIZ_HEADLINES } from './quiz-headlines';
+// Types only, so nothing from the quiz or the server-only modules is loaded here.
 import type { RecommendedProduct } from './quiz-logic';
 import type { RequestContext } from './request-context';
 import type { MetaEventInput } from './server-event-shapes';
@@ -146,25 +149,12 @@ export const QUIZ_FIRMNESS = ['Soft', 'Medium', 'Firm'] as const;
 
 export type QuizFirmness = (typeof QUIZ_FIRMNESS)[number];
 
-// The beds the quiz can recommend, each with the line its result screen shows
-// above the bed's name (lib/quiz-logic.ts `getResultMessaging`). The email
-// carries the same line, so what arrives in the inbox reads like the screen the
-// visitor just saw.
-//
-// The quiz keeps these lines to itself, so they are written out a second time
-// here. Two things keep the copies honest: this is a record of the quiz's own
-// type, so a bed added to the quiz and not here stops the build, and
+// The beds the quiz can recommend are the ones it has a line for: the line its
+// result screen shows above the bed's name (lib/quiz-headlines.ts).
+// The email carries that same line, read from the quiz's own list, so what
+// arrives in the inbox says what the screen the visitor just saw said.
 // tests/tracking-signup.spec.ts takes the quiz through every set of answers and
 // fails if a screen and its email ever say different things.
-const QUIZ_HEADLINES: Record<RecommendedProduct, string> = {
-  nod: 'Simple Comfort, Exceptional Value',
-  slumber: 'Relief and Recovery While You Sleep',
-  dream: 'Cool, Comfortable Sleep Awaits',
-  'studio-10': 'Clean Design, Smart Value',
-  'studio-12': 'Undisturbed Sleep by Design',
-  'studio-hybrid': 'Balanced Hybrid Comfort',
-  'studio-hybrid-firm': 'Firm Support, Hybrid Performance',
-};
 
 function isQuizProduct(slug: string): slug is RecommendedProduct {
   // `hasOwnProperty`, so a name every object has ("constructor") is not a bed.
@@ -185,7 +175,7 @@ export interface QuizMatch {
  *
  * Only two things are read from the request: which bed and which firmness, and
  * each must be one of a short fixed list. The bed's name comes from
- * data/products.ts and the line under it from the list above. The email used
+ * data/products.ts and the line under it from the quiz's own list. The email used
  * to carry a name and a headline taken straight from the request, so anyone
  * could have had Busby send a message of their own wording to any address.
  *

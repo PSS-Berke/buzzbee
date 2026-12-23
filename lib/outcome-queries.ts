@@ -1,6 +1,7 @@
 // The SQL behind the bookings screen (/admin/marketing/bookings): the list of
-// bookings with where each came from, what staff recorded about the visit, and
-// the showroom sales that go into Google's upload files.
+// bookings with where each came from, what staff recorded about the visit, the
+// showroom sales that go into Google's upload files, and the reports a platform
+// refused, for the nightly job that tries them again.
 //
 // Every function takes the database as its first argument (`q`, see
 // lib/sql-types.ts). On the site that is the live connection, handed over by
@@ -13,7 +14,7 @@
 import type { Touch } from './attribution';
 // Types only, so nothing from the server-only module is loaded here.
 import type { BookingOutcomeRow } from './marketing-db';
-import type { Outcome, PaidVia, ReportBooking, ReportOutcome } from './outcome-shapes';
+import type { FailedReport, Outcome, PaidVia, ReportBooking, ReportOutcome } from './outcome-shapes';
 import type { Q } from './sql-types';
 
 // ── The list ────────────────────────────────────────────────────────────────
@@ -75,7 +76,8 @@ export interface ListOptions {
   today?: string;
 }
 
-function isMissingTable(err: unknown): boolean {
+/** True for Postgres' "there is no such table": a table that is made on first use and has not been used yet. */
+export function isMissingTable(err: unknown): boolean {
   return Boolean(err && typeof err === 'object' && 'code' in err && err.code === '42P01');
 }
 
@@ -336,6 +338,43 @@ export async function markReportedFromLog(q: Q, reservationId: number): Promise<
     returning o.reported_cents
   `;
   return rows.length ? Number(rows[0].reported_cents) : null;
+}
+
+// ── Reports a platform refused ──────────────────────────────────────────────
+
+/**
+ * The outcome reports a platform refused, for bookings whose first outcome is
+ * no older than `windowDays` days: the lines of the log of sends that say
+ * "failed" for "showed" (qualify_lead) or for a showroom sale
+ * (close_convert_lead, store_purchase). For the nightly job that tries them
+ * again (lib/marketing-jobs.ts). Which of them really are tried is decided by
+ * lib/outcome-shapes.ts `sweepList`, from what each booking says now.
+ *
+ * The log names a booking by its id, as text. A line that has been tried least
+ * comes first, then the one that has waited longest, so when there are more
+ * than `limit` a report that is refused night after night does not stand in
+ * front of one that has had no second try yet.
+ *
+ * That order only moves a line that is tried. A line no new run can send any
+ * more (its booking is gone, or the visitor's record has lost the id) is never
+ * tried, so it keeps its place at the front. The nightly job passes over such
+ * lines without counting them against its twenty a night
+ * (lib/outcome-shapes.ts `sweepTurn`), which is why it reads more lines here
+ * than it will ever send.
+ */
+export async function failedReports(q: Q, opts: { windowDays: number; limit: number }): Promise<FailedReport[]> {
+  return q<FailedReport>`
+    select o.reservation_id::int as reservation_id, s.platform, s.event, s.attempts, s.last_at as failed_at,
+           o.outcome, o.paid_via, o.outcome_at
+      from tracking_sends s
+      join booking_outcomes o on o.reservation_id::text = s.ref
+     where s.state = 'failed'
+       and ((s.platform = 'ga4' and s.event in ('qualify_lead', 'close_convert_lead'))
+            or (s.platform = 'meta' and s.event = 'store_purchase'))
+       and o.outcome_at > now() - make_interval(days => ${opts.windowDays}::int)
+     order by s.attempts asc, s.last_at asc, o.reservation_id asc
+     limit ${opts.limit}::int
+  `;
 }
 
 // ── Sales for Google's upload files ─────────────────────────────────────────

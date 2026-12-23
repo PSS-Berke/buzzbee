@@ -1,5 +1,4 @@
-import AxeBuilder from '@axe-core/playwright';
-import type { Locator, Page } from '@playwright/test';
+import type { Page } from '@playwright/test';
 import { create as createQr } from 'qrcode';
 import {
   archiveShortLink,
@@ -9,6 +8,7 @@ import {
   listShortLinks,
   restoreShortLink,
 } from '../lib/link-queries';
+import { SAMPLE_LINKS } from '../lib/link-samples';
 import {
   CARRIED_PARAMS,
   DESTINATION_MAX,
@@ -47,9 +47,10 @@ import {
 } from '../lib/link-shapes';
 import type { TrackingContextInput } from '../lib/marketing-db';
 import { insertContext } from '../lib/marketing-queries';
+import { groupLabel } from '../lib/marketing-report-math';
 import { listSpend, spendByMonth, spendCoverage, unmatchedSpend, upsertSpend } from '../lib/spend-queries';
 import { CLICK_ID_KEYS, UTM_VOCAB } from '../lib/tracking-config';
-import { ADMIN, LOCAL, expect, hydrated, test } from './helpers';
+import { ADMIN, LOCAL, expect, expectNoSevereViolations, hydrated, pressAndWait, test } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
 
 /**
@@ -1618,48 +1619,11 @@ test.describe('the QR code file', () => {
 
 // ── The two admin pages, in a browser ───────────────────────────────────────
 
-const SEVERE = new Set(['critical', 'serious']);
+// Every scan and every press of a button that runs on the server goes through
+// tests/helpers.ts (`expectNoSevereViolations`, `pressAndWait`), which says why.
 
 const LINKS_TITLE = 'Links and QR · Admin · Busby';
 const SPEND_TITLE = 'Ad spend · Admin · Busby';
-
-/**
- * The accessibility scan of tests/a11y.spec.ts, for a page that is already open.
- *
- * After a button that runs on the server, the page is drawn again, and for a
- * fraction of a second its <title> is taken out and put back. A scan that lands
- * in that gap reports a page without a title, which no visitor ever sees. So
- * the scan waits for the title, and when "no title" is the only thing it found
- * it looks again. Anything else it finds fails at once, and a title that stays
- * away fails too.
- */
-async function expectNoSevereViolations(page: Page, title: string): Promise<void> {
-  for (let attempt = 1; ; attempt++) {
-    await expect(page).toHaveTitle(title);
-    const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
-    const severe = results.violations.filter((v) => SEVERE.has(v.impact ?? ''));
-    const titleBlinked = severe.length > 0 && severe.every((v) => v.id === 'document-title');
-    if (titleBlinked && attempt < 5) continue;
-    const report = severe.map((v) => ({ id: v.id, impact: v.impact, help: v.help, nodes: v.nodes.slice(0, 5).map((n) => n.html) }));
-    expect(severe, JSON.stringify(report, null, 2)).toEqual([]);
-    return;
-  }
-}
-
-/**
- * Press a button that runs on the server, and come back once the server has
- * started to answer. What the page shows next is then the answer, not the
- * moment before it; each test goes on to wait for what it expects to see.
- *
- * It does not wait for the answer to END. The server streams it, and one
- * browser build (the one the tests run in on GitHub) never reports such an
- * answer as finished, so waiting for that hung every one of these tests there.
- */
-async function pressAndWait(page: Page, button: Locator): Promise<void> {
-  const answer = page.waitForResponse((r) => r.request().method() === 'POST' && new URL(r.url()).pathname.startsWith('/admin/'));
-  await button.click();
-  await answer;
-}
 
 /** How far the page reaches past the right edge of the screen, in pixels. Zero on a page that fits. */
 const sidewaysOverflow = (page: Page) =>
@@ -1686,12 +1650,19 @@ test.describe('the Links and QR page', () => {
     await expect(first).toContainText('Winter sale mailer, 60126 and 60181');
     await expect(first).toContainText('/sale-booking');
     await expect(first).toContainText('busby / direct_mail / winter-sale-2026 / postcard-a');
-    await expect(first).toContainText('Own');
     await expect(first).toContainText(`${SITE.replace(/^https?:\/\//, '')}/go/winter-sale`);
     await expect(first.getByRole('cell').nth(4)).toHaveText('184');
     await expect(rows.nth(2).getByRole('cell').nth(5)).toHaveText('1,438');
     await expect(rows.nth(2)).toContainText('Paid Social');
     await expect(rows.nth(2)).toContainText('Instagram ad');
+
+    // "Counts as" names each channel the way the overview does, never by the bucket's short name.
+    const countsAs = rows.locator('td:nth-child(2) > div:first-child');
+    await expect(countsAs).toHaveText(SAMPLE_LINKS.map((link) => groupLabel(linkChannel(link).group)));
+    await expect(countsAs.nth(0)).toHaveText('Our own emails and print');
+    await expect(countsAs.nth(1)).toHaveText('QR codes, mailers, TV');
+    await expect(countsAs.nth(3)).toHaveText('Link on another site');
+    await expect(countsAs.filter({ hasText: /^(Direct|Own|Offline|Referral|Display|Paid Other)$/ })).toHaveCount(0);
 
     // One QR code per link, each drawn as a picture with a name, and a file to download.
     await expect(table.getByRole('img')).toHaveCount(5);
@@ -1793,7 +1764,19 @@ test.describe('the Links and QR page', () => {
     await page.getByLabel('Other source').fill('Daily Herald');
     await page.getByLabel('Medium', { exact: true }).selectOption({ label: 'Print' });
     await expect(tagged).toContainText('utm_source=daily-herald&utm_medium=print');
-    await expect(countsAs).toContainText('Offline');
+    // The channel is named as on the overview, not by the bucket's short name.
+    await expect(countsAs.locator('span').first()).toHaveText('QR codes, mailers, TV');
+
+    // Our own pieces: the plain name, and the note that the ad that came first keeps the credit.
+    await page.getByLabel('Source', { exact: true }).selectOption({ label: 'Busby (our own emails and materials)' });
+    await page.getByLabel('Medium', { exact: true }).selectOption({ label: 'Mailer' });
+    await expect(countsAs.locator('span').first()).toHaveText('Our own emails and print');
+    await expect(countsAs).toContainText('Credit stays with the ad that came first');
+    await page.getByLabel('Source', { exact: true }).selectOption({ label: 'Partner or referral' });
+    await page.getByLabel('Medium', { exact: true }).selectOption({ label: 'Link on another site' });
+    await expect(countsAs.locator('span').first()).toHaveText('Link on another site');
+    await page.getByLabel('Medium', { exact: true }).selectOption({ label: 'Banner ad' });
+    await expect(countsAs.locator('span').first()).toHaveText('Banner ads');
 
     // A page on another site is refused on the spot, and no link is shown for it.
     for (const elsewhere of ['//evil.com', 'https://evil.com', '/\\evil.com', '/admin']) {
@@ -1865,11 +1848,12 @@ test.describe('the Links and QR page', () => {
   test('archive answers "not saved" off the live site, and sample mode stays on', async ({ page }) => {
     await page.goto('/admin/marketing/links?demo=1');
     await hydrated(page);
-    await page.getByRole('button', { name: 'Archive short link winter-sale' }).click();
+    await pressAndWait(page, page.getByRole('button', { name: 'Archive short link winter-sale' }));
     await expect(page.getByRole('status').filter({ hasText: NOT_LIVE })).toBeVisible();
     await expect(page).toHaveURL(/\/admin\/marketing\/links\?done=not_live&demo=1$/);
     await expect(page.getByText('Sample data', { exact: true })).toBeVisible();
     await expect(page.getByRole('region', { name: 'Links table' }).locator('tbody tr')).toHaveCount(5);
+    await expectNoSevereViolations(page, LINKS_TITLE);
   });
 
   test('the word after a button press is one the page knows, or nothing is shown', async ({ page }) => {

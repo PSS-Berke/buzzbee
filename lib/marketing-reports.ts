@@ -3,7 +3,6 @@ import { mq, mqSafe, type AdSpendRow } from './marketing-db';
 import {
   buildOverview,
   reportPeriods,
-  sampleAllowed,
   type Overview,
   type PeriodRows,
   type Periods,
@@ -20,6 +19,7 @@ import {
   type SignupReportRow,
 } from './marketing-report-queries';
 import { sampleRows } from './marketing-report-sample';
+import { sampleMode } from './sample-mode';
 import type { Q } from './sql-types';
 
 // Reads the marketing overview (/admin/marketing) from the live database.
@@ -140,7 +140,8 @@ export async function loadOverview(params: ReportParams): Promise<{ overview: Ov
   // same answer every time it runs.
   const periods = reportPeriods(params.range, new Date());
 
-  if (params.demo && sampleAllowed(process.env.VERCEL_ENV?.trim())) {
+  // The one switch every admin screen asks (lib/sample-mode.ts): never on the live site.
+  if (sampleMode(params.demo)) {
     const { current, previous } = sampleRows(periods);
     return { overview: build(current, previous, params, periods), sample: true };
   }

@@ -11,12 +11,14 @@ import {
   PAID_VIAS,
   PAID_VIA_LABELS,
   REPORTING_LABELS,
+  cameFrom,
   chicagoDay,
   reportingState,
   storedPath,
   type Outcome,
 } from '@/lib/outcome-shapes';
 import { countBookings, listBookings, reportingFacts, soldForExport, storeSalesOn } from '@/lib/outcomes';
+import { sampleMode } from '@/lib/sample-mode';
 import { addDays, formatSlot, showroomToday } from '@/lib/slots';
 import { REPORT_TZ } from '@/lib/tracking-config';
 import { saveOutcome } from './actions';
@@ -147,14 +149,13 @@ function CameFrom({ row }: { row: BookingListRow }) {
   // The list is whatever was saved with the booking. It is cleaned before it is
   // shown, so one odd value in one row cannot take the whole screen down.
   const touches = storedPath(row.touches);
+  // The channel under the same plain name the overview gives it.
+  const from = cameFrom(row);
   const detail = [row.utm_campaign, row.utm_term].filter(Boolean);
   return (
     <>
-      <div className="font-medium text-navy">{row.internal ? 'Entered by staff' : (row.channel_group ?? 'Unknown')}</div>
-      {/* "Email" under "Email" says nothing twice over. */}
-      {!row.internal && row.channel && row.channel !== row.channel_group && (
-        <div className="text-gray-600">{row.channel}</div>
-      )}
+      <div className="font-medium text-navy">{from.group}</div>
+      {from.detail && <div className="text-gray-600">{from.detail}</div>}
       {detail.length > 0 && <div className="text-xs text-gray-600 break-words">{detail.join(' · ')}</div>}
       {row.opted_out && (
         <span className="inline-block mt-1 px-2 py-0.5 rounded-full bg-gray-100 border border-gray-200 text-xs text-gray-700">
@@ -413,7 +414,7 @@ export default async function MarketingBookingsPage({
   };
 
   // Made-up bookings for checking the layout. Never on the live site.
-  const demo = process.env.VERCEL_ENV !== 'production' && one('demo') === '1';
+  const demo = sampleMode(params.demo);
   const view: View = one('view') === 'waiting' ? 'waiting' : 'all';
   const page = /^[1-9]\d{0,3}$/.test(one('page')) ? Number(one('page')) : 1;
   const status = Object.hasOwn(STATUS, one('status')) ? STATUS[one('status')] : undefined;

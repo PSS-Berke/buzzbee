@@ -1,9 +1,11 @@
 import { Archive, Download, RotateCcw } from 'lucide-react';
 import type { ShortLinkWithClicks } from '@/lib/link-queries';
-import { SAMPLE_LINKS, sampleMode } from '@/lib/link-samples';
+import { SAMPLE_LINKS } from '@/lib/link-samples';
 import { QR_MARGIN, buildTaggedUrl, linkChannel, shortUrl, siteOrigin, validateDestination } from '@/lib/link-shapes';
 import { listLinks } from '@/lib/links';
+import { groupLabel } from '@/lib/marketing-report-math';
 import { qrFor } from '@/lib/qr';
+import { sampleMode } from '@/lib/sample-mode';
 import { REPORT_TZ } from '@/lib/tracking-config';
 import { archiveLinkAction, createLinkAction, restoreLinkAction } from './actions';
 import CopyButton from './CopyButton';
@@ -96,7 +98,8 @@ function LinkRow({ link, demo }: { link: ShortLinkWithClicks; demo: boolean }) {
         )}
       </td>
       <td className="px-4 py-3 text-gray-600">
-        <div className="font-medium text-navy whitespace-nowrap">{channel.group}</div>
+        {/* The same plain name the overview gives this channel. */}
+        <div className="font-medium text-navy whitespace-nowrap">{groupLabel(channel.group)}</div>
         <div className="text-xs mt-0.5">{channel.name}</div>
       </td>
       <td className="px-4 py-3">

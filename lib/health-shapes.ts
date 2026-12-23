@@ -362,6 +362,13 @@ export const OWNER_CHECKLIST: readonly ChecklistGroup[] = [
         check: 'Offline events tracked for the dataset, before the first showroom sale is sent',
         where: 'Events Manager › Busby Website › Settings, and the ad account’s tracking settings',
       },
+      // The site keeps the senior page apart from customers' details in what it
+      // sends (lib/booking-shapes.ts), but Meta's own pixel still loads there.
+      // Whether a page for guests 65 and older should carry it is the owner's call.
+      {
+        check: 'Pixel still runs on /senior-booking (guests 65 and older): keep or remove',
+        where: 'Events Manager › Busby Website › Overview, the SeniorBooking event',
+      },
     ],
   },
   {

@@ -1,5 +1,3 @@
-import AxeBuilder from '@axe-core/playwright';
-import type { Page } from '@playwright/test';
 import { withoutClickIds, type Touch } from '../lib/attribution';
 import type { AdSpendRow, TrackingContextInput } from '../lib/marketing-db';
 import {
@@ -75,7 +73,7 @@ import {
 } from '../lib/marketing-report-queries';
 import { sampleRows } from '../lib/marketing-report-sample';
 import { insertContext } from '../lib/marketing-queries';
-import { test, expect, ADMIN, LOCAL, hydrated } from './helpers';
+import { test, expect, expectNoSevereViolations, ADMIN, LOCAL, hydrated } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
 
 /**
@@ -2017,14 +2015,8 @@ test.describe('the report queries', () => {
 
 // ── 3. The screen ───────────────────────────────────────────────────────────
 
-const SEVERE = new Set(['critical', 'serious']);
-
-async function severeViolations(page: Page) {
-  const results = await new AxeBuilder({ page }).withTags(['wcag2a', 'wcag2aa', 'wcag21a', 'wcag21aa']).analyze();
-  return results.violations
-    .filter((v) => SEVERE.has(v.impact ?? ''))
-    .map((v) => ({ id: v.id, help: v.help, nodes: v.nodes.slice(0, 5).map((n) => n.html) }));
-}
+// Every scan goes through tests/helpers.ts `expectNoSevereViolations`, which says why.
+const OVERVIEW_TITLE = 'Marketing overview · Admin · Busby';
 
 const TILE_NAMES = COLUMNS.map((c) => c.label);
 
@@ -2255,7 +2247,7 @@ test.describe('the overview screen', () => {
     test(`axe: the overview ${name}`, async ({ page }) => {
       await page.goto(path);
       await expect(page.getByRole('heading', { level: 1, name: 'Marketing overview' })).toBeVisible();
-      expect(await severeViolations(page)).toEqual([]);
+      await expectNoSevereViolations(page, OVERVIEW_TITLE);
     });
   }
 
@@ -2270,6 +2262,6 @@ test.describe('the overview screen', () => {
       await expect(frame).toHaveAttribute('tabindex', '0');
       expect(await frame.evaluate((el) => el.scrollWidth > el.clientWidth), name).toBe(true);
     }
-    expect(await severeViolations(page)).toEqual([]);
+    await expectNoSevereViolations(page, OVERVIEW_TITLE);
   });
 });
