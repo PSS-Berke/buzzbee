@@ -5,6 +5,7 @@
 
 import { neon } from '@neondatabase/serverless';
 import { BASE_TABLES } from '../lib/base-tables.mjs';
+import { MARKETING_TABLES } from '../lib/marketing-tables.mjs';
 import { SHOP_TABLES } from '../lib/shop-tables.mjs';
 
 if (!process.env.DATABASE_URL) {
@@ -14,9 +15,11 @@ if (!process.env.DATABASE_URL) {
 
 const sql = neon(process.env.DATABASE_URL);
 
-// The tables themselves live in lib/base-tables.mjs and lib/shop-tables.mjs, so
-// the tests build their own database from exactly the same statements.
-const statements = [...BASE_TABLES, ...SHOP_TABLES];
+// The tables themselves live in lib/base-tables.mjs, lib/shop-tables.mjs and
+// lib/marketing-tables.mjs, so the tests build their own database from exactly
+// the same statements. The live site also creates the shop and marketing tables
+// by itself the first time it needs them; running this first just saves it the work.
+const statements = [...BASE_TABLES, ...SHOP_TABLES, ...MARKETING_TABLES];
 
 for (const stmt of statements) {
   const label = stmt.split('\n')[0].trim().slice(0, 80);

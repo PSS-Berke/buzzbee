@@ -1,0 +1,631 @@
+import type { Touch } from '../lib/attribution';
+import type { TrackingContextInput } from '../lib/marketing-db';
+import {
+  CONTEXT_SWEEP_DAYS,
+  blankOldContextIds,
+  claimSend,
+  deleteExpiredRateLimits,
+  deleteOldSends,
+  finishSend,
+  insertContext,
+  insertSkip,
+  scrubNotesClickIds,
+  selectContext,
+  type SendRef,
+} from '../lib/marketing-queries';
+import { MARKETING_TABLES } from '../lib/marketing-tables.mjs';
+import type { SendKey, SendResult } from '../lib/send-once';
+import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
+import type { Q } from '../lib/sql-types';
+import { CLICK_ID_KEYS, RETENTION } from '../lib/tracking-config';
+import { test, expect } from './helpers';
+import { makeTestDb, type TestDb } from './pg';
+
+/**
+ * Runs the SQL of the tracking foundation (lib/marketing-queries.ts) against a
+ * real Postgres inside the test: the log that stops a conversion being sent to
+ * Google or Meta twice, the saved origin of each conversion, and the nightly
+ * clean-up that takes identifying details out after their time.
+ *
+ * Run with: npm run build && npm run test:tracking
+ */
+
+let db: TestDb;
+
+// One database for the file, and the tests in order: each uses its own rows.
+test.describe.configure({ mode: 'default' });
+test.beforeAll(async () => {
+  db = await makeTestDb();
+});
+test.afterAll(async () => {
+  await db.close();
+});
+
+interface SendLine {
+  state: string;
+  attempts: number;
+  status: number | null;
+  detail: string | null;
+  ms: number | null;
+}
+
+async function sendLine(key: SendRef): Promise<SendLine | undefined> {
+  const rows = await db.q<SendLine>`
+    select state, attempts, status, detail, ms from tracking_sends
+     where platform = ${key.platform} and event = ${key.event} and ref = ${key.ref}
+  `;
+  return rows[0];
+}
+
+/** Move a send's last change into the past, as if that long had gone by. */
+async function ageSend(key: SendRef, interval: string): Promise<void> {
+  await db.q`
+    update tracking_sends set last_at = now() - ${interval}::interval
+     where platform = ${key.platform} and event = ${key.event} and ref = ${key.ref}
+  `;
+}
+
+test('the marketing tables can be created, and creating them twice more changes nothing', async () => {
+  const shape = () => db.q`
+    select table_name, column_name, data_type, is_nullable, column_default
+      from information_schema.columns
+     where table_schema = 'public'
+       and table_name in ('tracking_context', 'booking_outcomes', 'tracking_sends', 'short_links', 'short_link_clicks', 'ad_spend')
+     order by table_name, ordinal_position
+  `;
+  const indexes = () => db.q<{ indexname: string }>`
+    select indexname from pg_indexes where schemaname = 'public' and tablename like 'tracking_%' order by 1
+  `;
+
+  // makeTestDb already ran the list once: a statement that Postgres refuses would have failed there.
+  const before = await shape();
+  expect(before.length).toBeGreaterThan(60);
+  for (const statement of [...MARKETING_TABLES, ...MARKETING_TABLES]) await db.exec(statement);
+  expect(await shape()).toEqual(before);
+
+  expect((await indexes()).map((r) => r.indexname)).toEqual([
+    'tracking_context_created_idx',
+    'tracking_context_event_idx',
+    'tracking_context_pkey',
+    'tracking_sends_last_idx',
+    'tracking_sends_pkey',
+  ]);
+});
+
+test.describe('the log that stops a second send', () => {
+  test('the first claim wins and the second gets nothing', async () => {
+    const key: SendRef = { platform: 'meta', event: 'Schedule', ref: 'booking-first' };
+    expect(await claimSend(db.q, key)).toBe(1);
+    expect(await claimSend(db.q, key)).toBeNull();
+    expect(await sendLine(key)).toEqual({ state: 'pending', attempts: 1, status: null, detail: null, ms: null });
+
+    // The same booking on the other platform, and another event for it, are sends of their own.
+    expect(await claimSend(db.q, { ...key, platform: 'ga4' })).toBe(1);
+    expect(await claimSend(db.q, { ...key, event: 'Lead' })).toBe(1);
+  });
+
+  test('of several requests arriving together, exactly one may send', async () => {
+    const key: SendRef = { platform: 'ga4', event: 'purchase', ref: 'BB-261222-RACE01' };
+    const claims = await Promise.all(Array.from({ length: 6 }, () => claimSend(db.q, key)));
+    expect(claims.filter((c) => c !== null)).toEqual([1]);
+  });
+
+  test('a send that failed can be claimed again, as try number 2', async () => {
+    const key: SendRef = { platform: 'ga4', event: 'generate_lead', ref: 'booking-failed' };
+    expect(await claimSend(db.q, key)).toBe(1);
+    expect(await finishSend(db.q, key, { state: 'failed', status: 503, detail: 'rejected', ms: 812.4 })).toBe(true);
+    expect(await sendLine(key)).toEqual({ state: 'failed', attempts: 1, status: 503, detail: 'rejected', ms: 812 });
+
+    expect(await claimSend(db.q, key)).toBe(2);
+    // The claim wipes the old failure: while it is being sent again, the row says so and nothing else.
+    expect(await sendLine(key)).toEqual({ state: 'pending', attempts: 2, status: null, detail: null, ms: null });
+    // And it is a claim like any other: nobody else may send meanwhile.
+    expect(await claimSend(db.q, key)).toBeNull();
+
+    expect(await finishSend(db.q, key, { state: 'ok', status: 204, ms: 95 })).toBe(true);
+    expect(await sendLine(key)).toEqual({ state: 'ok', attempts: 2, status: 204, detail: null, ms: 95 });
+  });
+
+  test('a claim left "pending" can be taken over after ten minutes, not before', async () => {
+    const key: SendRef = { platform: 'meta', event: 'Purchase', ref: 'BB-261222-STALE1' };
+    expect(await claimSend(db.q, key)).toBe(1);
+
+    await ageSend(key, '9 minutes');
+    expect(await claimSend(db.q, key)).toBeNull();
+
+    // The server that made the claim died before it could say how the send went.
+    await ageSend(key, '11 minutes');
+    expect(await claimSend(db.q, key)).toBe(2);
+    // Taking it over starts the ten minutes again.
+    expect(await claimSend(db.q, key)).toBeNull();
+  });
+
+  test('a send that worked, was skipped or timed out is never claimed again', async () => {
+    for (const state of ['ok', 'skipped', 'unknown'] as const) {
+      const key: SendRef = { platform: 'ga4', event: 'generate_lead', ref: `booking-final-${state}` };
+      expect(await claimSend(db.q, key)).toBe(1);
+      await finishSend(db.q, key, { state, detail: state === 'unknown' ? 'timeout' : undefined });
+
+      expect(await claimSend(db.q, key), state).toBeNull();
+      // However long ago it was.
+      await ageSend(key, '30 days');
+      expect(await claimSend(db.q, key), `${state}, a month later`).toBeNull();
+      expect((await sendLine(key))?.state).toBe(state);
+      expect((await sendLine(key))?.attempts).toBe(1);
+    }
+  });
+
+  test('a timed-out send may go again only where the platform drops a repeat by itself', async () => {
+    const key: SendRef = { platform: 'meta', event: 'Schedule', ref: 'booking-timeout' };
+    expect(await claimSend(db.q, { ...key, dedupeSafe: true })).toBe(1);
+    await finishSend(db.q, key, { state: 'unknown', detail: 'timeout', ms: 10_000 });
+
+    expect(await claimSend(db.q, key)).toBeNull();
+    expect(await claimSend(db.q, { ...key, dedupeSafe: false })).toBeNull();
+    expect(await claimSend(db.q, { ...key, dedupeSafe: true })).toBe(2);
+
+    // "Safe to repeat" never reopens a send that worked or was skipped on purpose.
+    await finishSend(db.q, key, { state: 'ok', status: 200 });
+    expect(await claimSend(db.q, { ...key, dedupeSafe: true })).toBeNull();
+    const skipped: SendRef = { platform: 'meta', event: 'Schedule', ref: 'booking-skipped' };
+    await insertSkip(db.q, skipped, 'opted_out');
+    expect(await claimSend(db.q, { ...skipped, dedupeSafe: true })).toBeNull();
+  });
+
+  test('a late "failed" cannot undo an "ok", and a late "ok" is believed', async () => {
+    const key: SendRef = { platform: 'ga4', event: 'purchase', ref: 'BB-261222-LATE01' };
+    // Server A claims and hangs. Server B takes the claim over and sends.
+    expect(await claimSend(db.q, key)).toBe(1);
+    await ageSend(key, '11 minutes');
+    expect(await claimSend(db.q, key)).toBe(2);
+    expect(await finishSend(db.q, key, { state: 'ok', status: 204 })).toBe(true);
+    // A wakes up and reports its own failure. The row must still say it went out.
+    expect(await finishSend(db.q, key, { state: 'failed', detail: 'network' })).toBe(false);
+    expect(await sendLine(key)).toMatchObject({ state: 'ok', status: 204, detail: null });
+    expect(await claimSend(db.q, key)).toBeNull();
+
+    // The other way round: A's failure is written first, then B's success.
+    const other: SendRef = { ...key, ref: 'BB-261222-LATE02' };
+    await claimSend(db.q, other);
+    await finishSend(db.q, other, { state: 'failed', detail: 'network' });
+    expect(await finishSend(db.q, other, { state: 'ok', status: 204 })).toBe(true);
+    expect(await sendLine(other)).toMatchObject({ state: 'ok', status: 204 });
+    expect(await claimSend(db.q, other)).toBeNull();
+
+    // Finishing a send nobody claimed writes nothing.
+    expect(await finishSend(db.q, { ...key, ref: 'never-claimed' }, { state: 'ok' })).toBe(false);
+    expect(await sendLine({ ...key, ref: 'never-claimed' })).toBeUndefined();
+  });
+
+  test('a skip is written once and never replaces a real send', async () => {
+    const key: SendRef = { platform: 'meta', event: 'Schedule', ref: 'booking-optout' };
+    expect(await insertSkip(db.q, key, 'opted_out')).toBe(true);
+    expect(await insertSkip(db.q, key, 'internal')).toBe(false);
+    expect(await sendLine(key)).toEqual({ state: 'skipped', attempts: 1, status: null, detail: 'opted_out', ms: null });
+    expect(await claimSend(db.q, key)).toBeNull();
+
+    const sent: SendRef = { platform: 'meta', event: 'Schedule', ref: 'booking-sent' };
+    await claimSend(db.q, sent);
+    await finishSend(db.q, sent, { state: 'ok', status: 200, ms: 120 });
+    expect(await insertSkip(db.q, sent, 'bot')).toBe(false);
+    expect(await sendLine(sent)).toMatchObject({ state: 'ok', detail: null });
+  });
+});
+
+// ── The whole send, start to finish (lib/send-steps.ts) ─────────────────────
+
+/** A stand-in for lib/ga-server.ts or lib/meta-server.ts: answers what it is told to, and counts its calls. */
+function sender(...answers: SendResult[]) {
+  const made = { calls: 0 };
+  const send = async (): Promise<SendResult> => answers[Math.min(made.calls++, answers.length - 1)];
+  return { send, made };
+}
+
+const ACCEPTED: SendResult = { ok: true, status: 204 };
+
+/** Collects what would have gone to the server log, so expected failures do not clutter the test output. */
+async function quietly<T>(run: () => Promise<T>): Promise<{ result: T; logged: string[] }> {
+  const logged: string[] = [];
+  const real = console.error;
+  console.error = (...parts: unknown[]) => void logged.push(parts.map(String).join(' '));
+  try {
+    return { result: await run(), logged };
+  } finally {
+    console.error = real;
+  }
+}
+
+/** A database that is down, and one that never answers. */
+const down: Q = async () => {
+  throw new Error('fetch failed');
+};
+const stuck: Q = () => new Promise(() => {});
+
+test.describe('sending one conversion once, start to finish', () => {
+  test('the first request sends; a reload, a retry or a second server sends nothing', async () => {
+    const key: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-once' };
+    const { send, made } = sender(ACCEPTED);
+
+    expect(await sendOnceWith(db.q, key, send)).toEqual({ state: 'ok' });
+    expect(await sendOnceWith(db.q, key, send)).toEqual({ state: 'duplicate' });
+    expect(await sendOnceWith(db.q, { ...key, dedupeSafe: true }, send)).toEqual({ state: 'duplicate' });
+    expect(made.calls).toBe(1);
+
+    const line = await sendLine(key);
+    expect(line).toMatchObject({ state: 'ok', attempts: 1, status: 204, detail: null });
+    expect(line?.ms).toBeGreaterThanOrEqual(0);
+  });
+
+  test('six requests for the same order at the same moment make one send', async () => {
+    const key: SendKey = { platform: 'ga4', event: 'purchase', ref: 'BB-261222-SIX001' };
+    const { send, made } = sender(ACCEPTED);
+    const outcomes = await Promise.all(Array.from({ length: 6 }, () => sendOnceWith(db.q, key, send)));
+    expect(made.calls).toBe(1);
+    expect(outcomes.map((o) => o.state).sort()).toEqual(['duplicate', 'duplicate', 'duplicate', 'duplicate', 'duplicate', 'ok']);
+  });
+
+  test('a send the platform refused can be made again later', async () => {
+    const key: SendKey = { platform: 'meta', event: 'Purchase', ref: 'BB-261222-RETRY1' };
+    const { send, made } = sender({ ok: false, status: 400, detail: 'OAuthException_190' }, ACCEPTED);
+
+    const { result, logged } = await quietly(() => sendOnceWith(db.q, key, send));
+    expect(result).toEqual({ state: 'failed', detail: 'OAuthException_190' });
+    expect(logged).toEqual([]);
+    expect(await sendLine(key)).toMatchObject({ state: 'failed', attempts: 1, status: 400, detail: 'OAuthException_190' });
+
+    // The nightly check, or the webhook's retry.
+    expect(await sendOnceWith(db.q, key, send)).toEqual({ state: 'ok' });
+    expect(await sendLine(key)).toMatchObject({ state: 'ok', attempts: 2, status: 204, detail: null });
+    expect(await sendOnceWith(db.q, key, send)).toEqual({ state: 'duplicate' });
+    expect(made.calls).toBe(2);
+  });
+
+  test('a send that timed out is not repeated, unless the platform drops repeats by itself', async () => {
+    const timedOut: SendResult = { ok: false, timeout: true, detail: 'timeout' };
+
+    // Google has no way to tell a second copy of a booking from a second booking.
+    const lead: SendKey = { platform: 'ga4', event: 'generate_lead', ref: 'booking-slow' };
+    const google = sender(timedOut, ACCEPTED);
+    expect(await sendOnceWith(db.q, lead, google.send)).toEqual({ state: 'unknown', detail: 'timeout' });
+    expect(await sendOnceWith(db.q, lead, google.send)).toEqual({ state: 'duplicate' });
+    expect(google.made.calls).toBe(1);
+    expect(await sendLine(lead)).toMatchObject({ state: 'unknown', attempts: 1, detail: 'timeout' });
+
+    // Meta keeps one copy of two events with the same id.
+    const schedule: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-slow', dedupeSafe: true };
+    const meta = sender(timedOut, ACCEPTED);
+    expect(await sendOnceWith(db.q, schedule, meta.send)).toEqual({ state: 'unknown', detail: 'timeout' });
+    expect(await sendOnceWith(db.q, schedule, meta.send)).toEqual({ state: 'ok' });
+    expect(await sendOnceWith(db.q, schedule, meta.send)).toEqual({ state: 'duplicate' });
+    expect(meta.made.calls).toBe(2);
+    expect(await sendLine(schedule)).toMatchObject({ state: 'ok', attempts: 2 });
+  });
+
+  test('a sender that chose not to send is recorded as skipped, and that is final', async () => {
+    for (const detail of ['no_secret', 'too_old']) {
+      const key: SendKey = { platform: 'ga4', event: 'purchase', ref: `BB-skipped-${detail}`, dedupeSafe: true };
+      const { send, made } = sender({ ok: false, detail });
+      expect(await sendOnceWith(db.q, key, send)).toEqual({ state: 'skipped', detail });
+      expect(await sendOnceWith(db.q, key, send)).toEqual({ state: 'duplicate' });
+      expect(made.calls).toBe(1);
+      expect(await sendLine(key)).toMatchObject({ state: 'skipped', attempts: 1, status: null, detail });
+    }
+  });
+
+  test('a sender that throws counts as a failed send, not a crash', async () => {
+    const key: SendKey = { platform: 'meta', event: 'Lead', ref: 'signup-77' };
+    const { result, logged } = await quietly(() =>
+      sendOnceWith(db.q, key, async () => {
+        throw new TypeError('secret-token-EAAB in the message');
+      })
+    );
+    expect(result).toEqual({ state: 'failed', detail: 'error' });
+    expect(await sendLine(key)).toMatchObject({ state: 'failed', detail: 'error' });
+    // The log says what kind of failure it was, and nothing of what the error carried.
+    expect(logged).toHaveLength(1);
+    expect(logged[0]).toContain('meta Lead signup-77');
+    expect(logged[0]).not.toContain('EAAB');
+  });
+
+  test("only one short word of a sender's reason reaches the log of sends", async () => {
+    const key: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-wordy' };
+    const { send } = sender({ ok: false, status: 400, detail: 'Malformed access token EAABsbCS1iHgBAK for pat@example.com' });
+    expect(await sendOnceWith(db.q, key, send)).toEqual({ state: 'failed', detail: 'other' });
+    expect(await sendLine(key)).toMatchObject({ state: 'failed', status: 400, detail: 'other' });
+  });
+
+  test('with the database down, the conversion is still sent, unless a second copy would do harm', async () => {
+    const key: SendKey = { platform: 'ga4', event: 'generate_lead', ref: 'booking-db-down' };
+
+    const anyway = sender(ACCEPTED);
+    const sent = await quietly(() => sendOnceWith(down, key, anyway.send));
+    expect(sent.result).toEqual({ state: 'ok' });
+    expect(anyway.made.calls).toBe(1);
+    expect(sent.logged.join('\n')).toContain('could not claim ga4 generate_lead booking-db-down');
+
+    // A showroom sale reported to Meta cannot be taken back: no log, no send.
+    const never = sender(ACCEPTED);
+    const held = await quietly(() => sendOnceWith(down, { ...key, onClaimError: 'skip' }, never.send));
+    expect(held.result).toEqual({ state: 'failed', detail: 'ledger_unavailable' });
+    expect(never.made.calls).toBe(0);
+
+    // Nothing was written anywhere.
+    expect(await sendLine(key)).toBeUndefined();
+  });
+
+  test('a database that never answers does not hold the send back', async () => {
+    const key: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-db-stuck' };
+    const { send, made } = sender(ACCEPTED);
+    const started = Date.now();
+    const { result, logged } = await quietly(() => sendOnceWith(stuck, key, send, { ledgerMs: 40 }));
+    expect(result).toEqual({ state: 'ok' });
+    expect(made.calls).toBe(1);
+    // Waited once for the claim and once for the note, then moved on.
+    expect(Date.now() - started).toBeLessThan(2000);
+    expect(logged).toHaveLength(2);
+
+    const held = await quietly(() => sendOnceWith(stuck, { ...key, onClaimError: 'skip' }, send, { ledgerMs: 40 }));
+    expect(held.result).toEqual({ state: 'failed', detail: 'ledger_unavailable' });
+    expect(made.calls).toBe(1);
+  });
+
+  test('a skip is recorded with its reason, and never throws', async () => {
+    const key: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-skip-steps' };
+    await recordSkipWith(db.q, key, 'opted_out');
+    await recordSkipWith(db.q, key, 'internal');
+    expect(await sendLine(key)).toEqual({ state: 'skipped', attempts: 1, status: null, detail: 'opted_out', ms: null });
+    // After a recorded skip nothing is sent for that conversion.
+    const { send, made } = sender(ACCEPTED);
+    expect(await sendOnceWith(db.q, key, send)).toEqual({ state: 'duplicate' });
+    expect(made.calls).toBe(0);
+
+    // A reason that is not one plain word is not stored as written.
+    const wordy = { ...key, ref: 'booking-skip-wordy' };
+    await recordSkipWith(db.q, wordy, 'visitor pat@example.com opted out');
+    expect((await sendLine(wordy))?.detail).toBe('other');
+
+    const failed = await quietly(() => recordSkipWith(down, key, 'bot'));
+    expect(failed.logged).toHaveLength(1);
+    await quietly(() => recordSkipWith(stuck, key, 'bot', { ledgerMs: 40 }));
+  });
+});
+
+// ── Where a conversion came from ────────────────────────────────────────────
+
+const TOUCHES: Touch[] = [
+  { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', gclid: 'Cj0-first_click', landing: '/sale-booking', at: '2026-06-01T15:00:00.000Z' },
+  { fbclid: 'IwAR-Mixed_Case', referrer: 'https://l.instagram.com/', landing: '/', at: '2026-06-05T15:00:00.000Z' },
+];
+
+function contextRow(over: Partial<TrackingContextInput>): TrackingContextInput {
+  return {
+    kind: 'booking',
+    ref: '1',
+    event_id: null,
+    opted_out: false,
+    internal: false,
+    ga_client_id: '1234567890.1733400000',
+    ga_session_id: '1766000000',
+    fbp: 'fb.1.1766000000000.1116446470',
+    fbc: 'fb.1.1766000000001.IwAR-Mixed_Case',
+    click_ids: { gclid: 'Cj0-first_click', fbclid: 'IwAR-Mixed_Case' },
+    channel_group: 'Paid Social',
+    channel: 'Instagram ad',
+    utm_source: 'instagram',
+    utm_medium: 'paid',
+    utm_campaign: 'sale',
+    utm_content: 'video-1',
+    utm_term: null,
+    utm_id: '120212345',
+    campaign_id: '120212345',
+    adset_id: '120298765',
+    ad_id: '120255555',
+    referrer: 'https://l.instagram.com/',
+    landing: '/sale-booking',
+    touches: TOUCHES,
+    page: '/sale-booking',
+    device: 'phone',
+    region: 'US-IL',
+    value_cents: 15000,
+    ...over,
+  };
+}
+
+test.describe('where a conversion came from', () => {
+  test('is saved once, and read back as it was written', async () => {
+    const row = contextRow({ ref: '4101', event_id: 'booking-0b0c7d0e-1111-4222-8333-444455556666' });
+    expect(await insertContext(db.q, row)).toBe(true);
+
+    const saved = await selectContext(db.q, 'booking', '4101');
+    expect(saved?.created_at).toBeInstanceOf(Date);
+    expect({ ...saved, created_at: undefined }).toEqual({ ...row, created_at: undefined });
+
+    // A retried request must not overwrite what the first one saved.
+    const again = contextRow({ ref: '4101', event_id: row.event_id, channel: 'Something else', touches: [] });
+    expect(await insertContext(db.q, again)).toBe(false);
+    expect((await selectContext(db.q, 'booking', '4101'))?.channel).toBe('Instagram ad');
+    expect((await selectContext(db.q, 'booking', '4101'))?.touches).toEqual(TOUCHES);
+    expect(await db.q`select 1 from tracking_context where ref = '4101'`).toHaveLength(1);
+  });
+
+  test('keeps a booking, an order and a signup with the same number apart', async () => {
+    expect(await insertContext(db.q, contextRow({ kind: 'booking', ref: '77' }))).toBe(true);
+    expect(await insertContext(db.q, contextRow({ kind: 'signup', ref: '77', channel: 'Email' }))).toBe(true);
+    expect(await insertContext(db.q, contextRow({ kind: 'checkout', ref: '77', value_cents: null }))).toBe(true);
+    expect((await selectContext(db.q, 'signup', '77'))?.channel).toBe('Email');
+    expect((await selectContext(db.q, 'checkout', '77'))?.value_cents).toBeNull();
+    expect(await selectContext(db.q, 'checkout', 'no-such-order')).toBeNull();
+  });
+
+  test('is still saved when its event id is already taken, without the id', async () => {
+    const eventId = 'booking-aaaaaaaa-1111-4222-8333-444455556666';
+    expect(await insertContext(db.q, contextRow({ ref: '5001', event_id: eventId }))).toBe(true);
+    // One form, sent twice, that led to two bookings.
+    expect(await insertContext(db.q, contextRow({ ref: '5002', event_id: eventId }))).toBe(true);
+    expect((await selectContext(db.q, 'booking', '5001'))?.event_id).toBe(eventId);
+    expect((await selectContext(db.q, 'booking', '5002'))?.event_id).toBeNull();
+    expect((await selectContext(db.q, 'booking', '5002'))?.channel).toBe('Instagram ad');
+  });
+
+  test('takes text that looks like SQL or JSON as plain text', async () => {
+    const odd = `x'); drop table tracking_context; -- {"a":1}`;
+    const touches: Touch[] = [{ utm_campaign: odd, landing: '/"quoted"', at: '2026-06-01T15:00:00.000Z' }];
+    expect(await insertContext(db.q, contextRow({ ref: '6001', utm_campaign: odd, channel: odd, touches, click_ids: { gclid: odd } }))).toBe(true);
+    const saved = await selectContext(db.q, 'booking', '6001');
+    expect(saved).toMatchObject({ utm_campaign: odd, channel: odd, touches, click_ids: { gclid: odd } });
+  });
+});
+
+// ── Nightly clean-up ────────────────────────────────────────────────────────
+
+/** Move a saved origin's creation into the past. */
+async function ageContext(ref: string, days: number): Promise<void> {
+  await db.q`update tracking_context set created_at = now() - (${days}::int * interval '1 day') where ref = ${ref}`;
+}
+
+test.describe('the nightly clean-up', () => {
+  test('takes every id out of saved origins past 100 days, and nothing else', async () => {
+    expect(RETENTION.contextIdsDays).toBe(100);
+
+    // An arrival carrying every click id the site knows, next to what must stay.
+    const everyId: Touch = { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', landing: '/sale-booking', at: '2026-06-01T15:00:00.000Z' };
+    for (const key of CLICK_ID_KEYS) everyId[key] = `id-of-${key}`;
+    const plainVisit: Touch = { referrer: 'https://www.google.com/', landing: '/', at: '2026-06-03T15:00:00.000Z' };
+    const ownEmail: Touch = { utm_source: 'busby', utm_medium: 'email', landing: '/appointment', at: '2026-06-04T15:00:00.000Z', owned: true, fbclid: 'IwAR-later' };
+    const touches = [everyId, plainVisit, ownEmail];
+    const clickIds = Object.fromEntries(CLICK_ID_KEYS.map((k) => [k, `id-of-${k}`]));
+
+    await insertContext(db.q, contextRow({ ref: 'old', touches, click_ids: clickIds }));
+    await insertContext(db.q, contextRow({ ref: 'new', touches, click_ids: clickIds }));
+    await insertContext(db.q, contextRow({ ref: 'old-touches-only', touches, click_ids: {}, ga_client_id: null, ga_session_id: null, fbp: null, fbc: null }));
+    await insertContext(db.q, contextRow({ ref: 'old-fbp-only', touches: [plainVisit], click_ids: {}, ga_client_id: null, ga_session_id: null, fbc: null }));
+    await insertContext(db.q, contextRow({ ref: 'old-clean', touches: [plainVisit], click_ids: {}, ga_client_id: null, ga_session_id: null, fbp: null, fbc: null }));
+    await insertContext(db.q, contextRow({ ref: 'ancient', touches, click_ids: clickIds }));
+    await ageContext('old', 101);
+    await ageContext('new', 99);
+    await ageContext('old-touches-only', 150);
+    await ageContext('old-fbp-only', 364);
+    await ageContext('old-clean', 200);
+    // Past the look-back: a row this old was cleaned on an earlier night, so it is not read again.
+    await ageContext('ancient', RETENTION.contextIdsDays + CONTEXT_SWEEP_DAYS + 5);
+
+    const untouched = await selectContext(db.q, 'booking', 'new');
+    const ancient = await selectContext(db.q, 'booking', 'ancient');
+    const cleanBefore = await selectContext(db.q, 'booking', 'old-clean');
+
+    // Three rows held something. The already-clean one is not rewritten.
+    expect(await blankOldContextIds(db.q)).toBe(3);
+
+    const old = await selectContext(db.q, 'booking', 'old');
+    expect(old).toMatchObject({ ga_client_id: null, ga_session_id: null, fbp: null, fbc: null, click_ids: {} });
+    // The arrivals keep their order and everything a report needs. Only the click ids are gone.
+    expect(old?.touches).toEqual([
+      { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', landing: '/sale-booking', at: '2026-06-01T15:00:00.000Z' },
+      plainVisit,
+      { utm_source: 'busby', utm_medium: 'email', landing: '/appointment', at: '2026-06-04T15:00:00.000Z', owned: true },
+    ]);
+    for (const key of CLICK_ID_KEYS) expect(JSON.stringify(old), key).not.toContain(`id-of-${key}`);
+    // What the reports add up by is still there.
+    expect(old).toMatchObject({ channel_group: 'Paid Social', channel: 'Instagram ad', utm_campaign: 'sale', campaign_id: '120212345', landing: '/sale-booking', device: 'phone', region: 'US-IL', value_cents: 15000 });
+
+    expect((await selectContext(db.q, 'booking', 'old-touches-only'))?.touches).toEqual(old?.touches);
+    expect((await selectContext(db.q, 'booking', 'old-fbp-only'))?.fbp).toBeNull();
+    expect(await selectContext(db.q, 'booking', 'old-clean')).toEqual(cleanBefore);
+    // A row under 100 days old keeps everything.
+    expect(await selectContext(db.q, 'booking', 'new')).toEqual(untouched);
+    expect(untouched?.click_ids).toEqual(clickIds);
+    expect(untouched?.touches).toEqual(touches);
+    expect(await selectContext(db.q, 'booking', 'ancient')).toEqual(ancient);
+
+    // Done is done: the next night finds nothing to change.
+    expect(await blankOldContextIds(db.q)).toBe(0);
+    // A wider look-back, as after a long outage, reaches the row the nightly one leaves alone.
+    expect(await blankOldContextIds(db.q, { sweepDays: 1000 })).toBe(1);
+    expect((await selectContext(db.q, 'booking', 'ancient'))?.click_ids).toEqual({});
+  });
+
+  test('copes with an arrivals list that is not a list', async () => {
+    await insertContext(db.q, contextRow({ ref: 'odd-touches', click_ids: {}, ga_client_id: null, ga_session_id: null, fbp: null, fbc: null, touches: [] }));
+    await insertContext(db.q, contextRow({ ref: 'odd-items', click_ids: {}, ga_client_id: null, ga_session_id: null, fbp: null, fbc: null, touches: [] }));
+    // Never written by the site. Put in by hand to see the statement does not fail on it.
+    await db.exec(`update tracking_context set touches = '{"gclid":"x"}'::jsonb where ref = 'odd-touches'`);
+    await db.exec(`update tracking_context set touches = '["gclid", 7, null, {"gclid":"x","landing":"/"}]'::jsonb where ref = 'odd-items'`);
+    await ageContext('odd-touches', 120);
+    await ageContext('odd-items', 120);
+
+    expect(await blankOldContextIds(db.q)).toBe(2);
+    expect((await selectContext(db.q, 'booking', 'odd-touches'))?.touches).toEqual([]);
+    expect((await selectContext(db.q, 'booking', 'odd-items'))?.touches).toEqual(['gclid', 7, null, { landing: '/' }]);
+    expect(await blankOldContextIds(db.q)).toBe(0);
+  });
+
+  test('clears the log of sends past 90 days and keeps the rest', async () => {
+    expect(RETENTION.sendsDays).toBe(90);
+    const old: SendRef = { platform: 'ga4', event: 'purchase', ref: 'BB-old' };
+    const oldSkip: SendRef = { platform: 'meta', event: 'Purchase', ref: 'BB-old' };
+    const recent: SendRef = { platform: 'ga4', event: 'purchase', ref: 'BB-recent' };
+    await claimSend(db.q, old);
+    await finishSend(db.q, old, { state: 'ok', status: 204 });
+    await insertSkip(db.q, oldSkip, 'opted_out');
+    await claimSend(db.q, recent);
+    await finishSend(db.q, recent, { state: 'ok', status: 204 });
+    await ageSend(old, '91 days');
+    await ageSend(oldSkip, '91 days');
+    await ageSend(recent, '89 days');
+    const others = (await db.q`select 1 from tracking_sends`).length - 2;
+
+    expect(await deleteOldSends(db.q)).toBe(2);
+    expect(await sendLine(old)).toBeUndefined();
+    expect(await sendLine(oldSkip)).toBeUndefined();
+    expect(await sendLine(recent)).toMatchObject({ state: 'ok' });
+    expect(await db.q`select 1 from tracking_sends`).toHaveLength(others);
+    expect(await deleteOldSends(db.q)).toBe(0);
+  });
+
+  test('drops the counters of finished rate-limit windows only', async () => {
+    await db.q`
+      insert into rate_limits (bucket, count, expires_at) values
+        ('reserve:203.0.113.9:1', 3, now() - interval '1 minute'),
+        ('track:203.0.113.9:1', 40, now() - interval '3 days'),
+        ('reserve:203.0.113.9:2', 1, now() + interval '9 minutes')
+    `;
+    expect(await deleteExpiredRateLimits(db.q)).toBe(2);
+    expect(await db.q`select bucket, count from rate_limits`).toEqual([{ bucket: 'reserve:203.0.113.9:2', count: 1 }]);
+    expect(await deleteExpiredRateLimits(db.q)).toBe(0);
+  });
+
+  test('takes the old "[gclid: ...]" tag out of booking notes past 100 days', async () => {
+    expect(RETENTION.notesClickIdDays).toBe(100);
+    const book = async (name: string, notes: string | null, days: number) => {
+      const [row] = await db.q<{ id: string }>`
+        insert into reservations (name, email, notes, location, created_at)
+        values (${name}, 'pat@example.com', ${notes}, 'elmhurst', now() - (${days}::int * interval '1 day'))
+        returning id
+      `;
+      return row.id;
+    };
+    const notesOf = async (id: string) =>
+      (await db.q<{ notes: string | null }>`select notes from reservations where id = ${id}`)[0].notes;
+
+    // The shapes app/api/reserve wrote: the visitor's notes, the tag, then where they came from.
+    const full = await book('Full', 'Side sleeper, firm please.\n\n[gclid: Cj0KCQiA-abc_123.x]\n\n[came from: Google ad (campaign "sale")]', 101);
+    const tagOnly = await book('Tag only', '[gclid: EAIaIQobChMI]', 400);
+    const tagLast = await book('Tag last', 'Call first\n\n[gclid: abc]', 150);
+    const twice = await book('Twice', '[gclid: one] and [gclid: two]\n\n[came from: Google ad]', 150);
+    const recent = await book('Recent', 'Firm please.\n\n[gclid: Cj0recent]', 99);
+    const noTag = await book('No tag', 'Bringing my partner. [came from: Yelp]', 300);
+    const empty = await book('Empty', null, 300);
+
+    expect(await scrubNotesClickIds(db.q)).toBe(4);
+    expect(await notesOf(full)).toBe('Side sleeper, firm please.\n\n[came from: Google ad (campaign "sale")]');
+    expect(await notesOf(tagOnly)).toBeNull();
+    expect(await notesOf(tagLast)).toBe('Call first');
+    expect(await notesOf(twice)).toBe('and\n\n[came from: Google ad]');
+    // Under 100 days old, or nothing to remove: left exactly as it was.
+    expect(await notesOf(recent)).toBe('Firm please.\n\n[gclid: Cj0recent]');
+    expect(await notesOf(noTag)).toBe('Bringing my partner. [came from: Yelp]');
+    expect(await notesOf(empty)).toBeNull();
+
+    expect(await scrubNotesClickIds(db.q)).toBe(0);
+  });
+});
