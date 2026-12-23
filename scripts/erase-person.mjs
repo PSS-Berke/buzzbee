@@ -4,6 +4,8 @@
 //   - where each of those came from (ad click ids, Google and Meta browser ids)
 //   - what was recorded about their showroom visits (showed, bought, amount)
 //   - the lines about them in the log of what was sent to Google and Meta
+//   - the Google click id that bookings made before this release carry in
+//     their notes (the rest of the notes stays)
 //
 // It does NOT delete the bookings, signups or orders themselves, and it cannot
 // reach what Stripe holds. It says so at the end.
@@ -18,16 +20,27 @@
 //
 // Safe to run twice: the second run finds nothing left to remove.
 
-import { createInterface } from 'node:readline/promises';
+import { createInterface } from 'node:readline';
 import { neon } from '@neondatabase/serverless';
 import { eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
 
-const args = process.argv.slice(2);
-const dryRun = args.includes('--dry-run');
-const email = args.find((a) => !a.startsWith('--'));
+const USAGE = 'Usage: node --env-file=.env.local scripts/erase-person.mjs <email> [--dry-run]';
 
-if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-  console.error('Usage: node --env-file=.env.local scripts/erase-person.mjs <email> [--dry-run]');
+const args = process.argv.slice(2);
+const flags = args.filter((a) => a.startsWith('-'));
+const addresses = args.filter((a) => !a.startsWith('-'));
+const dryRun = flags.includes('--dry-run');
+
+// A flag this script does not know stops it here. Ignoring one would turn a
+// mistyped "--dryrun" into the real thing.
+const unknown = flags.filter((f) => f !== '--dry-run');
+if (unknown.length) {
+  console.error(`Not understood: ${unknown.join(' ')}`);
+  console.error(USAGE);
+  process.exit(1);
+}
+if (addresses.length !== 1 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(addresses[0])) {
+  console.error(USAGE);
   process.exit(1);
 }
 if (!process.env.DATABASE_URL) {
@@ -37,8 +50,8 @@ if (!process.env.DATABASE_URL) {
 
 const sql = neon(process.env.DATABASE_URL);
 
-const found = await findPerson(sql, email);
-const { reservations, subscribes, orders, contexts, outcomes, sends } = found;
+const found = await findPerson(sql, addresses[0]);
+const { reservations, subscribes, orders, contexts, outcomes, sends, noteRefs } = found;
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -56,13 +69,18 @@ console.log('\nTracking kept next to them, which this script removes:');
 console.log(`  ${plural(contexts.length, 'saved origin')} (ad click ids, Google and Meta browser ids)`);
 console.log(`  ${plural(outcomes.length, 'showroom outcome')} (showed, bought, amount)`);
 console.log(`  ${plural(sends.length, 'line')} in the log of sends to Google and Meta`);
+console.log(`  ${plural(noteRefs.length, 'Google click id')} written in booking notes (the rest of the notes stays)`);
+if (reservations.length) {
+  // Said before the question, not only after: the marker is a change too.
+  console.log('\nEach booking is also left marked "do not report", so a later showroom sale is never sent to Google or Meta.');
+}
 
 if (reservations.length + subscribes.length + orders.length === 0) {
   console.log('\nNothing is held under that address. Check the spelling.');
   process.exit(0);
 }
 
-if (contexts.length + outcomes.length + sends.length + found.unmarked.length === 0) {
+if (contexts.length + outcomes.length + sends.length + noteRefs.length + found.unmarked.length === 0) {
   console.log('\nNothing left to remove: this tracking was erased before.');
   process.exit(0);
 }
@@ -72,9 +90,29 @@ if (dryRun) {
   process.exit(0);
 }
 
-const prompt = createInterface({ input: process.stdin, output: process.stdout });
-const answer = (await prompt.question('\nDelete this tracking now? This cannot be undone. y/N ')).trim().toLowerCase();
-prompt.close();
+/**
+ * Ask one question and wait for a line. If the input ends with no line typed
+ * (run from another program, or the window closed), the answer is empty, which
+ * below means "no".
+ */
+function ask(question) {
+  return new Promise((resolve) => {
+    const prompt = createInterface({ input: process.stdin, output: process.stdout });
+    let answered = false;
+    prompt.on('close', () => {
+      // Finish the unanswered question's line, so what is printed next starts on its own.
+      if (!answered) console.log('');
+      resolve('');
+    });
+    prompt.question(question, (line) => {
+      answered = true;
+      resolve(line);
+      prompt.close();
+    });
+  });
+}
+
+const answer = (await ask('\nDelete this tracking now? This cannot be undone. y/N ')).trim().toLowerCase();
 if (answer !== 'y' && answer !== 'yes') {
   console.log('Nothing was deleted.');
   process.exit(0);
@@ -84,6 +122,7 @@ const gone = await eraseTracking(sql, found);
 console.log(`\n→ ${plural(gone.contexts, 'saved origin')} deleted`);
 console.log(`→ ${plural(gone.outcomes, 'showroom outcome')} deleted`);
 console.log(`→ ${plural(gone.sends, 'line')} deleted from the log of sends`);
+console.log(`→ ${plural(gone.notes, 'Google click id')} removed from booking notes`);
 if (gone.markers) {
   console.log(
     `→ ${plural(gone.markers, 'booking')} marked "do not report", so a later showroom sale is never sent to Google or Meta`

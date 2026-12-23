@@ -172,7 +172,8 @@ const sections = [
           <Item>
             Shopping steps. When you view a product, add it to your cart or
             start checkout, Meta receives the product and its price, your IP
-            address, your browser type and Meta&apos;s cookie ids. If you typed
+            address, your browser type, Meta&apos;s cookie ids and the id of
+            the Meta ad click that brought you, if there was one. If you typed
             your email address on our checkout page, the checkout record
             includes it in hashed form.
           </Item>
@@ -180,11 +181,11 @@ const sections = [
             An order. When you pay, Google Analytics receives the order number,
             the products and the amounts, under the Google Analytics id from
             your browser&apos;s cookie when there is one. Meta receives the
-            same, with your IP
-            address, browser type and cookie ids as they were at checkout, and
-            your name, email address, phone number, city, state, ZIP code and
-            country in hashed form. If the order is refunded, Google Analytics
-            is told so.
+            same, with your IP address, browser type and cookie ids as they
+            were at checkout, the id of the Meta ad click that brought you if
+            there was one, and your name, email address, phone number, city,
+            state, ZIP code and country in hashed form. If the order is
+            refunded, Google Analytics is told so.
           </Item>
           <Item>
             An email signup. Meta may receive the fact that you signed up and
@@ -192,15 +193,15 @@ const sections = [
             booking and your email address in hashed form.
           </Item>
           <Item>
-            A purchase in our showroom after a booking. Meta may receive the
-            amount and date of the sale with your name, email address and phone
-            number in hashed form and the Meta cookie ids saved with your
-            booking. Google Analytics may receive the fact that you visited and
-            that you bought, with the amount, under the Google Analytics id
-            saved with your booking. The sale may also be given to Google Ads
-            in a file that holds the ad click id saved with your booking, the
-            amount and date, and your email address and phone number in hashed
-            form.
+            A showroom visit or purchase after a booking. Google Analytics may
+            receive the fact that you visited and, if you bought, that you
+            bought and the amount, under the Google Analytics id saved with
+            your booking. If you bought, Meta may receive the amount and date
+            of the sale with your name, email address and phone number in
+            hashed form and the Meta cookie ids and Meta ad click id saved with
+            your booking. The sale may also be given to Google Ads in a file
+            that holds the ad click id saved with your booking, the amount and
+            date, and your email address and phone number in hashed form.
           </Item>
         </ul>
         <p className="text-gray-600 mb-4">
@@ -268,6 +269,13 @@ const sections = [
         <p className="text-gray-600 mb-3">
           In your browser, while one of these applies:
         </p>
+        {/* The second and third lines hold only while EVERY opted-out page
+            load clears the stored ad click ids and the Google and Meta
+            cookies: under Global Privacy Control and a European time zone
+            too, not only at the moment the switch is pressed. The check is
+            "an opted-out page load cleans up after earlier visits" in
+            tests/tracking-policy.spec.ts. If the site stops doing that,
+            these two lines must change with it. */}
         <ul className="space-y-2 mb-4">
           <Item>
             Google Analytics, Google Ads and the Meta Pixel do not load.

@@ -332,8 +332,15 @@ export const OWNER_CHECKLIST: readonly ChecklistGroup[] = [
         check: 'Key events: generate_lead, purchase, sign_up, qualify_lead, close_convert_lead',
         where: 'Admin › Data display › Key events',
       },
+      // Every word the site's events carry besides Google's own (lib/events.ts,
+      // and `sent_from` on what the server sends). Google keeps a word it has
+      // not been told about out of its reports. Two lines so each stays short.
       {
-        check: 'Custom dimensions: booking_page, booking_type, lead_source, offer, placement, cta, method, target, network, video_id, sent_from',
+        check: 'Custom dimensions: booking_page, booking_type, lead_source, offer, error_code, step_number, sent_from',
+        where: 'Admin › Data display › Custom definitions',
+      },
+      {
+        check: 'More custom dimensions: placement, cta, method, target, network, video_id',
         where: 'Admin › Data display › Custom definitions',
       },
       {

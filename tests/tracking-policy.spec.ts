@@ -1,3 +1,6 @@
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import AxeBuilder from '@axe-core/playwright';
 import type { Page } from '@playwright/test';
 import {
@@ -42,16 +45,26 @@ import {
   trackingAlertEmail,
 } from '../lib/health-shapes';
 import type { TrackingContextInput } from '../lib/marketing-db';
-import { claimSend, finishSend, insertContext, insertSkip, type SendRef } from '../lib/marketing-queries';
 import {
+  claimSend,
+  finishSend,
+  insertContext,
+  insertSkip,
+  scrubNotesClickIds,
+  type SendRef,
+} from '../lib/marketing-queries';
+import {
+  CLICK_ID_KEYS,
   COOKIES,
+  GA_MEASUREMENT_ID,
   INTERNAL_MAX_AGE_SEC,
   MAX_PATH_TOUCHES,
   OPT_OUT_MAX_AGE_SEC,
   RETENTION,
+  STORAGE,
   TOUCH_MAX_AGE_DAYS,
 } from '../lib/tracking-config';
-import { ADMIN, expect, hydrated, test } from './helpers';
+import { ADMIN, LIVE, expect, hydrated, test, withGpc } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
 
 /**
@@ -121,10 +134,28 @@ test.describe('the privacy policy', () => {
       await expect(ads, company).toContainText(company);
     }
     // What is sent, and that contact details are hashed first.
-    for (const part of ['A booking.', 'Shopping steps.', 'An order.', 'An email signup.', 'A purchase in our showroom after a booking.']) {
+    for (const part of ['A booking.', 'Shopping steps.', 'An order.', 'An email signup.', 'A showroom visit or purchase after a booking.']) {
       await expect(ads, part).toContainText(part);
     }
     await expect(ads).toContainText('Hashed means the detail is scrambled before it leaves our website.');
+  });
+
+  test('says where the Meta ad click id goes, and that a visit without a purchase is reported too', async ({ page }) => {
+    await page.goto('/privacy-policy');
+    const sent = page.locator('#advertising-partners').getByRole('listitem');
+
+    // The server sends Meta the click id our own code stored whenever Meta's
+    // cookie is missing: with a booking, with each shopping step and with an order.
+    // (Matched from the start of the line: the showroom item ends in "after a booking.")
+    await expect(sent.filter({ hasText: /^\s*A booking\./ })).toContainText('the id of the Meta ad click that brought you if there was one');
+    await expect(sent.filter({ hasText: /^\s*Shopping steps\./ })).toContainText('the id of the Meta ad click that brought you, if there was one');
+    await expect(sent.filter({ hasText: /^\s*An order\./ })).toContainText('the id of the Meta ad click that brought you if there was one');
+
+    // Showing up is reported to Google Analytics whether or not anything was bought.
+    const showroom = sent.filter({ hasText: /^\s*A showroom visit or purchase after a booking\./ });
+    await expect(showroom).toContainText('the fact that you visited and, if you bought, that you bought and the amount');
+    await expect(showroom).toContainText('If you bought, Meta may receive the amount and date of the sale');
+    await expect(showroom).toContainText('the Meta cookie ids and Meta ad click id saved with your booking');
   });
 
   test('says what opting out does, and links to the switch', async ({ page }) => {
@@ -165,6 +196,75 @@ test.describe('the privacy policy', () => {
     expect(text).toContain('Sleep6, LLC does not sell, rent or trade your personal information to third parties.');
     expect(text).toContain('prior to the change becoming effective');
   });
+
+  // The policy says, of a browser that has opted out: "No new ad click id is
+  // stored, and the ones stored before are deleted" and "The Google and Meta
+  // cookies set on earlier visits are deleted the next time a page loads". Both
+  // are promises about every opted-out page load, whichever of the three ways
+  // the browser opted out. This is their check.
+  //
+  // WAITING, on purpose: the clean-up is being added to the shared tracking code
+  // (lib/head-snippet.ts, lib/attribution.ts) on another branch, and is not in
+  // this one. When the branches are merged, change `test.fixme` to `test`. If the
+  // clean-up never ships, change those two lines of app/privacy-policy/page.tsx
+  // to what the site does instead, and delete this.
+  for (const way of ['the switch', 'Global Privacy Control', 'a European time zone'] as const) {
+    test.fixme(`an opted-out page load cleans up after earlier visits: ${way}`, async ({ browser }) => {
+      const context = await browser.newContext({ timezoneId: way === 'a European time zone' ? 'Europe/Paris' : 'America/Chicago' });
+      try {
+        if (way === 'Global Privacy Control') await withGpc(context);
+        if (way === 'the switch') await context.addCookies([{ name: COOKIES.optOut, value: '1', url: LIVE }]);
+
+        // What Google's and Meta's tags left behind on an earlier visit, on the domain they set them on.
+        const left = ['_ga', `_ga_${GA_MEASUREMENT_ID.replace(/^G-/, '')}`, '_gcl_au', '_gcl_aw', '_fbp', '_fbc'];
+        await context.addCookies(left.map((name) => ({ name, value: 'earlier.visit.1', domain: '.mybusby.com', path: '/' })));
+        // And an arrival from an ad, stored before the visitor opted out. Put
+        // there once: a reload must not bring it back.
+        await context.addInitScript(
+          ({ keys, clickIdKeys }) => {
+            if (sessionStorage.getItem('seeded')) return;
+            sessionStorage.setItem('seeded', '1');
+            const touch: Record<string, string> = {
+              utm_source: 'google',
+              utm_medium: 'cpc',
+              landing: '/terms',
+              at: new Date(Date.now() - 86_400_000).toISOString(),
+            };
+            for (const key of clickIdKeys) touch[key] = `${key}-earlier`;
+            localStorage.setItem(keys.firstTouch, JSON.stringify(touch));
+            localStorage.setItem(keys.lastTouch, JSON.stringify(touch));
+            localStorage.setItem(keys.touches, JSON.stringify([touch]));
+          },
+          { keys: STORAGE, clickIdKeys: [...CLICK_ID_KEYS] }
+        );
+
+        const page = await context.newPage();
+        const stillThere = async () => ({
+          cookies: (await context.cookies(LIVE)).map((c) => c.name).filter((name) => left.includes(name)),
+          clickIds: await page.evaluate(
+            ({ keys, clickIdKeys }) => {
+              const stored = [keys.firstTouch, keys.lastTouch, keys.touches].flatMap((key) => {
+                const value: unknown = JSON.parse(localStorage.getItem(key) ?? 'null');
+                return Array.isArray(value) ? value : value ? [value] : [];
+              });
+              return clickIdKeys.filter((id) => stored.some((touch) => touch && typeof touch === 'object' && id in touch));
+            },
+            { keys: STORAGE, clickIdKeys: [...CLICK_ID_KEYS] }
+          ),
+        });
+
+        await page.goto(LIVE + '/terms');
+        await hydrated(page);
+        await expect.poll(stillThere).toEqual({ cookies: [], clickIds: [] });
+        // And they stay gone on the next page.
+        await page.goto(LIVE + '/privacy-policy');
+        await hydrated(page);
+        await expect.poll(stillThere).toEqual({ cookies: [], clickIds: [] });
+      } finally {
+        await context.close();
+      }
+    });
+  }
 });
 
 // ── Links in our emails ─────────────────────────────────────────────────────
@@ -798,6 +898,21 @@ test.describe('tracking health: the page’s own sums', () => {
       }
     }
   });
+
+  test('the checklist names every word of ours that Google Analytics must be told about', () => {
+    // Each parameter the site's events carry besides Google's own: the ones in
+    // lib/events.ts, `lead_source` on a booking and `sent_from` on what the
+    // server sends. One that is not registered never shows up in a report.
+    const ours = [
+      'booking_page', 'booking_type', 'lead_source', 'offer', 'error_code', 'step_number', 'sent_from',
+      'placement', 'cta', 'method', 'target', 'network', 'video_id',
+    ];
+    const lines = OWNER_CHECKLIST.find((g) => g.account === 'Google Analytics')!
+      .items.filter((item) => /custom dimensions/i.test(item.check))
+      .map((item) => item.check);
+    const listed = lines.flatMap((line) => line.slice(line.indexOf(':') + 1).split(',').map((word) => word.trim()));
+    expect([...listed].sort()).toEqual([...ours].sort());
+  });
 });
 
 // ── Tracking health and the admin home, in a browser ────────────────────────
@@ -919,13 +1034,25 @@ test.describe('erasing one person’s tracking', () => {
     `;
   }
 
+  /** Write a booking's notes, as the booking form once did. */
+  async function note(id: string, notes: string | null): Promise<void> {
+    await db.q`update reservations set notes = ${notes} where id::text = ${id}`;
+  }
+
+  async function notesOf(id: string): Promise<string | null> {
+    return (await db.q<{ notes: string | null }>`select notes from reservations where id::text = ${id}`)[0].notes;
+  }
+
+  const eid = (n: number) => `booking-0b0c7d0e-1111-4222-8333-${String(n).padStart(12, '0')}`;
+
   test('finds everything under an address and removes only the tracking, only for that person', async () => {
     await clear();
-    const eid = (n: number) => `booking-0b0c7d0e-1111-4222-8333-${String(n).padStart(12, '0')}`;
 
     // Pat: two bookings (one bought in the showroom), one signup, one order with a refund.
     const first = await booking('pat@example.com', '20 days');
     const second = await booking('Pat@Example.com', '2 days');
+    // The first was made before this release, when the Google click id was written into the notes.
+    await note(first, 'firm please [gclid: Cj0OLDNOTE] [came from: Google ad]');
     const signup = (await db.q<{ id: string }>`insert into subscribes (email, source) values (${'pat@example.com'}, ${'sleep-guide-lp'}) returning id::text as id`)[0].id;
     await order('PAT@example.com', 'BB-261220-PAT001');
     await db.q`insert into web_order_refunds (stripe_refund_id, stripe_session_id, amount_cents, status, refunded_at) values (${'re_pat1'}, ${'cs_BB-261220-PAT001'}, 5000, 'succeeded', now())`;
@@ -947,6 +1074,7 @@ test.describe('erasing one person’s tracking', () => {
 
     // Sam: the same kinds of rows, which must all survive.
     const sams = await booking('sam@example.com', '5 days');
+    await note(sams, 'soft [gclid: Cj0SAM]');
     const samSignup = (await db.q<{ id: string }>`insert into subscribes (email, source) values (${'sam@example.com'}, ${'footer-newsletter'}) returning id::text as id`)[0].id;
     await order('sam@example.com', 'BB-261221-SAM001');
     await insertContext(db.q, contextRow({ ref: sams, event_id: eid(3), ga_client_id: '3.4' }));
@@ -958,7 +1086,14 @@ test.describe('erasing one person’s tracking', () => {
     await logged({ platform: 'meta', event: 'Lead', ref: `signup-${samSignup}` }, 'ok');
     await logged({ platform: 'meta', event: 'store_purchase', ref: sams }, 'ok');
 
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 13 });
+    // Lines that only look like Pat's: filed under the same bare number as one
+    // of Pat's bookings or signups, but for events that have nothing to do with
+    // a showroom visit or a signup. They are not Pat's, and must survive.
+    await logged({ platform: 'ga4', event: 'some_future_event', ref: second }, 'ok');
+    await logged({ platform: 'meta', event: 'Purchase', ref: first }, 'ok');
+    await logged({ platform: 'ga4', event: 'generate_lead', ref: `signup-${signup}` }, 'ok');
+
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 16 });
 
     // Found whatever the capitals or the spaces around the address.
     const found = await findPerson(db.q, '  PAT@example.COM ');
@@ -970,17 +1105,25 @@ test.describe('erasing one person’s tracking', () => {
     expect(found.contexts).toHaveLength(4);
     expect(found.outcomes).toEqual([{ reservation_id: first, outcome: 'sold' }]);
     expect(found.sends).toHaveLength(9);
+    expect(found.sends.map((s: { event: string }) => s.event)).not.toContain('some_future_event');
+    // Only the first booking has a click id in its notes.
+    expect(found.noteRefs).toEqual([first]);
     // Both bookings have a saved origin, which the marker will replace.
     expect(found.unmarked).toEqual([]);
 
     // Looking changes nothing (the script's --dry-run stops here).
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 13 });
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 16 });
+    expect(await notesOf(first)).toBe('firm please [gclid: Cj0OLDNOTE] [came from: Google ad]');
 
-    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 4, outcomes: 1, sends: 9, markers: 2 });
+    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 4, outcomes: 1, sends: 9, notes: 1, markers: 2 });
 
     // The bookings, the signup and the order are still there: both people's.
     // Pat's four saved origins are gone; each of Pat's two bookings has its empty marker.
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 4 });
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 7 });
+
+    // The click id is out of Pat's notes. What Pat wrote, and where the booking came from, stay.
+    expect(await notesOf(first)).toBe('firm please [came from: Google ad]');
+    expect(await notesOf(second)).toBeNull();
 
     const pats = await db.q<Record<string, unknown>>`
       select ref, opted_out, internal, event_id, ga_client_id, ga_session_id, fbp, fbc, click_ids, touches,
@@ -995,9 +1138,21 @@ test.describe('erasing one person’s tracking', () => {
       }))
     );
 
-    // Sam is untouched.
+    // Sam is untouched, notes and all.
     const samFound = await findPerson(db.q, 'sam@example.com');
-    expect([samFound.contexts.length, samFound.outcomes.length, samFound.sends.length]).toEqual([3, 1, 4]);
+    expect([samFound.contexts.length, samFound.outcomes.length, samFound.sends.length, samFound.noteRefs]).toEqual([3, 1, 4, [sams]]);
+    expect(await notesOf(sams)).toBe('soft [gclid: Cj0SAM]');
+
+    // So are the three lines that only looked like Pat's.
+    const lookalikes = await db.q<{ event: string; ref: string }>`
+      select event, ref from tracking_sends
+       where ref = any(${[first, second, `signup-${signup}`]}::text[]) order by event
+    `;
+    expect(lookalikes).toEqual([
+      { event: 'Purchase', ref: first },
+      { event: 'generate_lead', ref: `signup-${signup}` },
+      { event: 'some_future_event', ref: second },
+    ]);
 
     // From now on the health page counts Pat's bookings as opted out, and the alert expects nothing for them.
     expect(await recentBookingsWithoutSend(db.q, 24 * 30, ['meta'])).toEqual([{ platform: 'meta', bookings: 1, missing: 0 }]);
@@ -1005,40 +1160,223 @@ test.describe('erasing one person’s tracking', () => {
 
     // A second run finds nothing left to remove, and leaves the markers alone.
     const again = await findPerson(db.q, 'pat@example.com');
-    expect([again.reservations.length, again.contexts.length, again.outcomes.length, again.sends.length, again.unmarked.length]).toEqual([2, 0, 0, 0, 0]);
-    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 0, outcomes: 0, sends: 0, markers: 0 });
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 4 });
+    expect([again.reservations.length, again.contexts.length, again.outcomes.length, again.sends.length, again.noteRefs.length, again.unmarked.length]).toEqual([2, 0, 0, 0, 0, 0]);
+    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0 });
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 7 });
+  });
+
+  test('a run that stops half way is finished by the next one', async () => {
+    await clear();
+    const id = await booking('kim@example.com', '3 days');
+    await insertContext(db.q, contextRow({ ref: id, event_id: eid(7), ga_client_id: '7.7' }));
+    await logged({ platform: 'ga4', event: 'generate_lead', ref: eid(7) }, 'ok');
+    await logged({ platform: 'meta', event: 'Schedule', ref: eid(7) }, 'ok');
+    await db.q`insert into booking_outcomes (reservation_id, outcome) values (${id}::bigint, 'showed')`;
+
+    // The connection drops just as the saved origin is about to go.
+    const dropsAtOrigins: typeof db.q = (strings, ...values) =>
+      strings.join('?').includes('delete from tracking_context')
+        ? Promise.reject(new Error('connection lost'))
+        : db.q(strings, ...values);
+    const found = await findPerson(db.q, 'kim@example.com');
+    expect([found.contexts.length, found.sends.length, found.outcomes.length]).toEqual([1, 2, 1]);
+    await expect(eraseTracking(dropsAtOrigins, found)).rejects.toThrow('connection lost');
+
+    // The lines in the log of sends went first. They are filed under an id that
+    // only the saved origin holds, so they had to go while it was still there.
+    expect(await counts()).toMatchObject({ tracking_context: 1, tracking_sends: 0, booking_outcomes: 0 });
+
+    // The next run sees what is left and finishes the job.
+    const again = await findPerson(db.q, 'kim@example.com');
+    expect([again.contexts.length, again.sends.length, again.outcomes.length]).toEqual([1, 0, 0]);
+    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 1, outcomes: 0, sends: 0, notes: 0, markers: 1 });
+    const left = await db.q<{ opted_out: boolean; event_id: string | null; ga_client_id: string | null }>`
+      select opted_out, event_id, ga_client_id from tracking_context where kind = 'booking' and ref = ${id}
+    `;
+    expect(left).toEqual([{ opted_out: true, event_id: null, ga_client_id: null }]);
+  });
+
+  test('the click id in old booking notes goes the way the nightly clean-up takes it', async () => {
+    await clear();
+    const written = [
+      'firm please [gclid: Cj0_a-B.c] [came from: Google ad]',
+      '[gclid: Cj0]',
+      'two [gclid: one] of them [gclid: two]',
+      'no tag here [came from: Instagram]',
+      null,
+    ];
+    // The same notes on two people's bookings: one erased on request, one left for the nightly job.
+    const asked: string[] = [];
+    const nightly: string[] = [];
+    for (const notes of written) {
+      asked.push(await booking('ask@example.com'));
+      nightly.push(await booking('wait@example.com'));
+      await note(asked.at(-1)!, notes);
+      await note(nightly.at(-1)!, notes);
+    }
+
+    const found = await findPerson(db.q, 'ask@example.com');
+    expect(found.noteRefs).toEqual(asked.slice(0, 3));
+    expect((await eraseTracking(db.q, found)).notes).toBe(3);
+    const erased = await Promise.all(asked.map(notesOf));
+    expect(erased).toEqual(['firm please [came from: Google ad]', null, 'two of them', 'no tag here [came from: Instagram]', null]);
+    // The other person's notes were not touched by it.
+    expect(await Promise.all(nightly.map(notesOf))).toEqual(written);
+
+    // The nightly job, with its 100-day wait taken away, leaves the very same notes.
+    expect(await scrubNotesClickIds(db.q, 0)).toBe(3);
+    expect(await Promise.all(nightly.map(notesOf))).toEqual(erased);
   });
 
   test('a booking from before origins were saved still gets its marker', async () => {
     const old = await booking('lee@example.com', '300 days');
     const found = await findPerson(db.q, 'lee@example.com');
-    expect([found.contexts, found.outcomes, found.sends, found.unmarked]).toEqual([[], [], [], [old]]);
-    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, markers: 1 });
+    expect([found.contexts, found.outcomes, found.sends, found.noteRefs, found.unmarked]).toEqual([[], [], [], [], [old]]);
+    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 1 });
     expect((await findPerson(db.q, 'lee@example.com')).unmarked).toEqual([]);
     const marker = await db.q<{ opted_out: boolean }>`select opted_out from tracking_context where kind = 'booking' and ref = ${old}`;
     expect(marker).toEqual([{ opted_out: true }]);
   });
 
   test('an address nobody used finds nothing and removes nothing', async () => {
+    await booking('sam@example.com', '5 days');
     const before = await counts();
     const found = await findPerson(db.q, 'nobody@example.com');
-    expect([found.reservations, found.subscribes, found.orders, found.contexts, found.outcomes, found.sends, found.unmarked]).toEqual([[], [], [], [], [], [], []]);
-    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, markers: 0 });
+    expect([found.reservations, found.subscribes, found.orders, found.contexts, found.outcomes, found.sends, found.noteRefs, found.unmarked]).toEqual([[], [], [], [], [], [], [], []]);
+    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0 });
     expect(await counts()).toEqual(before);
     // An address is matched whole: a piece of one, or a pattern, matches nobody.
+    expect((await findPerson(db.q, 'sam@example.com')).reservations).toHaveLength(1);
     for (const partial of ['sam', '%@example.com', 'sam@example.com%', "sam@example.com' or '1'='1"]) {
       expect((await findPerson(db.q, partial)).reservations, partial).toEqual([]);
     }
   });
 
   test('a database from before the tracking tables still answers', async () => {
-    // Last in the file: it takes the marketing and shop tables away.
-    await db.exec('drop table tracking_context, booking_outcomes, tracking_sends, web_order_refunds, web_order_items, web_orders');
-    const found = await findPerson(db.q, 'sam@example.com');
-    expect(found.reservations).toHaveLength(1);
-    expect(found.subscribes).toHaveLength(1);
-    expect([found.orders, found.contexts, found.outcomes, found.sends]).toEqual([[], [], [], []]);
-    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, markers: 0 });
+    // Its own database, so taking tables away cannot spoil another test, and no
+    // other test has to run first.
+    const old = await makeTestDb();
+    try {
+      const [{ id }] = await old.q<{ id: string }>`
+        insert into reservations (name, email, location, notes)
+        values (${'Sam Example'}, ${'sam@example.com'}, ${'elmhurst'}, ${'soft [gclid: Cj0SAM]'})
+        returning id::text as id
+      `;
+      await old.q`insert into subscribes (email, source) values (${'sam@example.com'}, ${'footer-newsletter'})`;
+      await old.exec('drop table tracking_context, booking_outcomes, tracking_sends, web_order_refunds, web_order_items, web_orders');
+
+      const found = await findPerson(old.q, 'sam@example.com');
+      expect(found.reservations).toHaveLength(1);
+      expect(found.subscribes).toHaveLength(1);
+      expect([found.orders, found.contexts, found.outcomes, found.sends]).toEqual([[], [], [], []]);
+      // The one thing such a database can hold is the click id in the notes, and that still goes.
+      expect(found.noteRefs).toEqual([id]);
+      expect(await eraseTracking(old.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 1, markers: 0 });
+      expect(await old.q`select notes from reservations`).toEqual([{ notes: 'soft' }]);
+    } finally {
+      await old.close();
+    }
+  });
+});
+
+// ── The script itself, run the way an operator runs it ──────────────────────
+
+test.describe('scripts/erase-person.mjs at the keyboard', () => {
+  const SCRIPT = path.join(__dirname, '..', 'scripts', 'erase-person.mjs');
+  // Stands in for the live database: see the file. Without it the script is
+  // given no database at all, so nothing a test types can reach a real one.
+  const STAND_IN = pathToFileURL(path.join(__dirname, 'erase-person-db.mjs')).href;
+
+  /** Run the script, typing `typed` at it and then closing the input. */
+  function run(args: string[], opts: { typed?: string; database?: boolean } = {}) {
+    return new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, [...(opts.database ? ['--import', STAND_IN] : []), SCRIPT, ...args], {
+        env: { ...process.env, DATABASE_URL: opts.database ? 'postgresql://test@erase-person.invalid/busby' : '' },
+      });
+      let out = '';
+      let err = '';
+      child.stdout.on('data', (chunk) => (out += chunk));
+      child.stderr.on('data', (chunk) => (err += chunk));
+      child.on('error', reject);
+      child.on('close', (code) => resolve({ code, out, err }));
+      child.stdin.end(opts.typed ?? '');
+    });
+  }
+
+  // Each run with the stand-in starts a whole database first, which takes
+  // seconds on a busy machine. So: few runs, and room for them.
+  test.describe.configure({ timeout: 180_000 });
+
+  const QUESTION = 'Delete this tracking now? This cannot be undone. y/N';
+  const USAGE = 'Usage: node --env-file=.env.local scripts/erase-person.mjs <email> [--dry-run]';
+
+  test('a mistyped flag stops it before it looks at anything', async () => {
+    for (const flag of ['--dryrun', '--dry_run', '-n', '--yes']) {
+      const { code, out, err } = await run(['pat@example.com', flag], { typed: 'y\n' });
+      expect(code, flag).toBe(1);
+      expect(err, flag).toContain(`Not understood: ${flag}`);
+      expect(err, flag).toContain(USAGE);
+      expect(out, flag).toBe('');
+    }
+    // So do no address, two addresses and something that is not an address.
+    for (const args of [[], ['--dry-run'], ['pat@example.com', 'sam@example.com'], ['pat']]) {
+      const { code, err } = await run(args, { typed: 'y\n' });
+      expect([code, err.trim()], args.join(' ')).toEqual([1, USAGE]);
+    }
+    // A well-formed call gets past this check, and stops at the missing database.
+    const fine = await run(['pat@example.com', '--dry-run']);
+    expect([fine.code, fine.err.trim()]).toEqual([1, 'DATABASE_URL is not set. Did you pass --env-file=.env.local?']);
+  });
+
+  test('--dry-run shows what is held and asks nothing', async () => {
+    const { code, out, err } = await run(['PAT@example.com', '--dry-run'], { database: true, typed: 'y\n' });
+    expect(err).toBe('');
+    expect(code).toBe(0);
+    expect(out).toContain('Records for pat@example.com:');
+    expect(out).toContain('  2 bookings');
+    expect(out).toContain('  1 email signup');
+    expect(out).toContain('  1 web order');
+    expect(out).toContain('  4 saved origins (ad click ids, Google and Meta browser ids)');
+    expect(out).toContain('  1 showroom outcome (showed, bought, amount)');
+    // Seven lines are Pat's. The eighth in the log is filed under Pat's booking number but is some other event.
+    expect(out).toContain('  7 lines in the log of sends to Google and Meta');
+    expect(out).toContain('  1 Google click id written in booking notes (the rest of the notes stays)');
+    expect(out).not.toContain(QUESTION);
+    expect(out.trimEnd().endsWith('Dry run: nothing was deleted.')).toBe(true);
+  });
+
+  test('everything it will change is listed before the question, and no answer means no', async () => {
+    // The input closes with nothing typed: run from another program, or the window shut.
+    const { code, out, err } = await run(['pat@example.com'], { database: true });
+    expect(err).toBe('');
+    expect(code).toBe(0);
+    // The "do not report" marker is a change too, so it is said before the question.
+    const marker = out.indexOf('Each booking is also left marked "do not report"');
+    const question = out.indexOf(QUESTION);
+    expect(marker).toBeGreaterThan(-1);
+    expect(question).toBeGreaterThan(marker);
+    expect(out.trimEnd().endsWith('Nothing was deleted.')).toBe(true);
+    expect(out).not.toContain('→');
+
+    // Anything typed that is not a yes is a no as well.
+    const said = await run(['pat@example.com'], { database: true, typed: 'yy\n' });
+    expect([said.code, said.err, said.out.trimEnd().endsWith('Nothing was deleted.')]).toEqual([0, '', true]);
+    expect(said.out).not.toContain('→');
+  });
+
+  test('a yes removes it and says what was removed and what is left to do', async () => {
+    const { code, out, err } = await run(['pat@example.com'], { database: true, typed: 'Y\n' });
+    expect(err).toBe('');
+    expect(code).toBe(0);
+    const done = out.slice(out.indexOf(QUESTION));
+    expect(done).toContain('→ 4 saved origins deleted');
+    expect(done).toContain('→ 1 showroom outcome deleted');
+    expect(done).toContain('→ 7 lines deleted from the log of sends');
+    expect(done).toContain('→ 1 Google click id removed from booking notes');
+    expect(done).toContain('→ 2 bookings marked "do not report"');
+    expect(done).toContain('2 bookings, 1 email signup and 1 web order. They are the business records.');
+    expect(done).toContain('Stripe keeps its own copy of each order');
+    expect(done).toContain('BB-261220-PAT001  pi_BB-261220-PAT001');
+    expect(done).toContain('What was already sent to Google and Meta is not recalled by this script.');
   });
 });
