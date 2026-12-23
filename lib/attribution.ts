@@ -23,11 +23,21 @@
  * switch is pressed, and otherwise on the next page the opted-out browser opens
  * (`stripClickIds`, run by lib/privacy.ts `forgetAdIdentifiers`). The tags and
  * the referring site are still kept, so we still know which ad or link it was,
- * only not which click. Nothing the visitor typed is kept here.
+ * only not which click. In place of its ids an arrival keeps the names of the
+ * kinds it had (`click_kinds`, e.g. "fbclid"), never a value: an ad whose link
+ * carried nothing but a click id is then still known to be an ad
+ * (`withoutClickIds`). Nothing the visitor typed is kept here.
  */
 
 import { channelLabel, isDirect, isPaymentReferrer } from './channels';
-import { CLICK_ID_KEYS, MAX_PATH_TOUCHES, STORAGE, TOUCH_MAX_AGE_DAYS, UTM_VOCAB } from './tracking-config';
+import {
+  CLICK_ID_KEYS,
+  CLICK_KINDS_KEY,
+  MAX_PATH_TOUCHES,
+  STORAGE,
+  TOUCH_MAX_AGE_DAYS,
+  UTM_VOCAB,
+} from './tracking-config';
 
 export interface Touch {
   utm_source?: string;
@@ -55,6 +65,12 @@ export interface Touch {
   rdt_cid?: string;
   dclid?: string;
   srsltid?: string;
+  /**
+   * What is left once the click ids above are taken out: the names of the kinds
+   * this arrival had, e.g. "gclid fbclid". Never a value. It keeps an ad an ad
+   * (lib/tracking-config.ts `CLICK_KINDS_KEY`).
+   */
+  click_kinds?: string;
   // What Google adds next to its click ids.
   gad_source?: string;
   gad_campaignid?: string;
@@ -76,6 +92,14 @@ export interface Touch {
    * path, but it never replaces the ad that brought the visitor.
    */
   owned?: boolean;
+  /**
+   * The visitor's first visit, saved in front of the arrivals of a booking, an
+   * order or a signup only so the days from first visit can be counted
+   * (lib/request-shapes.ts `contextRowFrom`). It is there for its date and is
+   * never given credit (lib/attribution-models.ts). Only the server sets it:
+   * one sent by a browser is dropped.
+   */
+  date_only?: boolean;
 }
 
 export interface Attribution {
@@ -85,7 +109,7 @@ export interface Attribution {
   path?: Touch[];
 }
 
-type TouchTextKey = Exclude<keyof Touch, 'owned'>;
+type TouchTextKey = Exclude<keyof Touch, 'owned' | 'date_only'>;
 
 const FIRST_KEY = STORAGE.firstTouch;
 const LAST_KEY = STORAGE.lastTouch;
@@ -102,6 +126,9 @@ export { CLICK_ID_KEYS };
 CLICK_ID_KEYS satisfies readonly TouchTextKey[];
 
 const CLICK_IDS = new Set<string>(CLICK_ID_KEYS);
+
+// The field that names the kinds of click id an arrival had must be one too.
+CLICK_KINDS_KEY satisfies TouchTextKey;
 
 // What a page load records from its address. The first ten stay first so a
 // touch saved before the newer keys existed reads back exactly as it was.
@@ -177,6 +204,17 @@ function cleanClickId(value: unknown): string | undefined {
   return v && v.length <= MAX_CLICK_ID_LEN ? v : undefined;
 }
 
+/**
+ * A `click_kinds` value, cleaned: only names from the list of click ids, each
+ * once, in that list's order. Whatever else was in it is dropped, so this field
+ * can never carry a value of somebody's choosing, least of all a click id.
+ */
+function cleanClickKinds(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const named = new Set(value.slice(0, MAX_LEN).split(/\s+/));
+  return CLICK_ID_KEYS.filter((k) => named.has(k)).join(' ') || undefined;
+}
+
 /** Keep only known keys with short string values. Safe on untrusted input. */
 export function sanitizeTouch(raw: unknown): Touch | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
@@ -186,21 +224,66 @@ export function sanitizeTouch(raw: unknown): Touch | undefined {
     const v = CLICK_IDS.has(k) ? cleanClickId(src[k]) : clean(src[k]);
     if (v) out[k] = v;
   }
+  const kinds = cleanClickKinds(src[CLICK_KINDS_KEY]);
+  if (kinds) out[CLICK_KINDS_KEY] = kinds;
   if (!Object.keys(out).length) return undefined;
   if (src.owned === true) out.owned = true;
+  if (src.date_only === true) out.date_only = true;
   return out;
+}
+
+/**
+ * The arrival without its ad click ids. In their place it keeps the names of
+ * the kinds it had ("gclid fbclid"), added to any it already kept.
+ *
+ * A click id is the ad platform's own id for one click, so it can point at one
+ * person. Its name cannot: "fbclid" only says that Meta's kind of click id was
+ * there, which is the same for everyone who ever clicked a Meta ad. What is
+ * left therefore still says which campaign or site brought the visitor, as the
+ * privacy policy promises, and not which click. And it keeps an ad an ad: with
+ * the name gone too, an ad whose link carried nothing but a click id would
+ * read as a typed address from then on (lib/channels.ts reads the names
+ * exactly as it reads the ids).
+ *
+ * Everything that takes click ids out goes through here: an opted-out browser
+ * (below), the server for an opted-out visitor (lib/request-shapes.ts). The
+ * nightly clean-up does the same in SQL (lib/marketing-queries.ts
+ * `blankOldContextIds`), and tests/tracking-sql.spec.ts holds the two to the
+ * same answer.
+ */
+export function withoutClickIds(t: Touch): Touch {
+  const out = { ...t };
+  const had = new Set<string>((cleanClickKinds(t[CLICK_KINDS_KEY]) ?? '').split(' '));
+  for (const k of CLICK_ID_KEYS) {
+    if (out[k]) had.add(k);
+    delete out[k];
+  }
+  const kinds = CLICK_ID_KEYS.filter((k) => had.has(k)).join(' ');
+  if (kinds) out[CLICK_KINDS_KEY] = kinds;
+  else delete out[CLICK_KINDS_KEY];
+  return out;
+}
+
+/**
+ * An arrival as a browser may send it: cleaned, and without the mark that only
+ * the server sets on the first visit it saves for its date.
+ */
+function sentTouch(raw: unknown): Touch | undefined {
+  const touch = sanitizeTouch(raw);
+  if (touch) delete touch.date_only;
+  return touch;
 }
 
 export function sanitizeAttribution(raw: unknown): Attribution | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const src = raw as Record<string, unknown>;
-  const first = sanitizeTouch(src.first);
-  const last = sanitizeTouch(src.last);
+  const first = sentTouch(src.first);
+  const last = sentTouch(src.last);
   // The latest arrivals are the ones worth keeping when a list is too long.
   const path = Array.isArray(src.path)
     ? src.path
         .slice(-MAX_PATH_TOUCHES)
-        .map(sanitizeTouch)
+        .map(sentTouch)
         .filter((t): t is Touch => Boolean(t))
     : [];
   if (!first && !last && !path.length) return undefined;
@@ -317,12 +400,11 @@ function isRepeatLoad(): boolean {
 
 function recordArrival(): void {
   const now = Date.now();
-  const tags = readTags();
   // A visitor who has opted out (the page head worked that out, `window.__bb`):
-  // the ad platform's id for this one click is not kept. What is left still
-  // says which ad or link it was. Read from `window` here because lib/privacy.ts
-  // loads this file.
-  if (window.__bb?.optedOut) for (const k of CLICK_ID_KEYS) delete tags[k];
+  // the ad platform's id for this one click is not kept, only which kind of id
+  // it was. What is left still says which ad or link it was. Read from `window`
+  // here because lib/privacy.ts loads this file.
+  const tags = window.__bb?.optedOut ? withoutClickIds(readTags()) : readTags();
   const referrer = readReferrer();
   const tagged = Object.keys(tags).length > 0;
   // Our own emails and printed pieces. They show up in the path, but must not
@@ -412,8 +494,10 @@ let arrivalRecorded = false;
  * - never a reload or the back button
  * - a tagged link on our own pages only fills in a visit that had no source
  * - one of our own links (utm_source=busby) joins the path but never becomes "last"
- * - for a visitor who has opted out, the click id is left out, so an address
- *   with a click id and nothing else is not an arrival
+ * - for a visitor who has opted out, the click id is left out and only its
+ *   kind is kept ("gclid"). An address with a click id and nothing else is
+ *   still an arrival: an ad brought this visitor, and which platform's ad is
+ *   all that is remembered of it
  */
 export function captureArrival(): void {
   if (typeof window === 'undefined' || arrivalRecorded) return;
@@ -451,18 +535,13 @@ export function readAttribution(): Attribution {
   };
 }
 
-function withoutClickIds(t: Touch): Touch {
-  const out = { ...t };
-  for (const k of CLICK_ID_KEYS) delete out[k];
-  return out;
-}
-
 /**
  * Forget the ad click ids this browser has stored: a click id is what lets an
  * ad platform tie a later booking to one person's click. Run for an opted-out
  * visitor by lib/privacy.ts `forgetAdIdentifiers`, when the opt-out switch is
  * pressed and on every page load after that. While the opt-out stands,
- * `captureArrival` stores no new one.
+ * `captureArrival` stores no new one. Each arrival keeps the kinds of id it
+ * had (`withoutClickIds`), so it is still known to have been an ad.
  */
 export function stripClickIds(): void {
   if (typeof window === 'undefined') return;

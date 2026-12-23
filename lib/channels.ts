@@ -13,9 +13,13 @@ import { CLICK_ID_KEYS, PAYMENT_HOSTS, UTM_VOCAB } from './tracking-config';
  * Google's order, so our numbers can be laid next to Google's. Where we know
  * more than a tagged link says, we use it:
  * - an ad platform's click id proves an ad, whatever the tags say
+ * - so does the name of a click id that was taken out. An opted-out visitor's
+ *   arrivals, and our own records after 100 days, hold no click id, only which
+ *   kinds there were (`click_kinds`). Every rule here reads that name exactly
+ *   as it reads the id, so an arrival keeps its name, its bucket and its
+ *   credit when its ids go (`withItsClickIds` below)
  * - so do the two marks Google Ads adds to every ad's landing address
- *   (gad_source, gad_campaignid), which are all an opted-out browser keeps of
- *   an ad click
+ *   (gad_source, gad_campaignid)
  * - our own emails and printed pieces get a bucket of their own ("Own")
  * - QR codes, mailers, TV and the like are "Offline"
  * - a medium that names its channel outright (email, text message, social ad)
@@ -27,6 +31,10 @@ import { CLICK_ID_KEYS, PAYMENT_HOSTS, UTM_VOCAB } from './tracking-config';
  * And one of Google's rules is left out: a campaign with "shop" in its name is
  * not a shopping ad here. This business runs none, and the name alone would put
  * the same campaign in two buckets, with and without its click id.
+ *
+ * The name and the bucket are worked out side by side and must not contradict
+ * each other: the link builder shows both for every link it makes, and a
+ * report by bucket is read next to emails that carry the name.
  *
  * This file must not load lib/attribution.ts (that file loads this one). It
  * takes the type from there and every list from lib/tracking-config.ts.
@@ -223,8 +231,9 @@ function hostOf(url: string | undefined): string | undefined {
  * below is the order of trust: what we know for certain first, a guess from the
  * referring site last.
  */
-export function channelGroup(t?: Touch): ChannelGroup {
-  if (!t) return 'Direct';
+export function channelGroup(touch?: Touch): ChannelGroup {
+  if (!touch) return 'Direct';
+  const t = withItsClickIds(touch);
 
   // A link in our own email or on our own printed piece. First, because such a
   // touch never takes the credit (lib/attribution-models.ts), whatever else its
@@ -237,10 +246,11 @@ export function channelGroup(t?: Touch): ChannelGroup {
   const paid = PAID_MEDIUM_RE.test(medium) || medium === 'ads' || medium === 'ad';
   const display = DISPLAY_MEDIUMS.has(medium);
 
-  // 1. An ad platform's click id. Only an ad click carries one, so it outranks
+  // 1. An ad platform's click id (or what is left of one that was taken out,
+  //    see `withItsClickIds`). Only an ad click carries one, so it outranks
   //    any tag. Google's and Microsoft's are search ads unless the link itself
-  //    says shopping or banner. A Google ad known only by Google's marks (the
-  //    browser kept no click id) is read the same way.
+  //    says shopping or banner. A Google ad known only by Google's marks is
+  //    read the same way.
   if (t.gclid || t.gbraid || t.wbraid || t.msclkid || isGoogleAdByMark(t)) {
     if (display) return 'Display';
     if (SHOP_RE.test(medium)) return 'Paid Shopping';
@@ -333,13 +343,11 @@ function offlineName(medium: string): string | undefined {
 }
 
 /**
- * A plain name read off a link's tags, for the cases that used to show the raw
- * tags ("newsletter / email"): an AI assistant, an email, a text message, or
- * something off the internet.
+ * The plain name of a medium that names its channel outright: an email, a text
+ * message, an AI assistant, or something off the internet. These are the
+ * mediums `channelGroup` believes before the site a link names (its step 2).
  */
-function taggedName(source: string | undefined, medium: string | undefined): string | undefined {
-  const assistant = source ? AI_ASSISTANTS.get(source.replace(/^www\./, '')) : undefined;
-  if (assistant) return `${assistant} (AI assistant)`;
+function mediumName(medium: string | undefined): string | undefined {
   if (!medium) return undefined;
   if (EMAIL_VALUES.has(medium)) return 'Email';
   if (SMS_MEDIUMS.has(medium)) return 'Text message';
@@ -348,29 +356,62 @@ function taggedName(source: string | undefined, medium: string | undefined): str
 }
 
 /**
+ * A plain name read off a link's tags, for the cases that used to show the raw
+ * tags ("newsletter / email"): an AI assistant, an email, a text message, or
+ * something off the internet.
+ */
+function taggedName(source: string | undefined, medium: string | undefined): string | undefined {
+  const assistant = source ? AI_ASSISTANTS.get(source.replace(/^www\./, '')) : undefined;
+  if (assistant) return `${assistant} (AI assistant)`;
+  return mediumName(medium);
+}
+
+/**
  * Short label for a touch, e.g. "Instagram ad" or "Google search (not an ad)".
  *
  * These names are saved with every order and booking, so a touch that had a
  * name before must keep it: change one and the same source shows up as two rows
  * in every report. New names are only given where the old answer was the raw
- * tags, "Link on <site>", or nothing. The one exception is Gemini, which used
- * to read as a Google search because its address ends in google.com.
+ * tags, "Link on <site>", or nothing. There are two exceptions:
+ * - Gemini, which used to read as a Google search because its address ends in
+ *   google.com.
+ * - A link whose medium names its channel outright while its source names a
+ *   site. The bucket has always gone by the medium there ("facebook" with
+ *   "qr" is Offline, "instagram" with "email" is Email), and the name said
+ *   "Facebook (not an ad)" beside it. Now the medium names such a link too:
+ *   "QR code", "Email". Likewise a search engine tagged as a social ad
+ *   ("google" with "paid_social") is in Paid Social, so it is no longer called
+ *   a "Google ad"; it shows its tags as written, as every site without a rule
+ *   of its own does. Links tagged that way are rare, and a name that denies
+ *   its own bucket is worse than two rows for them.
  */
-export function channelLabel(t: Touch): string {
+export function channelLabel(touch: Touch): string {
+  const t = withItsClickIds(touch);
   const source = t.utm_source?.toLowerCase();
   const medium = t.utm_medium?.toLowerCase();
   const paid = medium ? PAID_MEDIUMS.has(medium) : false;
+  // "Social ad" in so many words. Never a search ad, whatever site it names.
+  const socialAd = medium ? SOCIAL_AD_MEDIUMS.has(medium) : false;
+  // A medium that names its channel outright, and the name it gives.
+  const byMedium = mediumName(medium);
   const ref = hostOf(t.referrer);
   const metaName = source ? META_SOURCES.get(source) : undefined;
 
-  if (t.gclid || t.gbraid || t.wbraid || (source === 'google' && paid) || isGoogleAdByMark(t)) return 'Google ad';
-  if (metaName) return paid || t.fbclid ? `${metaName} ad` : `${metaName} (not an ad)`;
-  if (t.fbclid) {
+  if (t.gclid || t.gbraid || t.wbraid || (source === 'google' && paid && !socialAd) || isGoogleAdByMark(t)) return 'Google ad';
+  if (metaName) {
+    // The medium before the site: an email is an email, wherever it says it is from.
+    if (byMedium) return byMedium;
+    return paid || socialAd || t.fbclid ? `${metaName} ad` : `${metaName} (not an ad)`;
+  }
+  // Facebook adds its id to every link shared there, an emailed one too. Next
+  // to a medium that names another channel it proves nothing, and the bucket
+  // goes by the medium, so the name does as well (further down).
+  if (t.fbclid && !byMedium) {
     if (ref?.includes('instagram')) return 'Instagram ad';
     if (ref?.includes('facebook') || ref === 'fb.me' || ref === 'm.facebook.com') return 'Facebook ad';
     return 'Facebook or Instagram ad';
   }
-  if (t.msclkid || ((source === 'bing' || source === 'microsoft') && paid)) return 'Microsoft (Bing) ad';
+  if (t.msclkid || ((source === 'bing' || source === 'microsoft') && paid && !socialAd)) return 'Microsoft (Bing) ad';
   // The other ad platforms, each known by the click id it adds to its ads' links.
   if (t.ttclid) return 'TikTok ad';
   if (t.twclid) return 'X ad';
@@ -411,24 +452,77 @@ export function isPaymentReferrer(host: string): boolean {
   return PAYMENT_HOSTS.some((p) => h === p || h.endsWith(`.${p}`));
 }
 
+/** One kind of ad click id, by the name its platform gives it ("gclid", "fbclid"). */
+export type ClickIdKey = (typeof CLICK_ID_KEYS)[number];
+
+const CLICK_ID_NAMES = new Set<string>(CLICK_ID_KEYS);
+
+function isClickIdKey(name: string): name is ClickIdKey {
+  return CLICK_ID_NAMES.has(name);
+}
+
+/**
+ * Put in the place of a click id that was taken out of an arrival. Only the
+ * rules in this file ever see it. It is never stored, shown or sent.
+ */
+const ID_TAKEN_OUT = 'taken-out';
+
+/**
+ * The arrival as every rule in this file reads it.
+ *
+ * An opted-out visitor's arrivals, and our own records after 100 days, hold no
+ * ad click id. What they keep is which kinds there were: `click_kinds`, the
+ * names only, e.g. "gclid fbclid" (lib/attribution.ts `withoutClickIds`). Here
+ * each of those names is given a stand-in value where its id used to be. A rule
+ * that asks "did this arrival carry a Meta click id?" then gets the answer it
+ * gave while the id was there, without one line of it knowing the difference.
+ * So the name, the bucket, "is it direct" and "does it stand back" of an
+ * arrival are the same before and after its ids are removed
+ * (tests/tracking-server-pure.spec.ts checks that over thousands of arrivals).
+ *
+ * An arrival with no such names is handed back as it is.
+ */
+function withItsClickIds(t: Touch): Touch {
+  const kinds = t.click_kinds;
+  if (!kinds || typeof kinds !== 'string') return t;
+  let seen: Touch | undefined;
+  for (const kind of kinds.split(' ')) {
+    if (isClickIdKey(kind) && !t[kind]) (seen ??= { ...t })[kind] = ID_TAKEN_OUT;
+  }
+  return seen ?? t;
+}
+
+/**
+ * Did this arrival come with this kind of ad click id? True while the id is
+ * there, and still true once it has been taken out and only its name is left.
+ * For code outside this file that sorts arrivals by ad platform.
+ */
+export function cameWithClickId(t: Touch | undefined, kind: ClickIdKey): boolean {
+  return Boolean(t && withItsClickIds(t)[kind]);
+}
+
 function hasClickId(t: Touch): boolean {
   return CLICK_ID_KEYS.some((k) => t[k]);
 }
 
 /**
  * A Google ad known only by the marks Google Ads adds to the landing address of
- * every ad (gad_source, gad_campaignid), with no click id beside them. That is
- * what an opted-out browser keeps of an ad click (lib/attribution.ts), so
- * without this the ad would be taken for a direct visit or an ordinary search.
- * Next to any click id, the click id decides as it always has.
+ * every ad (gad_source, gad_campaignid), with no click id beside them and no
+ * word of one having been there. Without this such an ad would be taken for a
+ * direct visit or an ordinary search. Next to any click id, the click id
+ * decides as it always has.
  */
 function isGoogleAdByMark(t: Touch): boolean {
   return Boolean(t.gad_source || t.gad_campaignid) && !hasClickId(t);
 }
 
-/** A visit that came from nowhere we can name: no ad tag, no click id, no mark of a Google ad, no referring site. */
-export function isDirect(t: Touch | undefined): boolean {
-  if (!t) return true;
+/**
+ * A visit that came from nowhere we can name: no ad tag, no click id (nor the
+ * name of one that was taken out), no mark of a Google ad, no referring site.
+ */
+export function isDirect(touch: Touch | undefined): boolean {
+  if (!touch) return true;
+  const t = withItsClickIds(touch);
   if (t.utm_source || t.utm_medium || t.referrer) return false;
   // Any click id means an ad brought this visitor. So do Google's own marks.
   return !hasClickId(t) && !t.gad_source && !t.gad_campaignid;
@@ -460,6 +554,8 @@ function isPaymentReturn(t: Touch): boolean {
  * the latest arrival. Named that way, the return would take the credit from the
  * ad after all.
  */
-export function standsBack(t: Touch | undefined): boolean {
-  return !t || isDirect(t) || isOwned(t) || isPaymentReturn(t);
+export function standsBack(touch: Touch | undefined): boolean {
+  if (!touch) return true;
+  const t = withItsClickIds(touch);
+  return isDirect(t) || isOwned(t) || isPaymentReturn(t);
 }

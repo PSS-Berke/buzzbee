@@ -11,8 +11,10 @@ import { recordSkipWith, sendOnceWith } from './send-steps';
 // show what reached each platform and what did not.
 //
 // A send that failed can be claimed again later. One that timed out cannot: the
-// platform may have it, and a second copy would count the booking twice. The
-// exception is `dedupeSafe`, for events the platform itself drops a repeat of.
+// platform may have it, and a second copy would count the booking twice. Nor
+// can one whose server died before it wrote down how the send went: after ten
+// minutes it is marked as never answered, and left at that. The exception to
+// both is `dedupeSafe`, for events the platform itself drops a repeat of.
 //
 // Only the live site sends or writes. Callers run this after the customer has
 // their answer, and nothing here can throw.
@@ -42,7 +44,8 @@ export interface SendOutcome {
   /**
    * ok: the platform took it. failed: it did not, and a retry is safe.
    * unknown: timed out, it may have arrived. skipped: deliberately not sent.
-   * duplicate: already sent or being sent. off: not the live site.
+   * duplicate: already sent, being sent, or tried once with no word of how it
+   * went. Nothing was sent this time. off: not the live site.
    */
   state: 'ok' | 'failed' | 'unknown' | 'skipped' | 'duplicate' | 'off';
   detail?: string;
@@ -54,7 +57,10 @@ export interface SendKey {
   event: string;
   /** What the conversion is: a booking's event id, an order number... */
   ref: string;
-  /** The platform drops a repeat by itself (same event id), so a retry after a timeout is safe. */
+  /**
+   * The platform drops a repeat by itself (same event id), so trying again is
+   * safe after a timeout, and after a try that was never heard from again.
+   */
   dedupeSafe?: boolean;
   /** If the claim itself cannot be made (database down): `send` anyway (default), or `skip`. */
   onClaimError?: 'send' | 'skip';

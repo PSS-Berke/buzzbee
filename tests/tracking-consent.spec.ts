@@ -549,10 +549,18 @@ test.describe('what an opted-out browser keeps from earlier visits', () => {
     const meta = { utm_source: 'instagram', utm_medium: 'paid_social', fbclid: 'MetaClick2', ttclid: 'TikTokClick3', landing: '/', at: new Date(Date.now() - 2 * DAY).toISOString() };
     return { first: google, last: meta, path: [google, meta] };
   }
-  /** The same arrivals with only the click ids gone: which ad it was stays, which click does not. */
+  /**
+   * The same arrivals with only the click ids gone: which ad it was stays, which
+   * click does not. In place of its ids each arrival names the kinds it had
+   * ("gclid" for the first, "fbclid ttclid" for the second), so it is still
+   * known to have been an ad.
+   */
   function withoutClickIds(visits: ReturnType<typeof earlierVisits>) {
     const ids = ['gclid', 'fbclid', 'ttclid'];
-    const strip = (touch: Stored) => Object.fromEntries(Object.entries(touch).filter(([key]) => !ids.includes(key)));
+    const strip = (touch: Stored) => ({
+      ...Object.fromEntries(Object.entries(touch).filter(([key]) => !ids.includes(key))),
+      click_kinds: ids.filter((key) => key in touch).join(' '),
+    });
     return { first: strip(visits.first), last: strip(visits.last), path: visits.path.map(strip) };
   }
   const store = (visits: ReturnType<typeof earlierVisits>) => {
@@ -977,8 +985,8 @@ test.describe('the pieces, by themselves', () => {
     expect(www.threw).toBe(false);
     expect(www.malformed).toEqual([]);
     expect(www.ended).toEqual(each(['www.mybusby.com', '.www.mybusby.com', 'mybusby.com', '.mybusby.com']));
-    // The click id this browser remembered goes with them. Which ad it was stays.
-    expect(www.touch).toEqual({ utm_source: 'google', landing: '/' });
+    // The click id this browser remembered goes with them. Which ad it was stays, and that it carried Google's kind of id.
+    expect(www.touch).toEqual({ utm_source: 'google', landing: '/', click_kinds: 'gclid' });
     // So does the copy of its click ids the Google tag keeps outside its cookies. Nothing else stored is touched.
     expect(www.stored).toEqual(['bb_last_touch', 'theme']);
 

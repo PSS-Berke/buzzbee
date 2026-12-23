@@ -25,7 +25,7 @@
 
 import type { Touch } from './attribution';
 import { creditPath, type AttributionModel } from './attribution-models';
-import { CHANNEL_GROUPS, channelGroup, isDirect, type ChannelGroup } from './channels';
+import { CHANNEL_GROUPS, cameWithClickId, channelGroup, isDirect, type ChannelGroup, type ClickIdKey } from './channels';
 // Types only, so nothing from the server-only module is loaded here.
 import type { AdSpendRow } from './marketing-db';
 import type { BookingReportRow, OrderReportRow, OriginColumns, SignupReportRow } from './marketing-report-queries';
@@ -484,14 +484,17 @@ export interface Credit {
 function savedArrival(conv: Conversion): number {
   for (let i = conv.path.length - 1; i >= 0; i--) {
     const touch = conv.path[i];
+    // The first visit kept for its date was never one of the arrivals the site chose from.
+    if (touch.date_only) continue;
     if (SAVED_FIELDS.every((f) => text(touch[f])?.slice(0, SAVED_CHARS) === conv.stored[f])) return i;
   }
   return -1;
 }
 
 /**
- * Stands in for an ad click id that was removed from our records. Only ever
- * shown to the credit rule, never counted, shown or sent anywhere.
+ * Stands in for an ad click id that was removed from our records before the
+ * records kept which kinds of id an arrival had. Only ever shown to the credit
+ * rule, never counted, shown or sent anywhere.
  */
 const CLICK_ID_REMOVED: Touch = { gclid: 'removed' };
 
@@ -506,12 +509,19 @@ const CLICK_ID_REMOVED: Touch = { gclid: 'removed' };
  *
  * The credited arrival's channel was saved at the time, while the ad click id
  * was still there to go by. Click ids are removed from our records after 100
- * days, and what is left of an ad visit can look like an ordinary link, or like
- * a bookmark when the ad's link carried no tags. So the credited arrival is
- * found in the list by the tags and landing page saved with it, it keeps its
- * saved channel under every rule, and the rule is shown it as an arrival that
- * came from somewhere. Any other arrival is sorted into its channel here, from
- * what is left of it.
+ * days. An arrival now keeps the kinds of id it had (`click_kinds`), and
+ * lib/channels.ts reads those as it read the ids, so such an arrival sorts
+ * into the same channel and takes the same credit as before, with no help
+ * from here.
+ *
+ * Records cleaned before that was kept hold neither the id nor its kind. What
+ * is left of an ad visit in them can look like an ordinary link, or like a
+ * bookmark when the ad's link carried no tags. For those the credited arrival
+ * is found in the list by the tags and landing page saved with it, it keeps
+ * its saved channel under every rule, and the rule is shown it as an arrival
+ * that came from somewhere. Any other arrival is sorted into its channel here,
+ * from what is left of it. (For a record that does keep the kinds, all of this
+ * finds nothing to correct.)
  *
  * When no arrival in the list is the saved one, the list cannot be trusted to
  * be this booking's story. Then the saved record, which the site worked out
@@ -645,18 +655,23 @@ export function platformLabel(platform: string): string {
   return PLATFORM_LABELS[platform] ?? platform;
 }
 
-/** The ad platform an arrival came through: by its click id when it has one, else by the name in its tags. */
+/**
+ * The ad platform an arrival came through: by its click id when it has one, or
+ * had one before the ids were taken out of our records (the arrival still says
+ * which kinds it had), else by the name in its tags.
+ */
 export function adPlatform(t: Touch | undefined): string | undefined {
   if (!t) return undefined;
-  if (t.gclid || t.gbraid || t.wbraid || t.dclid || t.gad_source || t.gad_campaignid) return 'google';
-  if (t.msclkid) return 'microsoft';
-  if (t.fbclid) return 'meta';
-  if (t.ttclid) return 'tiktok';
-  if (t.twclid) return 'x';
-  if (t.li_fat_id) return 'linkedin';
-  if (t.epik) return 'pinterest';
-  if (t.sccid) return 'snapchat';
-  if (t.rdt_cid) return 'reddit';
+  const had = (kind: ClickIdKey) => cameWithClickId(t, kind);
+  if (had('gclid') || had('gbraid') || had('wbraid') || had('dclid') || t.gad_source || t.gad_campaignid) return 'google';
+  if (had('msclkid')) return 'microsoft';
+  if (had('fbclid')) return 'meta';
+  if (had('ttclid')) return 'tiktok';
+  if (had('twclid')) return 'x';
+  if (had('li_fat_id')) return 'linkedin';
+  if (had('epik')) return 'pinterest';
+  if (had('sccid')) return 'snapchat';
+  if (had('rdt_cid')) return 'reddit';
   return platformName(t.utm_source);
 }
 
@@ -1151,15 +1166,30 @@ export interface WaitChart {
 }
 
 /**
+ * What the chart of days to booking counts from, in words that are true of
+ * every booking it holds (see `daysToBook`). Meant as the chart's caption.
+ */
+export const WAIT_COUNTED_FROM = 'From the first visit on record';
+
+/**
  * How long people take from their first visit to booking, in showroom days. A
  * first visit at 11 at night and a booking at 9 the next morning is "1 day".
  * Staff entries are left out, and so is a booking with no arrival on record.
  *
- * "First visit" here is the earliest arrival saved with the booking, and only
- * a visit through an ad, a link or another site is saved as an arrival. Someone
- * who first typed the address, and clicked an ad ten days later, is counted
- * from the ad. The page says "from the first ad or link" for that reason. It
- * can be counted from the true first visit once that is saved with the booking.
+ * "First visit" is the earliest entry saved with the booking. Since the site
+ * saves a visitor's first visit in front of their arrivals
+ * (lib/request-shapes.ts `contextRowFrom`), that is the first time their
+ * browser reached the site in the last 90 days, also when they typed the
+ * address: someone who typed it on the 1st, clicked an ad on the 10th and
+ * booked that day waited nine days.
+ *
+ * A booking saved before then holds only the arrivals that came through an ad,
+ * a link or another site, so the same person was counted from the ad and read
+ * as "same day". Nothing in such a row says whether an earlier typed visit is
+ * missing from it, so the two cannot be told apart row by row, and the old
+ * rows are not guessed at. What holds for both is "the first visit on record",
+ * which is what `WAIT_COUNTED_FROM` says. "The first ad or link" is not true
+ * of a booking saved from now on.
  */
 export function daysToBook(convs: Conversion[]): WaitChart {
   const buckets = WAIT_BUCKETS.map((b) => ({ label: b.label as string, count: 0 }));

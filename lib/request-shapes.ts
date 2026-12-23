@@ -7,7 +7,7 @@
 // request, so tests can check every rule with plain values: no server, no
 // network. Pure functions: the same input always gives the same output.
 
-import { clickIds, sanitizeAttribution, type Attribution, type Touch } from './attribution';
+import { clickIds, sanitizeAttribution, withoutClickIds, type Attribution, type Touch } from './attribution';
 import { channelGroup, channelLabel, standsBack } from './channels';
 // Types only, so nothing from the server-only modules is loaded here.
 import type { ContextKind, TrackingContextInput } from './marketing-db';
@@ -16,7 +16,6 @@ import type { RequestContext } from './request-context';
 import { optedOutFromRequest } from './privacy';
 import {
   BOT_UA_RE,
-  CLICK_ID_KEYS,
   CONSENT_COUNTRIES,
   COOKIES,
   LIVE_HOST_RE,
@@ -80,7 +79,16 @@ export function isConsentCountry(country: string | null | undefined): boolean {
   return Boolean(country && CONSENT_COUNTRY_SET.has(country.trim().toUpperCase()));
 }
 
-/** True for a crawler, an uptime check or a test browser. A request that names no browser at all is one too. */
+/**
+ * True for a crawler, an uptime check, a test browser, or a program that is no
+ * browser at all (curl, a script's request library).
+ *
+ * A request that names no browser at all is one too. That is a judgement, and
+ * it is the cautious one: every browser sends its name with a form, so a
+ * missing or empty name nearly always means a script. The few people whose
+ * privacy tool blanks the name are not reported to Google or Meta either. Their
+ * booking is still taken and still saved in our own records.
+ */
 export function isBotUserAgent(userAgent: string | null | undefined): boolean {
   return !userAgent || !userAgent.trim() || BOT_UA_RE.test(userAgent);
 }
@@ -226,7 +234,8 @@ function sameArrival(a: Touch, b: Touch): boolean {
  * browser sent one, else the first and the latest it remembers (a page opened
  * before the list was kept sends only those two). The credit and the saved row
  * both read this one list, so a report made from the row finds the credit where
- * it was put.
+ * it was put. (The saved row can hold one entry more, in front: the first
+ * visit, kept for its date and never for credit. See `firstVisitBefore`.)
  */
 function arrivals(attr: Attribution | undefined): Touch[] {
   if (attr?.path?.length) return attr.path;
@@ -278,13 +287,11 @@ function newestMetaClick(attr: Attribution | undefined): Touch | undefined {
   return best;
 }
 
-function withoutClickIds(t: Touch): Touch {
-  const out = { ...t };
-  for (const k of CLICK_ID_KEYS) delete out[k];
-  return out;
-}
-
-/** The first arrival, the latest one and the list between them, each without its ad click ids. */
+/**
+ * The first arrival, the latest one and the list between them, each without its
+ * ad click ids. Each keeps the names of the kinds of id it had
+ * (lib/attribution.ts `withoutClickIds`), so it is still known to have been an ad.
+ */
 function attributionWithoutClickIds(attr: Attribution | undefined): Attribution | undefined {
   if (!attr) return undefined;
   return {
@@ -318,7 +325,8 @@ export function contextFrom(f: RequestFacts): RequestContext {
   // does with this object later, it has nothing of theirs to store or to send.
   // That goes for the click ids inside the arrivals too: they are handed on
   // with the ids taken out. The tags, the referring site and the landing page
-  // stay, because they say which ad it was, not which click.
+  // stay, and so does the kind of each id that was there ("fbclid"), because
+  // those say which ad it was, not which click.
   const attribution = optedOut ? attributionWithoutClickIds(sent) : sent;
   const credited = optedOut && creditedAsSent ? withoutClickIds(creditedAsSent) : creditedAsSent;
 
@@ -383,12 +391,47 @@ function cut(value: string | null | undefined, max: number): string | null {
   return value ? value.slice(0, max).replace(/[\uD800-\uDFFF]/gu, '') || null : null;
 }
 
+function timeOf(t: Touch): number {
+  return t.at ? Date.parse(t.at) : NaN;
+}
+
+/**
+ * The visitor's first visit, when the list of arrivals does not hold it and it
+ * came before all of them. Else nothing.
+ *
+ * The browser lists only arrivals that came from somewhere: an ad, a link,
+ * another site. A first visit made by typing the address is remembered apart
+ * (`first`) and is not in the list. Saved without it, a booking by someone who
+ * typed the address on the 1st and clicked an ad on the 10th looked like a
+ * first visit on the 10th, and "days from first visit to booking" read short.
+ *
+ * "Before all of them" is asked because the browser starts its first visit
+ * afresh after 90 days. That newer "first" is no older than the arrivals
+ * already listed and says nothing about when the visitor first came. A first
+ * visit that is one of the listed arrivals is already there. One whose time
+ * cannot be read cannot be shown to be the earliest, so it is left out.
+ */
+function firstVisitBefore(first: Touch | undefined, listed: Touch[]): Touch | undefined {
+  if (!first || !listed.length || listed.some((t) => sameArrival(t, first))) return undefined;
+  const at = timeOf(first);
+  const times = listed.map(timeOf).filter((time) => !Number.isNaN(time));
+  if (Number.isNaN(at) || !times.length || at >= Math.min(...times)) return undefined;
+  return first;
+}
+
 /**
  * The row saved next to a booking, a checkout or a signup. It holds no IP
  * address, no browser name and nothing the visitor typed. For an opted-out
  * visitor it holds no ids at all: `ctx` already carries none, in its arrivals
  * or anywhere else. They are taken out of the arrivals once more here all the
  * same, so the saved row does not depend on who built `ctx`.
+ *
+ * `touches` is the list of arrivals the credit was read from, and in front of
+ * it the visitor's first visit when the list does not hold it
+ * (`firstVisitBefore`). That entry is marked `date_only`: it is there so the
+ * wait from first visit to booking can be counted, and it changes nothing
+ * about who gets the credit, under any rule (lib/attribution-models.ts leaves
+ * it out). The columns beside the list still describe the credited arrival.
  */
 export function contextRowFrom(
   kind: ContextKind,
@@ -398,9 +441,11 @@ export function contextRowFrom(
 ): TrackingContextInput {
   const t = ctx.credited;
 
-  let touches = arrivals(ctx.attribution)
-    .slice(-MAX_PATH_TOUCHES)
-    .map((touch) => (ctx.optedOut ? withoutClickIds(touch) : touch));
+  const listed = arrivals(ctx.attribution).slice(-MAX_PATH_TOUCHES);
+  const firstVisit = firstVisitBefore(ctx.attribution?.first, listed);
+  let touches = [...(firstVisit ? [{ ...firstVisit, date_only: true }] : []), ...listed].map((touch) =>
+    ctx.optedOut ? withoutClickIds(touch) : touch
+  );
   // The list comes from the visitor's browser, so its size is theirs to choose.
   // The newest arrivals are the ones worth keeping.
   while (touches.length > 1 && JSON.stringify(touches).length > MAX_TOUCHES_CHARS) touches = touches.slice(1);

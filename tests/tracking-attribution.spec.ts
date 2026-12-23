@@ -196,13 +196,36 @@ test('a tagged link on our own pages fills in an arrival that only half says whe
 test('a tagged link on our own pages does not rename a Google ad that an opted-out browser kept without its click id', async ({ page, context }) => {
   await withGpc(context);
   // Google's own tagging and nothing of ours, from an app that sends no referrer.
-  // The click id is not kept, so the two marks Google Ads adds are all that says "an ad".
+  // The click id is not kept. The two marks Google Ads adds, and the kind of id it was, say "an ad".
   const ad = await arrive(page, '/terms?gad_source=1&gad_campaignid=2233&gclid=GoogleClick1');
-  expect(ad.last).toEqual({ gad_source: '1', gad_campaignid: '2233', landing: '/terms', at: expect.any(String) });
+  expect(ad.last).toEqual({ gad_source: '1', gad_campaignid: '2233', click_kinds: 'gclid', landing: '/terms', at: expect.any(String) });
   expect(ad.path).toEqual([ad.last]);
 
   const after = await arrive(page, '/appointment?utm_source=instagram&utm_medium=social&utm_campaign=bio', LOCAL + '/linkinbio');
   expect(after).toEqual(ad);
+});
+
+test('an ad known only by its click id is still an ad in an opted-out browser', async ({ page, context }) => {
+  await withGpc(context);
+  // A Meta ad whose link carries no tags, opened in an app that sends no
+  // referrer: the click id is all the address says. The id itself is not kept.
+  // That it was Meta's kind of id is, or this would be no arrival at all and
+  // the booking would be put down to a typed address.
+  const ad = await arrive(page, '/terms?fbclid=MetaClick9');
+  const kept = { click_kinds: 'fbclid', landing: '/terms', at: expect.any(String) };
+  expect(ad.last).toEqual(kept);
+  expect(ad.first).toEqual(kept);
+  expect(ad.path).toEqual([kept]);
+  expect(JSON.stringify(ad)).not.toContain('MetaClick9');
+
+  // It is an ad, so a tagged link on our own pages does not get to rename it.
+  const after = await arrive(page, '/appointment?utm_source=instagram&utm_medium=social&utm_campaign=bio', LOCAL + '/linkinbio');
+  expect(after).toEqual(ad);
+
+  // The server takes what this browser sends, and reads an ad from it without any id to pass on.
+  const cleaned = sanitizeAttribution(after)!;
+  expect(cleaned.last).toEqual({ click_kinds: 'fbclid', landing: '/terms', at: after.last!.at });
+  expect(clickIds(cleaned)).toEqual({});
 });
 
 test('our own emails and printed pieces join the path but never take the credit', async ({ page }) => {
@@ -329,6 +352,10 @@ test('opting out forgets the click ids in every stored arrival', async ({ page }
   expect(first).toMatchObject({ utm_source: 'google', utm_campaign: 'spring' });
   expect(last).toMatchObject({ utm_source: 'facebook' });
   expect(path).toHaveLength(2);
+  // Each arrival says which kinds of click id it had. A name, never a value.
+  expect([first!.click_kinds, last!.click_kinds]).toEqual(['gclid', 'fbclid sccid']);
+  expect(path.map((t) => t.click_kinds)).toEqual(['gclid', 'fbclid sccid']);
+  for (const touch of [first!, last!, ...path]) for (const key of CLICK_ID_KEYS) expect(touch).not.toHaveProperty(key);
 });
 
 for (const who of ['sends Global Privacy Control', 'used the switch'] as const) {
@@ -348,6 +375,8 @@ for (const who of ['sends Global Privacy Control', 'used the switch'] as const) 
       utm_campaign: 'spring',
       gad_source: '1',
       gad_campaignid: '2233',
+      // Which kinds of click id the address carried, in place of the ids.
+      click_kinds: 'gclid fbclid sccid',
       referrer: 'https://www.google.com/search',
       landing: '/terms',
       at: expect.any(String),
@@ -357,9 +386,13 @@ for (const who of ['sends Global Privacy Control', 'used the switch'] as const) 
     expect(tagged.first).toEqual(kept);
     expect(tagged.path).toEqual([kept]);
 
-    // A click id and nothing else says nothing we may keep, so it is not an arrival.
+    // A click id and nothing else is still an ad that brought the visitor. Its
+    // kind is all that is kept of it.
     const after = await arrive(page, '/faq?gclid=GoogleClick4');
-    expect(after).toEqual(tagged);
+    const adOnly = { click_kinds: 'gclid', landing: '/faq', at: expect.any(String) };
+    expect(after.first).toEqual(tagged.first);
+    expect(after.last).toEqual(adOnly);
+    expect(after.path).toEqual([kept, adOnly]);
     expect(JSON.stringify(after)).not.toMatch(/Click\d/);
   });
 }

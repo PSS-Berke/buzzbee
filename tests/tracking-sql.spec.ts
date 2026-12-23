@@ -1,7 +1,10 @@
-import type { Touch } from '../lib/attribution';
+import { sanitizeTouch, withoutClickIds, type Touch } from '../lib/attribution';
+import { creditPath } from '../lib/attribution-models';
+import { channelGroup, channelLabel, isDirect, standsBack } from '../lib/channels';
 import type { TrackingContextInput } from '../lib/marketing-db';
 import {
   CONTEXT_SWEEP_DAYS,
+  NO_ANSWER,
   blankOldContextIds,
   claimSend,
   deleteExpiredRateLimits,
@@ -47,6 +50,15 @@ interface SendLine {
   status: number | null;
   detail: string | null;
   ms: number | null;
+}
+
+/** How long ago a send's line was last changed, in whole minutes. */
+async function minutesSince(key: SendRef): Promise<number> {
+  const rows = await db.q<{ minutes: number }>`
+    select round(extract(epoch from (now() - last_at)) / 60)::int as minutes from tracking_sends
+     where platform = ${key.platform} and event = ${key.event} and ref = ${key.ref}
+  `;
+  return Number(rows[0].minutes);
 }
 
 async function sendLine(key: SendRef): Promise<SendLine | undefined> {
@@ -126,8 +138,9 @@ test.describe('the log that stops a second send', () => {
     expect(await sendLine(key)).toEqual({ state: 'ok', attempts: 2, status: 204, detail: null, ms: 95 });
   });
 
-  test('a claim left "pending" can be taken over after ten minutes, not before', async () => {
-    const key: SendRef = { platform: 'meta', event: 'Purchase', ref: 'BB-261222-STALE1' };
+  test('a claim left "pending" can be taken over after ten minutes, not before, where the platform drops a repeat', async () => {
+    // Meta keeps one copy of two events with the same id, so a second send cannot count twice.
+    const key: SendRef & { dedupeSafe: true } = { platform: 'meta', event: 'Purchase', ref: 'BB-261222-STALE1', dedupeSafe: true };
     expect(await claimSend(db.q, key)).toBe(1);
 
     await ageSend(key, '9 minutes');
@@ -136,8 +149,77 @@ test.describe('the log that stops a second send', () => {
     // The server that made the claim died before it could say how the send went.
     await ageSend(key, '11 minutes');
     expect(await claimSend(db.q, key)).toBe(2);
+    expect(await sendLine(key)).toEqual({ state: 'pending', attempts: 2, status: null, detail: null, ms: null });
     // Taking it over starts the ten minutes again.
+    expect(await minutesSince(key)).toBe(0);
     expect(await claimSend(db.q, key)).toBeNull();
+  });
+
+  test('a claim left "pending" is never taken over where a repeat would count twice: it is written down as no answer', async () => {
+    // Google Analytics cannot tell a second copy of a refund, or of a lead, from a second one.
+    for (const event of ['refund', 'generate_lead']) {
+      const key: SendRef = { platform: 'ga4', event, ref: `stale-${event}` };
+      expect(await claimSend(db.q, key)).toBe(1);
+
+      // Still within the ten minutes: somebody is sending it. Nothing is touched.
+      await ageSend(key, '9 minutes');
+      expect(await claimSend(db.q, key)).toBeNull();
+      expect(await sendLine(key)).toEqual({ state: 'pending', attempts: 1, status: null, detail: null, ms: null });
+
+      // The server that made the claim died. Its send may have reached Google
+      // before it did, so nobody may send this again.
+      await ageSend(key, '11 minutes');
+      expect(await claimSend(db.q, key), event).toBeNull();
+      expect(NO_ANSWER).toBe('no_answer');
+      expect(await sendLine(key), event).toEqual({ state: 'unknown', attempts: 1, status: null, detail: 'no_answer', ms: null });
+      // The line keeps the time of the try that was made, not of the one that was refused.
+      expect(await minutesSince(key)).toBe(11);
+
+      // Final from then on, like any send that timed out. Said outright or left unsaid, "not safe" is the same.
+      expect(await claimSend(db.q, key)).toBeNull();
+      expect(await claimSend(db.q, { ...key, dedupeSafe: false })).toBeNull();
+      await ageSend(key, '30 days');
+      expect(await claimSend(db.q, key)).toBeNull();
+      expect(await sendLine(key)).toMatchObject({ state: 'unknown', attempts: 1, detail: 'no_answer' });
+    }
+
+    // If the first server turns up after all: its "failed" changes nothing (that would invite a second send) ...
+    const late: SendRef = { platform: 'ga4', event: 'refund', ref: 'stale-refund' };
+    expect(await finishSend(db.q, late, { state: 'failed', detail: 'network' })).toBe(false);
+    expect(await sendLine(late)).toMatchObject({ state: 'unknown', detail: 'no_answer' });
+    expect(await claimSend(db.q, late)).toBeNull();
+    // ... and its "ok" is the truth.
+    expect(await finishSend(db.q, late, { state: 'ok', status: 204, ms: 700_000 })).toBe(true);
+    expect(await sendLine(late)).toEqual({ state: 'ok', attempts: 1, status: 204, detail: null, ms: 700_000 });
+    expect(await claimSend(db.q, late)).toBeNull();
+  });
+
+  test('of several requests meeting a stale claim together, one takes it over where that is safe, and none where it is not', async () => {
+    const together = <T>(run: () => Promise<T>) => Promise.all(Array.from({ length: 6 }, run));
+
+    const refund: SendRef = { platform: 'ga4', event: 'refund', ref: 'pi_race:5000' };
+    expect(await claimSend(db.q, refund)).toBe(1);
+    await ageSend(refund, '11 minutes');
+    expect(await together(() => claimSend(db.q, refund))).toEqual([null, null, null, null, null, null]);
+    expect(await sendLine(refund)).toEqual({ state: 'unknown', attempts: 1, status: null, detail: 'no_answer', ms: null });
+
+    const purchase: SendRef & { dedupeSafe: true } = { platform: 'meta', event: 'Purchase', ref: 'BB-261222-RACE02', dedupeSafe: true };
+    expect(await claimSend(db.q, purchase)).toBe(1);
+    await ageSend(purchase, '11 minutes');
+    expect((await together(() => claimSend(db.q, purchase))).filter((c) => c !== null)).toEqual([2]);
+    expect(await sendLine(purchase)).toMatchObject({ state: 'pending', attempts: 2, detail: null });
+
+    // One request that may repeat the send and others that may not, for the
+    // same line (it does not happen: a send is always claimed the same way).
+    // Whoever comes first, at most one of them sends.
+    for (const safeFirst of [true, false]) {
+      const mixed: SendRef = { platform: 'meta', event: 'Schedule', ref: `booking-race-${safeFirst}` };
+      expect(await claimSend(db.q, mixed)).toBe(1);
+      await ageSend(mixed, '11 minutes');
+      const claims = await Promise.all([safeFirst, !safeFirst, false, true].map((dedupeSafe) => claimSend(db.q, { ...mixed, dedupeSafe })));
+      expect(claims.filter((c) => c !== null), String(safeFirst)).toEqual([2]);
+      expect(await sendLine(mixed), String(safeFirst)).toMatchObject({ state: 'pending', attempts: 2 });
+    }
   });
 
   test('a send that worked, was skipped or timed out is never claimed again', async () => {
@@ -173,7 +255,8 @@ test.describe('the log that stops a second send', () => {
   });
 
   test('a late "failed" cannot undo an "ok", and a late "ok" is believed', async () => {
-    const key: SendRef = { platform: 'ga4', event: 'purchase', ref: 'BB-261222-LATE01' };
+    // An order: Google drops a repeat of one by its order number, so its claim may be taken over.
+    const key: SendRef & { dedupeSafe: true } = { platform: 'ga4', event: 'purchase', ref: 'BB-261222-LATE01', dedupeSafe: true };
     // Server A claims and hangs. Server B takes the claim over and sends.
     expect(await claimSend(db.q, key)).toBe(1);
     await ageSend(key, '11 minutes');
@@ -299,6 +382,32 @@ test.describe('sending one conversion once, start to finish', () => {
     expect(await sendOnceWith(db.q, schedule, meta.send)).toEqual({ state: 'duplicate' });
     expect(meta.made.calls).toBe(2);
     expect(await sendLine(schedule)).toMatchObject({ state: 'ok', attempts: 2 });
+  });
+
+  test('a send whose server died is finished by the next request only where the platform drops a repeat', async () => {
+    // The first request claimed the send and was never heard from again.
+    const lead: SendKey = { platform: 'ga4', event: 'generate_lead', ref: 'booking-died' };
+    const schedule: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-died', dedupeSafe: true };
+    const refund: SendKey = { platform: 'ga4', event: 'refund', ref: 'pi_died:12900', onClaimError: 'skip' };
+    for (const key of [lead, schedule, refund]) {
+      expect(await claimSend(db.q, key)).toBe(1);
+      await ageSend(key, '25 minutes');
+    }
+
+    // Google may already have the lead and the refund: nothing is sent, now or later.
+    for (const key of [lead, refund]) {
+      const google = sender(ACCEPTED);
+      expect(await sendOnceWith(db.q, key, google.send), key.event).toEqual({ state: 'duplicate' });
+      expect(await sendOnceWith(db.q, key, google.send), key.event).toEqual({ state: 'duplicate' });
+      expect(google.made.calls, key.event).toBe(0);
+      expect(await sendLine(key), key.event).toEqual({ state: 'unknown', attempts: 1, status: null, detail: 'no_answer', ms: null });
+    }
+
+    // Meta keeps one copy of two events with the same id, so its send is made again.
+    const meta = sender(ACCEPTED);
+    expect(await sendOnceWith(db.q, schedule, meta.send)).toEqual({ state: 'ok' });
+    expect(meta.made.calls).toBe(1);
+    expect(await sendLine(schedule)).toMatchObject({ state: 'ok', attempts: 2, status: 204 });
   });
 
   test('a sender that chose not to send is recorded as skipped, and that is final', async () => {
@@ -599,11 +708,13 @@ test.describe('the nightly clean-up', () => {
     const old = await selectContext(db.q, 'booking', 'old');
     expect(old).toMatchObject({ ga_client_id: null, ga_session_id: null, fbp: null, fbc: null, click_ids: {} });
     // The arrivals keep their order and everything a report needs. Only the click ids are gone.
+    // In their place each arrival names the kinds it had, in the order of the one list, and no value.
     expect(old?.touches).toEqual([
-      { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', landing: '/sale-booking', at: '2026-06-01T15:00:00.000Z' },
+      { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', landing: '/sale-booking', at: '2026-06-01T15:00:00.000Z', click_kinds: CLICK_ID_KEYS.join(' ') },
       plainVisit,
-      { utm_source: 'busby', utm_medium: 'email', landing: '/appointment', at: '2026-06-04T15:00:00.000Z', owned: true },
+      { utm_source: 'busby', utm_medium: 'email', landing: '/appointment', at: '2026-06-04T15:00:00.000Z', owned: true, click_kinds: 'fbclid' },
     ]);
+    expect(old?.touches).toEqual(touches.map(withoutClickIds));
     for (const key of CLICK_ID_KEYS) expect(JSON.stringify(old), key).not.toContain(`id-of-${key}`);
     // What the reports add up by is still there.
     expect(old).toMatchObject({ channel_group: 'Paid Social', channel: 'Instagram ad', utm_campaign: 'sale', campaign_id: '120212345', landing: '/sale-booking', device: 'phone', region: 'US-IL', value_cents: 15000 });
@@ -635,7 +746,74 @@ test.describe('the nightly clean-up', () => {
 
     expect(await blankOldContextIds(db.q)).toBe(2);
     expect((await selectContext(db.q, 'booking', 'odd-touches'))?.touches).toEqual([]);
-    expect((await selectContext(db.q, 'booking', 'odd-items'))?.touches).toEqual(['gclid', 7, null, { landing: '/' }]);
+    expect((await selectContext(db.q, 'booking', 'odd-items'))?.touches).toEqual(['gclid', 7, null, { landing: '/', click_kinds: 'gclid' }]);
+    expect(await blankOldContextIds(db.q)).toBe(0);
+
+    // A click id that is not a text, or an empty one, is no click id: it goes
+    // and leaves no name. A note of kinds that is not a text is not read.
+    await insertContext(db.q, contextRow({ ref: 'odd-ids', click_ids: {}, ga_client_id: null, ga_session_id: null, fbp: null, fbc: null, touches: [] }));
+    await db.exec(`update tracking_context set touches = '[{"gclid":7,"fbclid":"","msclkid":null,"ttclid":"real","click_kinds":["gclid"],"landing":"/a"},{"gclid":{"x":1},"landing":"/b"}]'::jsonb where ref = 'odd-ids'`);
+    await ageContext('odd-ids', 120);
+    expect(await blankOldContextIds(db.q)).toBe(1);
+    expect((await selectContext(db.q, 'booking', 'odd-ids'))?.touches).toEqual([{ landing: '/a', click_kinds: 'ttclid' }, { landing: '/b' }]);
+    expect(await blankOldContextIds(db.q)).toBe(0);
+  });
+
+  test('an ad is still an ad once its click id is cleaned out: same name, same bucket, same credit', async () => {
+    // Every kind of arrival the site can save, each with every kind of click id
+    // (and with two at once), with and without a note of kinds from before.
+    const shapes: Touch[] = [
+      {},
+      { referrer: 'https://l.instagram.com/' },
+      { referrer: 'https://www.google.com/' },
+      { referrer: 'https://www.paypal.com/checkoutnow' },
+      { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale' },
+      { utm_source: 'facebook', utm_medium: 'social' },
+      { utm_source: 'newsletter', utm_medium: 'email' },
+      { utm_source: 'busby', utm_medium: 'email', owned: true },
+      { utm_medium: 'display' },
+      { gad_source: '1', gad_campaignid: '2201' },
+      { click_kinds: 'ttclid' },
+      { click_kinds: 'gclid srsltid', utm_source: 'partner', utm_medium: 'referral' },
+    ];
+    const ids: Array<Partial<Touch>> = [{}, ...CLICK_ID_KEYS.map((key) => ({ [key]: `Id-Of_${key}` })), { gclid: 'G-1', fbclid: 'F-1' }, { srsltid: 'S-1', msclkid: 'M-1', dclid: 'D-1' }];
+    const arrivals: Touch[] = [];
+    for (const shape of shapes) {
+      for (const id of ids) arrivals.push({ ...shape, ...id, landing: `/p${arrivals.length % 7}`, at: new Date(Date.UTC(2026, 4, 1) + arrivals.length * 3_600_000).toISOString() });
+    }
+    expect(arrivals.length).toBeGreaterThan(150);
+    // Twenty to a row, as the site saves them.
+    const lists: Touch[][] = [];
+    for (let i = 0; i < arrivals.length; i += 20) lists.push(arrivals.slice(i, i + 20));
+    for (const [n, list] of lists.entries()) {
+      // What the site saves has been through its own cleaning first.
+      expect(list.map(sanitizeTouch)).toEqual(list);
+      await insertContext(db.q, contextRow({ ref: `kept-${n}`, touches: list, click_ids: {} }));
+      await ageContext(`kept-${n}`, 101);
+    }
+    expect(await blankOldContextIds(db.q)).toBe(lists.length);
+
+    for (const [n, list] of lists.entries()) {
+      const cleaned = (await selectContext(db.q, 'booking', `kept-${n}`))!.touches;
+      // The database leaves exactly what the browser and the server leave for an opted-out visitor.
+      expect(cleaned).toEqual(list.map(withoutClickIds));
+      expect(JSON.stringify(cleaned)).not.toMatch(/Id-Of_|[GFSMD]-1/);
+      list.forEach((before, i) => {
+        const after = cleaned[i];
+        const what = JSON.stringify(before);
+        for (const key of CLICK_ID_KEYS) expect(after, what).not.toHaveProperty(key);
+        expect(channelLabel(after), what).toBe(channelLabel(before));
+        expect(channelGroup(after), what).toBe(channelGroup(before));
+        expect(isDirect(after), what).toBe(isDirect(before));
+        expect(standsBack(after), what).toBe(standsBack(before));
+      });
+      // And the credit for the booking is shared between the same arrivals as before.
+      for (const model of ['first', 'last', 'linear'] as const) expect(creditPath(cleaned, model), `${n} ${model}`).toEqual(creditPath(list, model));
+    }
+    // An ad that came with a click id and nothing else is the case this is for.
+    const [bare] = (await selectContext(db.q, 'booking', 'kept-0'))!.touches.filter((t) => t.click_kinds === 'fbclid');
+    expect(Object.keys(bare).sort()).toEqual(['at', 'click_kinds', 'landing']);
+    expect([channelLabel(bare), channelGroup(bare), isDirect(bare)]).toEqual(['Facebook or Instagram ad', 'Paid Social', false]);
     expect(await blankOldContextIds(db.q)).toBe(0);
   });
 

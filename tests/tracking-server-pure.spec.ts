@@ -1,7 +1,8 @@
-import type { Attribution, Touch } from '../lib/attribution';
+import { sanitizeAttribution, sanitizeTouch, withoutClickIds, type Attribution, type Touch } from '../lib/attribution';
 import { creditPath } from '../lib/attribution-models';
 import {
   CHANNEL_GROUPS,
+  cameWithClickId,
   channelGroup,
   channelLabel,
   isDirect,
@@ -27,6 +28,7 @@ import {
   regionFrom,
   type RequestFacts,
 } from '../lib/request-shapes';
+import { linkChannel } from '../lib/link-shapes';
 import { machineWord, sendOutcome } from '../lib/send-shapes';
 import {
   GA_MAX_AGE_MS,
@@ -39,7 +41,9 @@ import {
 } from '../lib/server-event-shapes';
 import { SEARCH_SOURCES, SHOPPING_SOURCES, SOCIAL_SOURCES, VIDEO_SOURCES } from '../lib/source-categories';
 import {
+  BOT_UA_RE,
   CLICK_ID_KEYS,
+  CLICK_KINDS_KEY,
   CONSENT_COUNTRIES,
   INTERNAL_MAX_AGE_SEC,
   PAYMENT_HOSTS,
@@ -153,6 +157,119 @@ test.describe('reading a request', () => {
     }
     for (const ua of [UA.iphone, UA.instagramOnIphone, UA.androidTablet, UA.windows, UA.mac]) {
       expect(isBotUserAgent(ua), ua).toBe(false);
+    }
+  });
+
+  test('programs that are plainly not browsers are robots too', () => {
+    // What each of these calls itself when nobody tells it otherwise.
+    const programs = [
+      'curl/8.5.0',
+      'Wget/1.21.4',
+      'HTTPie/3.2.2',
+      'python-requests/2.31.0',
+      'Python-urllib/3.12',
+      'python-httpx/0.27.0',
+      'Python/3.12 aiohttp/3.9.5',
+      'Scrapy/2.11.2 (+https://scrapy.org)',
+      'Go-http-client/1.1',
+      'Go-http-client/2.0',
+      'node-fetch/1.0 (+https://github.com/bitinn/node-fetch)',
+      'node-fetch',
+      'node',
+      'undici',
+      'axios/1.7.2',
+      'got (https://github.com/sindresorhus/got)',
+      'Deno/1.44.0',
+      'Bun/1.1.12',
+      'okhttp/4.12.0',
+      'Dalvik/2.1.0 (Linux; U; Android 14; Pixel 8 Build/AP2A.240805.005)',
+      'Java/17.0.9',
+      'Java-http-client/21.0.1',
+      'Apache-HttpClient/4.5.14 (Java/17.0.9)',
+      'libwww-perl/6.72',
+      'lwp-request/6.72 libwww-perl/6.72',
+      'Ruby',
+      'Faraday v2.9.0',
+      'PHP/8.3.6',
+      'GuzzleHttp/7',
+      'Dart/3.4 (dart:io)',
+      'RestSharp/110.2.0.0',
+      'PostmanRuntime/7.39.0',
+      'insomnia/9.2.0',
+      'k6/0.51.0 (https://k6.io/)',
+      // Browsers driven by a program, with nobody looking.
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) HeadlessChrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Unknown; Linux x86_64) AppleWebKit/538.1 (KHTML, like Gecko) PhantomJS/2.1.1 Safari/538.1',
+      // Any case, and a stray space in front.
+      'CURL/8.5.0',
+      ' python-requests/2.31.0',
+    ];
+    for (const ua of programs) {
+      expect(isBotUserAgent(ua), ua).toBe(true);
+      expect(contextFrom(facts({ userAgent: ua })), ua).toMatchObject({ bot: true, sendable: false, live: true });
+    }
+    // Each of these names is caught by itself, not by luck of another word beside it.
+    for (const word of ['curl', 'Wget', 'python-requests', 'python-urllib', 'Go-http-client', 'node-fetch', 'axios', 'okhttp', 'Java', 'libwww-perl', 'PostmanRuntime', 'HeadlessChrome']) {
+      expect(BOT_UA_RE.test(`${word}/1.0`), word).toBe(true);
+    }
+  });
+
+  test("a person's browser is never taken for a robot", () => {
+    const iphone = 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko)';
+    const android = 'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP2A.240805.005; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.6778.81 Mobile Safari/537.36';
+    const browsers = [
+      // Computers.
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (X11; CrOS x86_64 14541.0.0) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Edg/131.0.0.0',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 OPR/115.0.0.0',
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:133.0) Gecko/20100101 Firefox/133.0',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:133.0) Gecko/20100101 Firefox/133.0',
+      'Mozilla/5.0 (X11; Ubuntu; Linux x86_64; rv:133.0) Gecko/20100101 Firefox/133.0',
+      'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.1 Safari/605.1.15',
+      // Safari on iOS, and the other browsers on an iPhone or iPad.
+      `${iphone} Version/18.1 Mobile/15E148 Safari/604.1`,
+      'Mozilla/5.0 (iPad; CPU OS 17_7 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.7 Mobile/15E148 Safari/604.1',
+      `${iphone} CriOS/131.0.6778.73 Mobile/15E148 Safari/604.1`,
+      `${iphone} FxiOS/133.0 Mobile/15E148 Safari/605.1.15`,
+      `${iphone} Version/18.0 EdgiOS/131.0.2903.68 Mobile/15E148 Safari/605.1.15`,
+      `${iphone} GSA/345.0.698284041 Mobile/15E148 Safari/604.1`,
+      // Chrome on Android, Samsung Internet, and the other browsers on Android.
+      'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 14; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 14; SAMSUNG SM-S918U) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/125.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Linux; Android 13; SAMSUNG SM-A536U) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/26.0 Chrome/122.0.0.0 Mobile Safari/537.36',
+      'Mozilla/5.0 (Android 14; Mobile; rv:133.0) Gecko/133.0 Firefox/133.0',
+      'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 EdgA/131.0.0.0',
+      'Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Mobile Safari/537.36 OPR/86.0.0.0',
+      'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/131.0.0.0 Mobile DuckDuckGo/5 Safari/537.36',
+      android,
+      UA.kindle,
+      'Opera/9.80 (Android; Opera Mini/7.5.33361/191.273; U; en) Presto/2.12.423 Version/12.16',
+      // The browsers inside the apps most ad clicks come from.
+      `${iphone} Mobile/22B83 Instagram 359.0.0.29.89 (iPhone15,3; iOS 18_1; en_US; en; scale=3.00; 1290x2796; 668221923)`,
+      `${android} Instagram 359.0.0.59.89 Android (34/14; 480dpi; 1080x2316; samsung; SM-S918U; dm3q; qcom; en_US; 669826120)`,
+      `${iphone} Mobile/22B83 [FBAN/FBIOS;FBAV/491.0.0.48.107;FBBV/668030421;FBDV/iPhone15,3;FBMD/iPhone;FBSN/iOS;FBSV/18.1;FBSS/3;FBID/phone;FBLC/en_US;FBOP/5;FBRV/671145567]`,
+      `${android} [FB_IAB/FB4A;FBAV/491.0.0.57.75;]`,
+      `${iphone} Mobile/22B83 [FBAN/MessengerLiteForiOS;FBAV/485.0.0.31.107;FBBV/664286114;FBDV/iPhone15,3;FBMD/iPhone;FBSN/iOS;FBSV/18.1;FBSS/3;FBID/phone;FBLC/en_US;FBOP/0]`,
+      `${iphone} Mobile/15E148 musical_ly_37.5.0 JsSdk/2.0 NetType/WIFI Channel/App Store ByteLocale/en Region/US isDarkMode/0 WKWebView/1 RevealType/Dialog BytedanceWebview/d8a21c6 FalconTag/`,
+      `${android} trill_370504 JsSdk/1.0 NetType/WIFI Channel/googleplay AppName/trill app_version/37.5.4 ByteLocale/en ByteFullLocale/en Region/US AppId/1180 BytedanceWebview/d8a21c6`,
+      `${iphone} Version/18.1 Mobile/15E148 Snapchat/13.20.0.39 (like Safari/8619.2.8.10.6, panda)`,
+      `${iphone} Mobile/15E148 [Pinterest/iOS]`,
+      `${iphone} Mobile/15E148 [LinkedInApp]/9.30.5568`,
+      // A program's name further along in a browser's own name proves nothing:
+      // an app can add the library it was built with after the browser's part.
+      `${android} okhttp/4.12.0`,
+      `${android} MyShopApp/3.1 (Java/17; node; python)`,
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 curl/8.5.0',
+    ];
+    expect(browsers.length).toBeGreaterThanOrEqual(30);
+    expect(new Set(browsers).size).toBe(browsers.length);
+    for (const ua of browsers) {
+      expect(isBotUserAgent(ua), ua).toBe(false);
+      expect(contextFrom(facts({ userAgent: ua })), ua).toMatchObject({ bot: false, sendable: true });
     }
   });
 
@@ -374,6 +491,8 @@ test.describe('the visitor behind a request', () => {
       ['staff browser', { cookie: 'bb_internal=1; _ga=GA1.1.1.2' }, 'internal'],
       ['robot', { userAgent: UA.googlebot }, 'bot'],
       ['test browser', { userAgent: UA.testBrowser }, 'bot'],
+      ['a command-line tool', { userAgent: 'curl/8.5.0' }, 'bot'],
+      ['a script', { userAgent: 'python-requests/2.31.0' }, 'bot'],
       ['no browser name', { userAgent: null }, 'bot'],
       ['Global Privacy Control', { secGpc: '1' }, 'optedOut'],
       ['the opt-out cookie', { cookie: '_ga=GA1.1.1.2; bb_optout=1' }, 'optedOut'],
@@ -404,16 +523,20 @@ test.describe('the visitor behind a request', () => {
       expect(ctx.meta).toEqual({ optedOut: true });
       expect(ctx.clickIds).toEqual({});
       // Our own reading of where they came from stays: it names an ad, not a person.
-      // It is read before the click ids are taken out, or this would say "(not an ad)".
       expect(ctx.channel).toBe('Instagram ad');
       expect(ctx.channelGroup).toBe('Paid Social');
 
       // The arrivals handed on to the routes hold no click id either, so nothing
-      // a route does with them later can store or send one.
-      const googleAd = { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', utm_term: 'mattress store', gad_campaignid: '2201', landing: '/sale-booking', at: '2026-12-01T10:00:00.000Z' };
-      const metaAd = { campaign_id: '120212345', adset_id: '120298765', ad_id: '120255555', referrer: 'https://l.instagram.com/', landing: '/', at: '2026-12-10T10:00:00.000Z' };
+      // a route does with them later can store or send one. Each keeps the kind
+      // of id it had, and nothing of its value.
+      const googleAd = { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', utm_term: 'mattress store', gad_campaignid: '2201', click_kinds: 'gclid', landing: '/sale-booking', at: '2026-12-01T10:00:00.000Z' };
+      const metaAd = { campaign_id: '120212345', adset_id: '120298765', ad_id: '120255555', click_kinds: 'fbclid', referrer: 'https://l.instagram.com/', landing: '/', at: '2026-12-10T10:00:00.000Z' };
       expect(ctx.credited).toEqual(metaAd);
       expect(ctx.attribution).toEqual({ first: googleAd, last: metaAd, path: [googleAd, metaAd, DIRECT, OWN_EMAIL] });
+      // So what is handed on still reads as the ad it was. Without the kind, this
+      // arrival is a link from instagram.com: "Instagram (not an ad)", Organic Social.
+      expect([channelLabel(ctx.credited!), channelGroup(ctx.credited)]).toEqual(['Instagram ad', 'Paid Social']);
+      expect(ctx.attribution!.path!.map((t) => channelLabel(t))).toEqual(JOURNEY.path!.map((t) => channelLabel(t)));
       const handedOn = JSON.stringify(ctx);
       for (const secret of ['Cj0-first_click', 'IwAR-Mixed_Case', 'Cj0-from_tag', '1234567890.1733400000', '1116446470', IP, 'iPhone']) {
         expect(handedOn, secret).not.toContain(secret);
@@ -425,14 +548,37 @@ test.describe('the visitor behind a request', () => {
       for (const secret of ['Cj0-first_click', 'IwAR-Mixed_Case', 'Cj0-from_tag', '1234567890.1733400000', '1116446470', IP, 'iPhone']) {
         expect(saved, secret).not.toContain(secret);
       }
-      // The arrivals are kept, each without its click id.
-      expect(row.touches).toEqual([
-        { utm_source: 'google', utm_medium: 'cpc', utm_campaign: 'sale', utm_term: 'mattress store', gad_campaignid: '2201', landing: '/sale-booking', at: '2026-12-01T10:00:00.000Z' },
-        { campaign_id: '120212345', adset_id: '120298765', ad_id: '120255555', referrer: 'https://l.instagram.com/', landing: '/', at: '2026-12-10T10:00:00.000Z' },
-        DIRECT,
-        OWN_EMAIL,
-      ]);
+      // The arrivals are kept, each without its click id and with the kind of id it had.
+      expect(row.touches).toEqual([googleAd, metaAd, DIRECT, OWN_EMAIL]);
+      // A report made from the saved row shares the credit as one made from the arrivals as sent.
+      for (const model of ['first', 'last', 'linear'] as const) expect(creditPath(row.touches, model), model).toEqual(creditPath(JOURNEY.path!, model));
     }
+  });
+
+  test('an ad known only by its click id is still an ad for an opted-out visitor', () => {
+    // A Meta ad whose link carried no tags, opened in an app that sends no referrer: the click id is all there is.
+    const metaAd: Touch = { fbclid: 'IwAR-Only_This', landing: '/sale-booking', at: '2026-12-10T10:00:00.000Z' };
+    const search: Touch = { referrer: 'https://www.google.com/', landing: '/', at: '2026-12-05T10:00:00.000Z' };
+    const attribution: Attribution = { first: search, last: metaAd, path: [search, metaAd, DIRECT] };
+    const asked = contextFrom(facts({ attribution }));
+    const optedOut = contextFrom(facts({ attribution, secGpc: '1' }));
+
+    const kept = { click_kinds: 'fbclid', landing: '/sale-booking', at: '2026-12-10T10:00:00.000Z' };
+    expect(optedOut).toMatchObject({ optedOut: true, credited: kept, channel: 'Facebook or Instagram ad', channelGroup: 'Paid Social', clickIds: {} });
+    expect(asked).toMatchObject({ credited: metaAd, channel: optedOut.channel, channelGroup: optedOut.channelGroup });
+
+    const row = contextRowFrom('booking', '4103', optedOut);
+    expect(row.touches).toEqual([search, kept, DIRECT]);
+    expect(JSON.stringify(row)).not.toContain('IwAR');
+    // Without the kind, the saved arrival is a landing page and a time. It read
+    // as a typed address, stood back, and "First visit" and "Shared" gave the
+    // booking to the search alone.
+    expect(isDirect(kept)).toBe(false);
+    expect(isDirect({ landing: kept.landing, at: kept.at })).toBe(true);
+    for (const model of ['first', 'last', 'linear'] as const) {
+      expect(creditPath(row.touches, model), model).toEqual(creditPath(attribution.path!, model));
+    }
+    expect(creditPath(row.touches, 'linear').map((s) => channelGroup(row.touches[s.index]))).toEqual(['Organic Search', 'Paid Social']);
   });
 
   test('the credited arrival is the latest that was not direct and not our own', () => {
@@ -745,6 +891,171 @@ test.describe('the row saved with a conversion', () => {
     expect(cents(Number.NaN)).toBeNull();
     expect(cents(Number.POSITIVE_INFINITY)).toBeNull();
     expect(cents(1e12)).toBeNull();
+  });
+});
+
+test.describe('the first visit, saved with a conversion for its date', () => {
+  // Typed the address on Nov 20. The browser remembers that as the first visit,
+  // and lists only the arrivals that came from somewhere after it.
+  const TYPED: Touch = { landing: '/', at: '2026-11-20T10:00:00.000Z' };
+  const LISTED = [GOOGLE_AD, META_AD, DIRECT, OWN_EMAIL];
+  const saved = (attribution: Attribution, over: Partial<RequestFacts> = {}) => contextRowFrom('booking', '4201', contextFrom(facts({ attribution, ...over })));
+
+  test('a first visit made by typing the address is saved in front of the arrivals', () => {
+    const attribution: Attribution = { first: TYPED, last: META_AD, path: LISTED };
+    const row = saved(attribution);
+    expect(row.touches).toEqual([{ ...TYPED, date_only: true }, ...LISTED]);
+    // Nothing else about the row or the visitor changes: the ad still has the booking.
+    const without = contextFrom(facts({ attribution: { last: META_AD, path: LISTED } }));
+    const ctx = contextFrom(facts({ attribution }));
+    expect({ credited: ctx.credited, channel: ctx.channel, channelGroup: ctx.channelGroup }).toEqual({ credited: META_AD, channel: 'Instagram ad', channelGroup: 'Paid Social' });
+    expect({ credited: ctx.credited, channel: ctx.channel, channelGroup: ctx.channelGroup }).toEqual({ credited: without.credited, channel: without.channel, channelGroup: without.channelGroup });
+    expect({ ...row, touches: [] }).toEqual({ ...contextRowFrom('booking', '4201', without), touches: [] });
+    // The sent arrivals themselves are handed on as they came.
+    expect(ctx.attribution).toEqual(attribution);
+  });
+
+  test('only a first visit that is missing from the list and came before all of it', () => {
+    // It is one of the listed arrivals already.
+    expect(saved({ first: GOOGLE_AD, last: META_AD, path: LISTED }).touches).toEqual(LISTED);
+    expect(saved({ first: META_AD, path: LISTED }).touches).toEqual(LISTED);
+    // After 90 days the browser starts its first visit afresh. That one is newer
+    // than what is listed, and says nothing about when the visitor first came.
+    const afresh: Touch = { landing: '/', at: '2026-12-12T10:00:00.000Z' };
+    expect(saved({ first: afresh, last: META_AD, path: LISTED }).touches).toEqual(LISTED);
+    expect(saved({ first: { landing: '/', at: GOOGLE_AD.at }, path: LISTED }).touches).toEqual(LISTED);
+    // A time that cannot be read cannot be shown to be the earliest.
+    for (const at of [undefined, 'last tuesday', '']) expect(saved({ first: { landing: '/first', at }, path: LISTED }).touches, String(at)).toEqual(LISTED);
+    expect(saved({ first: TYPED, path: [{ utm_source: 'partner', landing: '/' }] }).touches).toEqual([{ utm_source: 'partner', landing: '/' }]);
+    // With no list at all, the first and the latest arrival are the list, as before.
+    expect(saved({ first: TYPED, last: META_AD }).touches).toEqual([TYPED, META_AD]);
+    expect(saved({ first: TYPED }).touches).toEqual([TYPED]);
+    // The earliest listed arrival is what it is compared with, wherever it sits.
+    const early: Touch = { utm_source: 'partner', utm_medium: 'referral', landing: '/', at: '2026-11-10T10:00:00.000Z' };
+    expect(saved({ first: TYPED, path: [GOOGLE_AD, early] }).touches).toEqual([GOOGLE_AD, early]);
+  });
+
+  test('a first visit that was an ad and has dropped off the end of a long list is saved the same way', () => {
+    const firstAd: Touch = { gclid: 'Cj0-very_first', utm_source: 'google', utm_medium: 'cpc', landing: '/sale-booking', at: '2026-10-01T10:00:00.000Z' };
+    const many = Array.from({ length: 20 }, (_, i): Touch => ({ utm_source: 'partner', utm_campaign: `c${i}`, landing: '/', at: `2026-12-${String(i + 1).padStart(2, '0')}T10:00:00.000Z` }));
+    const row = saved({ first: firstAd, last: many[19], path: many });
+    expect(row.touches).toHaveLength(21);
+    expect(row.touches[0]).toEqual({ ...firstAd, date_only: true });
+    expect(row.touches.slice(1)).toEqual(many);
+    // It is there for its date. The credit is shared over the 20 listed arrivals, as it always was.
+    for (const model of ['first', 'last', 'linear'] as const) {
+      expect(creditPath(row.touches, model).map((s) => [row.touches[s.index], s.weight]), model).toEqual(creditPath(many, model).map((s) => [many[s.index], s.weight]));
+    }
+    expect(row).toMatchObject({ channel: 'partner', utm_campaign: 'c19' });
+
+    // For an opted-out visitor it loses its click id like every other arrival.
+    const quiet = saved({ first: firstAd, last: many[19], path: many }, { secGpc: '1' });
+    expect(quiet.touches[0]).toEqual({ utm_source: 'google', utm_medium: 'cpc', landing: '/sale-booking', at: '2026-10-01T10:00:00.000Z', click_kinds: 'gclid', date_only: true });
+    expect(JSON.stringify(quiet)).not.toContain('Cj0-very_first');
+  });
+
+  test('only the server marks an entry as there for its date', () => {
+    // A browser that sends the mark on its own arrivals does not get them left out of the credit.
+    const marked = { ...GOOGLE_AD, date_only: true };
+    const sent = sanitizeAttribution({ first: marked, last: marked, path: [marked, { ...META_AD, date_only: 'yes' }] });
+    expect(sent).toEqual({ first: GOOGLE_AD, last: GOOGLE_AD, path: [GOOGLE_AD, META_AD] });
+    expect(saved({ first: marked, path: [marked, META_AD] }).touches).toEqual([GOOGLE_AD, META_AD]);
+    // Read back from our own records, the mark is kept: that is where the reports find it.
+    expect(sanitizeTouch({ ...TYPED, date_only: true })).toEqual({ ...TYPED, date_only: true });
+    expect(sanitizeTouch({ ...TYPED, date_only: 'true' })).toEqual(TYPED);
+    expect(sanitizeTouch({ date_only: true })).toBeUndefined();
+  });
+
+  test('whatever the arrivals, saving the first visit changes nothing about who gets the credit', () => {
+    // Every kind of arrival the credit rules tell apart.
+    const kinds: Touch[] = [
+      { gclid: 'g', utm_source: 'google', utm_medium: 'cpc', landing: '/sale-booking' },
+      { fbclid: 'f', landing: '/' },
+      { click_kinds: 'ttclid', landing: '/' },
+      { referrer: 'https://www.google.com/', landing: '/blog' },
+      { landing: '/appointment' },
+      { utm_campaign: 'half-tagged', landing: '/studio' },
+      { utm_source: 'busby', utm_medium: 'email', landing: '/appointment', owned: true },
+      { referrer: 'https://www.paypal.com/checkoutnow', landing: '/checkout/success' },
+    ];
+    const day = (n: number) => new Date(Date.UTC(2026, 10, 1) + n * 86_400_000).toISOString();
+    // As the server holds it after its own cleaning, so two of them can be compared letter for letter.
+    const arrival = (kind: Touch, over: Partial<Touch>): Touch => sanitizeTouch({ ...kind, ...over })!;
+    // Every list of one to four of them, oldest first, a day apart from Nov 11.
+    let lists: Touch[][] = [[]];
+    const paths: Touch[][] = [];
+    for (let length = 1; length <= 4; length++) {
+      lists = lists.flatMap((list) => kinds.map((kind) => [...list, arrival(kind, { at: day(10 + list.length) })]));
+      paths.push(...lists);
+    }
+    expect(paths).toHaveLength(8 + 64 + 512 + 4096);
+    // The first visit the browser remembers beside the list: none, one of each
+    // kind from before the list began, one from after it began, or the list's own first arrival.
+    const firsts = (path: Touch[]): Array<Touch | undefined> => [
+      undefined,
+      ...kinds.map((kind) => arrival(kind, { landing: '/first', at: day(1) })),
+      arrival({}, { landing: '/first', at: day(12) }),
+      path[0],
+    ];
+
+    const view = (list: Touch[], shares: Array<{ index: number; weight: number }>) => shares.map((s) => [list[s.index], s.weight]);
+    const broken: string[] = [];
+    let headed = 0;
+    let checked = 0;
+    for (const path of paths) {
+      // How it was before the first visit was saved: the list alone decided everything.
+      const before = {
+        credited: creditedArrival({ path }),
+        first: view(path, creditPath(path, 'first')),
+        last: view(path, creditPath(path, 'last')),
+        linear: view(path, creditPath(path, 'linear')),
+      };
+      for (const first of firsts(path)) {
+        const ctx = contextFrom(facts({ attribution: { first, last: path[path.length - 1], path } }));
+        const row = contextRowFrom('booking', '4202', ctx);
+        const head = row.touches[0]?.date_only ? row.touches[0] : undefined;
+        const expectHead = Boolean(first && first !== path[0] && first.at === day(1));
+        const after = {
+          credited: ctx.credited,
+          first: view(row.touches, creditPath(row.touches, 'first')),
+          last: view(row.touches, creditPath(row.touches, 'last')),
+          linear: view(row.touches, creditPath(row.touches, 'linear')),
+        };
+        const same =
+          JSON.stringify(after) === JSON.stringify(before) &&
+          ctx.channel === channelLabel(before.credited!) &&
+          ctx.channelGroup === channelGroup(before.credited) &&
+          row.channel === ctx.channel &&
+          row.channel_group === ctx.channelGroup &&
+          // The saved credit and the report by "the last ad or link" still name the same arrival.
+          JSON.stringify(after.last) === JSON.stringify([[ctx.credited, 1]]) &&
+          JSON.stringify(row.touches.slice(head ? 1 : 0)) === JSON.stringify(path) &&
+          Boolean(head) === expectHead &&
+          (!head || JSON.stringify(head) === JSON.stringify(sanitizeTouch({ ...first, date_only: true }))) &&
+          row.touches.filter((t) => t.date_only).length === (head ? 1 : 0);
+        if (!same) broken.push(JSON.stringify({ first, path }));
+        if (head) headed += 1;
+        checked += 1;
+      }
+    }
+    expect(broken.slice(0, 5)).toEqual([]);
+    expect(checked).toBe(paths.length * 11);
+    // Eight of the eleven first visits are saved in front of every list.
+    expect(headed).toBe(paths.length * 8);
+
+    // The cases the rule about standing back does not settle by itself: a first
+    // visit by typed address before a list of nothing but our own emails.
+    const typed: Touch = { landing: '/', at: day(1) };
+    const ownEmail: Touch = { utm_source: 'busby', utm_medium: 'email', landing: '/appointment', owned: true, at: day(11) };
+    const headedList = contextRowFrom('booking', '4203', contextFrom(facts({ attribution: { first: typed, path: [ownEmail] } }))).touches;
+    expect(headedList).toEqual([{ ...typed, date_only: true }, ownEmail]);
+    for (const model of ['first', 'last', 'linear'] as const) expect(creditPath(headedList, model), model).toEqual([{ index: 1, weight: 1 }]);
+    // The same typed visit as an ordinary entry of a list (a page opened before
+    // the list was kept sends it that way) is shared with, as it always was.
+    expect(creditPath([typed, ownEmail], 'first')).toEqual([{ index: 0, weight: 1 }]);
+    expect(creditPath([typed, ownEmail], 'linear').map((s) => s.index)).toEqual([0, 1]);
+    // An entry kept for its date gets the credit only when it is all there is. The site never saves such a list.
+    expect(creditPath([{ ...typed, date_only: true }], 'last')).toEqual([{ index: 0, weight: 1 }]);
   });
 });
 
@@ -1088,7 +1399,8 @@ test.describe('the bucket a visit belongs in', () => {
  * the site stored then. Taken by running the old function (lib/attribution.ts
  * at commit a1223b3) on each touch. These names are saved with every order and
  * booking; if one changed, the same source would show as two rows in a report.
- * One was changed all the same, and its row says so: Gemini.
+ * Two were changed all the same, and their rows say so: Gemini, and a link
+ * whose medium is "email" on a source named for Facebook.
  */
 const OLD_LABELS: Array<[Touch, string]> = [
   [{ gclid: 'abc' }, 'Google ad'],
@@ -1106,7 +1418,11 @@ const OLD_LABELS: Array<[Touch, string]> = [
   [{ utm_source: 'fb', utm_medium: 'cpc' }, 'Facebook ad'],
   [{ utm_source: 'facebook', fbclid: 'xyz' }, 'Facebook ad'],
   [{ utm_source: 'facebook', utm_medium: 'social' }, 'Facebook (not an ad)'],
-  [{ utm_source: 'facebook', utm_medium: 'email' }, 'Facebook (not an ad)'],
+  // The second name in this table that was changed on purpose. It used to read
+  // "Facebook (not an ad)" while the same link sat in the Email bucket (the
+  // medium decides the bucket). A name must not deny its own bucket, so the
+  // medium now names the link as well. Hardly any link is tagged this way.
+  [{ utm_source: 'facebook', utm_medium: 'email' }, 'Email'],
   [{ utm_source: 'meta', utm_medium: 'ads' }, 'Meta ad'],
   [{ utm_source: 'an', utm_medium: 'paid' }, 'Meta Audience Network ad'],
   [{ utm_source: 'msg' }, 'Messenger (not an ad)'],
@@ -1218,9 +1534,137 @@ const NEW_LABELS: Array<[Touch, string]> = [
   [{ utm_source: 'partner', utm_medium: 'offline' }, 'Offline ad or printed piece'],
 ];
 
+/**
+ * Links whose name used to deny the bucket they were counted in, with the name
+ * and the bucket each has now. The bucket of every one is as it was: only the
+ * name moved, to where the bucket already stood.
+ */
+const AGREED_LABELS: Array<[Touch, string, ChannelGroup]> = [
+  // A medium that names its channel outright names the link, before the site in its source does.
+  // Each of these read "Facebook (not an ad)" or "Instagram (not an ad)".
+  [{ utm_source: 'facebook', utm_medium: 'qr' }, 'QR code', 'Offline'],
+  [{ utm_source: 'instagram', utm_medium: 'email' }, 'Email', 'Email'],
+  [{ utm_source: 'facebook', utm_medium: 'email' }, 'Email', 'Email'],
+  [{ utm_source: 'Instagram', utm_medium: 'SMS' }, 'Text message', 'SMS'],
+  [{ utm_source: 'ig', utm_medium: 'direct_mail' }, 'Mailer', 'Offline'],
+  [{ utm_source: 'fb', utm_medium: 'flyer' }, 'Flyer', 'Offline'],
+  [{ utm_source: 'facebook', utm_medium: 'tv' }, 'TV', 'Offline'],
+  [{ utm_source: 'meta', utm_medium: 'offline' }, 'Offline ad or printed piece', 'Offline'],
+  [{ utm_source: 'messenger', utm_medium: 'ai-assistant' }, 'AI assistant', 'AI Assistant'],
+  // Facebook adds its click id to every link shared there. Next to such a
+  // medium it proves no ad. These read "Facebook ad" and "Facebook or Instagram ad".
+  [{ utm_source: 'facebook', utm_medium: 'email', fbclid: 'x' }, 'Email', 'Email'],
+  [{ utm_source: 'newsletter', utm_medium: 'email', fbclid: 'x' }, 'Email', 'Email'],
+  [{ utm_source: 'klaviyo', utm_medium: 'sms', fbclid: 'x', referrer: 'https://l.facebook.com/l.php' }, 'Text message', 'SMS'],
+  [{ utm_medium: 'qr', fbclid: 'x' }, 'QR code', 'Offline'],
+  // A social ad in so many words is never a search ad. These read "Google ad"
+  // and "Microsoft (Bing) ad"; now they show their tags, as any site without a
+  // rule of its own does ("tiktok / paid_social" in the table above).
+  [{ utm_source: 'google', utm_medium: 'paid_social' }, 'google / paid_social', 'Paid Social'],
+  [{ utm_source: 'Google', utm_medium: 'paid-social' }, 'Google / paid-social', 'Paid Social'],
+  [{ utm_source: 'bing', utm_medium: 'paidsocial' }, 'bing / paidsocial', 'Paid Social'],
+  [{ utm_source: 'microsoft', utm_medium: 'paid_social' }, 'microsoft / paid_social', 'Paid Social'],
+  // "paid social" with a space was a social ad to the bucket and "not an ad" to the name.
+  [{ utm_source: 'instagram', utm_medium: 'paid social' }, 'Instagram ad', 'Paid Social'],
+];
+
+/** What stays as it was: where a click id or a paid medium proves the ad, the ad's own name stands. */
+const STILL_NAMED_BY_THE_AD: Array<[Touch, string, ChannelGroup]> = [
+  [{ utm_source: 'instagram', utm_medium: 'paid_social' }, 'Instagram ad', 'Paid Social'],
+  [{ utm_source: 'facebook', utm_medium: 'cpc', fbclid: 'x' }, 'Facebook ad', 'Paid Social'],
+  [{ utm_source: 'facebook', fbclid: 'x' }, 'Facebook ad', 'Paid Social'],
+  [{ fbclid: 'x', referrer: 'https://l.instagram.com/' }, 'Instagram ad', 'Paid Social'],
+  [{ utm_source: 'google', utm_medium: 'cpc' }, 'Google ad', 'Paid Search'],
+  [{ utm_source: 'google', utm_medium: 'display' }, 'Google ad', 'Display'],
+  [{ utm_source: 'bing', utm_medium: 'cpc' }, 'Microsoft (Bing) ad', 'Paid Search'],
+  // Google's own click id outranks any tag, for the name and for the bucket alike.
+  [{ utm_source: 'facebook', utm_medium: 'qr', gclid: 'x' }, 'Google ad', 'Paid Search'],
+  [{ utm_source: 'google', utm_medium: 'paid_social', gclid: 'x' }, 'Google ad', 'Paid Search'],
+  [{ utm_source: 'newsletter', utm_medium: 'email', ttclid: 'x' }, 'TikTok ad', 'Paid Social'],
+  // Our own email is an email. Its bucket says whose.
+  [{ utm_source: 'busby', utm_medium: 'email', fbclid: 'x' }, 'Email', 'Own'],
+];
+
+/**
+ * The buckets a plain name can sit in without saying something the bucket
+ * denies. A name that is only the link's own tags ("partner / cpc") claims
+ * nothing, so it fits anywhere: undefined.
+ */
+function bucketsFor(name: string): ChannelGroup[] | undefined {
+  const paid: ChannelGroup[] = ['Paid Search', 'Paid Social', 'Paid Shopping', 'Display', 'Paid Other'];
+  const offlineNames = new Set(UTM_VOCAB.offlineMediums.map((medium) => channelLabel({ utm_source: 'partner', utm_medium: medium })));
+  // An ad on a search engine can be a search ad, a banner or a shopping ad. It is never a social ad.
+  if (name === 'Google ad' || name === 'Microsoft (Bing) ad') return ['Paid Search', 'Display', 'Paid Shopping'];
+  // An ad on a social network can be a social ad or a banner. It is never a search ad.
+  if (/^(Facebook|Instagram|Meta|Messenger|Meta Audience Network|Facebook or Instagram|TikTok|X|LinkedIn|Pinterest|Snapchat|Reddit) ad$/.test(name)) return ['Paid Social', 'Display'];
+  if (name.endsWith(' ad')) return paid;
+  if (name.endsWith('search (not an ad)')) return ['Organic Search'];
+  if (name.endsWith('(not an ad)')) return ['Organic Social'];
+  // Ours or somebody else's: the bucket "Own" says whose email it was, not that it was none.
+  if (name === 'Email') return ['Email', 'Own'];
+  if (name === 'Text message') return ['SMS', 'Own'];
+  if (name.endsWith('(AI assistant)') || name === 'AI assistant') return ['AI Assistant', 'Own'];
+  if (offlineNames.has(name)) return ['Offline', 'Own'];
+  if (name.startsWith('Direct visit')) return ['Direct'];
+  if (name.startsWith('Link on ') || name === 'Yelp') return ['Referral', 'Organic Social', 'Organic Search', 'Organic Shopping'];
+  return undefined;
+}
+
 test.describe('the plain name of a visit', () => {
   test('names given before this change are unchanged', () => {
     for (const [touch, label] of OLD_LABELS) expect(channelLabel(touch), JSON.stringify(touch)).toBe(label);
+  });
+
+  test('a medium that names its channel names the visit before the site does, so the name agrees with the bucket', () => {
+    for (const [touch, label, group] of [...AGREED_LABELS, ...STILL_NAMED_BY_THE_AD]) {
+      expect(channelLabel(touch), JSON.stringify(touch)).toBe(label);
+      expect(channelGroup(touch), JSON.stringify(touch)).toBe(group);
+      expect(bucketsFor(label) ?? [group], `${label} in ${group}`).toContain(group);
+    }
+    // What the three used to say, to show the check below would have caught them.
+    expect(bucketsFor('Facebook (not an ad)')).not.toContain('Offline');
+    expect(bucketsFor('Instagram (not an ad)')).not.toContain('Email');
+    expect(bucketsFor('Google ad')).not.toContain('Paid Social');
+  });
+
+  test('for every source and medium the link builder offers, the name and the bucket it shows do not contradict each other', () => {
+    const sources = UTM_VOCAB.sources.map((s) => s.value);
+    // The builder's own words, then the words a hand-made link uses for the same things, then no medium at all.
+    const offered: readonly string[] = UTM_VOCAB.mediums.map((m) => m.value);
+    const mediums = [...offered, ...UTM_VOCAB.offlineMediums, 'text', 'e-mail', 'ai-assistant', 'paid-social', 'paid social', 'paidsocial', 'ppc', 'organic', undefined];
+    const contradictions: string[] = [];
+    const judge = (what: string, source: string, shown: { name: string; group: ChannelGroup }) => {
+      const fits = bucketsFor(shown.name);
+      if (fits && !fits.includes(shown.group)) contradictions.push(`${what}: "${shown.name}" in ${shown.group}`);
+      // Only a name made of the link's own tags may go unjudged: it claims nothing.
+      if (!fits && !shown.name.toLowerCase().startsWith(source)) contradictions.push(`${what}: "${shown.name}" is not judged`);
+    };
+    let checked = 0;
+    for (const source of sources) {
+      for (const medium of mediums) {
+        const what = `${source} / ${medium}`;
+        const tags = { utm_source: source, ...(medium ? { utm_medium: medium } : {}) };
+        // What the link builder shows next to the link it makes.
+        const shown = linkChannel(tags);
+        judge(what, source, shown);
+        // A word the builder offers is saved as written, so a visit through the
+        // link is named and counted exactly as the builder showed.
+        if (!medium || offered.includes(medium)) expect({ group: channelGroup(tags), name: channelLabel(tags) }, what).toEqual(shown);
+        // What a visit is saved as, however the link was typed.
+        for (const typed of [tags, { utm_source: source.toUpperCase(), ...(medium ? { utm_medium: medium.toUpperCase() } : {}) }]) {
+          judge(what, source, { name: channelLabel(typed), group: channelGroup(typed) });
+          // The same link clicked on Facebook, which adds its click id to every link.
+          // Where the medium names the channel outright, the id proves nothing either way.
+          if (medium && (['email', 'e-mail', 'sms', 'text', 'ai-assistant'].includes(medium) || UTM_VOCAB.offlineMediums.some((m) => m === medium))) {
+            const clicked: Touch = { ...typed, fbclid: 'x' };
+            judge(`${what} with a Meta click id`, source, { name: channelLabel(clicked), group: channelGroup(clicked) });
+          }
+          checked += 1;
+        }
+      }
+    }
+    expect(contradictions).toEqual([]);
+    expect(checked).toBeGreaterThan(2 * UTM_VOCAB.sources.length * UTM_VOCAB.mediums.length);
   });
 
   test('new names: other ad platforms, AI assistants, email, text message, things off the internet', () => {
@@ -1239,6 +1683,120 @@ test.describe('the plain name of a visit', () => {
       expect(channelLabel({ utm_source: source }), source).toBe(source);
       expect(channelLabel({ utm_source: source, utm_medium: 'cpc' }), source).toBe(`${source} / cpc`);
       expect(channelGroup({ utm_source: source }), source).toBe('Referral');
+    }
+  });
+});
+
+// ── What is left when a click id is taken out ───────────────────────────────
+
+test.describe('an arrival whose click ids were taken out', () => {
+  test('keeps the names of the kinds it had, and never a value', () => {
+    const ad: Touch = { gclid: 'Cj0-Secret_1', fbclid: 'IwAR-Secret_2', utm_campaign: 'sale', landing: '/', at: '2026-12-01T10:00:00.000Z' };
+    expect(withoutClickIds(ad)).toEqual({ click_kinds: 'gclid fbclid', utm_campaign: 'sale', landing: '/', at: '2026-12-01T10:00:00.000Z' });
+    expect(CLICK_KINDS_KEY).toBe('click_kinds');
+    // The arrival handed in is left as it was.
+    expect(ad.gclid).toBe('Cj0-Secret_1');
+    // Every kind, always in the order of the one list, whatever order they came in.
+    const all: Touch = {};
+    for (const key of [...CLICK_ID_KEYS].reverse()) all[key] = `v-${key}`;
+    expect(withoutClickIds(all)).toEqual({ click_kinds: CLICK_ID_KEYS.join(' ') });
+    // Taking them out twice changes nothing more, and kinds noted earlier are kept when a new id goes.
+    expect(withoutClickIds(withoutClickIds(ad))).toEqual(withoutClickIds(ad));
+    expect(withoutClickIds({ click_kinds: 'fbclid', gclid: 'x', landing: '/' })).toEqual({ click_kinds: 'gclid fbclid', landing: '/' });
+    // Nothing to take out, nothing noted.
+    expect(withoutClickIds({ utm_source: 'google', landing: '/' })).toEqual({ utm_source: 'google', landing: '/' });
+    expect(withoutClickIds({})).toEqual({});
+  });
+
+  test('a browser can send the names, and only the names', () => {
+    const kinds = (value: unknown) => sanitizeTouch({ landing: '/', click_kinds: value })?.click_kinds;
+    expect(kinds('gclid')).toBe('gclid');
+    expect(kinds('fbclid gclid')).toBe('gclid fbclid');
+    expect(kinds('  gclid   gclid\tfbclid\n')).toBe('gclid fbclid');
+    expect(kinds(CLICK_ID_KEYS.join(' '))).toBe(CLICK_ID_KEYS.join(' '));
+    // A click id put where a name belongs, or anything else that is not a name from the list, is dropped.
+    expect(kinds('Cj0KCQiA-abc_123')).toBeUndefined();
+    expect(kinds('gclid Cj0KCQiA-abc_123 fbclid=IwAR2F4 <script> utm_source')).toBe('gclid');
+    expect(kinds('GCLID')).toBeUndefined();
+    expect(kinds('gclid,fbclid')).toBeUndefined();
+    for (const junk of [7, true, null, ['gclid'], { gclid: 1 }, '']) expect(kinds(junk), JSON.stringify(junk)).toBeUndefined();
+    // Names alone are an arrival: an ad brought this visitor, and that is all that is known.
+    expect(sanitizeTouch({ click_kinds: 'fbclid' })).toEqual({ click_kinds: 'fbclid' });
+    expect(sanitizeTouch({ click_kinds: 'nothing we know' })).toBeUndefined();
+    // They are never taken for a click id to send.
+    const ctx = contextFrom(facts({ attribution: { first: { click_kinds: 'gclid fbclid', landing: '/' }, path: [{ click_kinds: 'gclid fbclid', landing: '/' }] } }));
+    expect(ctx.clickIds).toEqual({});
+    expect(ctx.meta.fbc).toBeUndefined();
+    expect(ctx).toMatchObject({ channel: 'Google ad', channelGroup: 'Paid Search', sendable: true });
+  });
+
+  test('has the same name, the same bucket and the same standing as it had with them, over thousands of arrivals', () => {
+    const sources = [undefined, 'google', 'Google', 'bing', 'facebook', 'ig', 'instagram', 'tiktok', 'partner', 'newsletter', 'busby', 'chatgpt.com'];
+    const mediums = [undefined, 'cpc', 'paid_social', 'display', 'shopping', 'social', 'email', 'sms', 'qr', 'referral', 'organic'];
+    const referrers = [undefined, 'https://www.google.com/', 'https://l.instagram.com/', 'https://m.facebook.com/', 'https://www.paypal.com/checkoutnow', 'https://example.org/blog', 'https://chatgpt.com/'];
+    const extras: Array<Partial<Touch>> = [{}, { gad_source: '1' }, { owned: true }, { utm_campaign: 'spring' }];
+    // No id, each kind alone, and some that come together.
+    const ids: Array<Partial<Touch>> = [
+      {},
+      ...CLICK_ID_KEYS.map((key) => ({ [key]: `id-${key}` })),
+      { gclid: 'g', fbclid: 'f' },
+      { fbclid: 'f', ttclid: 't' },
+      { srsltid: 's', gclid: 'g' },
+      { msclkid: 'm', dclid: 'd', srsltid: 's' },
+    ];
+    const differences: string[] = [];
+    let checked = 0;
+    for (const utm_source of sources) {
+      for (const utm_medium of mediums) {
+        for (const referrer of referrers) {
+          for (const extra of extras) {
+            for (const id of ids) {
+              const before: Touch = { ...extra, ...id, landing: '/sale-booking', at: '2026-12-01T10:00:00.000Z' };
+              if (utm_source) before.utm_source = utm_source;
+              if (utm_medium) before.utm_medium = utm_medium;
+              if (referrer) before.referrer = referrer;
+              const after = withoutClickIds(before);
+              checked += 1;
+              const same =
+                channelLabel(after) === channelLabel(before) &&
+                channelGroup(after) === channelGroup(before) &&
+                isDirect(after) === isDirect(before) &&
+                standsBack(after) === standsBack(before) &&
+                CLICK_ID_KEYS.every((key) => !(key in after) && cameWithClickId(after, key) === Boolean(before[key]));
+              if (!same) differences.push(JSON.stringify(before));
+            }
+          }
+        }
+      }
+    }
+    expect(checked).toBeGreaterThan(50_000);
+    expect(differences).toEqual([]);
+
+    // The check has teeth: with the names gone as well (how it was before), these are no longer what they were.
+    const stripped = (t: Touch): Touch => {
+      const out = withoutClickIds(t);
+      delete out.click_kinds;
+      return out;
+    };
+    const metaAd: Touch = { fbclid: 'x', referrer: 'https://l.instagram.com/', landing: '/' };
+    expect([channelLabel(metaAd), channelGroup(metaAd)]).toEqual(['Instagram ad', 'Paid Social']);
+    expect([channelLabel(stripped(metaAd)), channelGroup(stripped(metaAd))]).toEqual(['Instagram (not an ad)', 'Organic Social']);
+    expect([channelLabel(withoutClickIds(metaAd)), channelGroup(withoutClickIds(metaAd))]).toEqual(['Instagram ad', 'Paid Social']);
+    const bareAd: Touch = { ttclid: 'x', landing: '/' };
+    expect([isDirect(bareAd), isDirect(stripped(bareAd)), isDirect(withoutClickIds(bareAd))]).toEqual([false, true, false]);
+    expect([standsBack(bareAd), standsBack(stripped(bareAd)), standsBack(withoutClickIds(bareAd))]).toEqual([false, true, false]);
+
+    // And the credit for a booking goes to the same arrivals, under every rule.
+    const paths: Touch[][] = [
+      [{ referrer: 'https://www.google.com/', landing: '/' }, bareAd, { landing: '/appointment' }],
+      [metaAd, { gclid: 'g', landing: '/' }, { utm_source: 'busby', utm_medium: 'email' }],
+      [{ landing: '/' }, { fbclid: 'f', landing: '/' }, { referrer: 'https://www.paypal.com/checkoutnow' }],
+      [{ srsltid: 's' }, { dclid: 'd' }],
+    ];
+    for (const path of paths) {
+      const cleaned = path.map(withoutClickIds);
+      for (const model of ['first', 'last', 'linear'] as const) expect(creditPath(cleaned, model), model).toEqual(creditPath(path, model));
+      expect(creditedArrival({ path: cleaned })).toEqual(withoutClickIds(creditedArrival({ path })!));
     }
   });
 });
