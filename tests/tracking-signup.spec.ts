@@ -10,12 +10,18 @@ import {
   quizMatch,
   signupEmail,
   signupTags,
+  type SignupBody,
 } from '../lib/lead-shapes';
+import { insertContext, selectContext } from '../lib/marketing-queries';
 import { sha256 } from '../lib/order-events';
-import { contextFrom, type RequestFacts } from '../lib/request-shapes';
-import { metaEventBody } from '../lib/server-event-shapes';
+import { calculateResult, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
+import { contextFrom, contextRowFrom, type RequestFacts } from '../lib/request-shapes';
+import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
+import { metaEventBody, type MetaEventInput } from '../lib/server-event-shapes';
 import { SIGNUP_SOURCES, signupMethod, signupSource } from '../lib/signup-shapes';
+import { reportSignupWith, signupWith, type SignupSteps } from '../lib/signup-steps';
 import { test, expect, watch, hydrated, withGpc, LOCAL, type Sent } from './helpers';
+import { makeTestDb, type TestDb } from './pg';
 
 /**
  * Email signups: the sleep guide page, the newsletter box in the footer, and
@@ -28,11 +34,15 @@ import { test, expect, watch, hydrated, withGpc, LOCAL, type Sent } from './help
  * - the form sends where the visitor came from, and the quiz sends only which
  *   bed and which firmness, never the answers or any wording;
  * - when the server cannot save the signup, the form says so and counts nothing;
- * - the server uses nothing from the request as it stands (lib/lead-shapes.ts).
+ * - the server uses nothing from the request as it stands (lib/lead-shapes.ts);
+ * - a signup that IS saved gets the right answer, the right email, its origin
+ *   saved next to it and, if switched on, one report to Meta (lib/signup-steps.ts).
  *
  * The browser tests answer the signup post themselves unless they say "real
  * route". The real route runs on the test server, which has no database, so it
- * can save nothing and email nobody.
+ * can save nothing and email nobody. What happens when a signup is saved is
+ * tested at the end of this file, where the route's own steps run against a
+ * real database inside the test.
  *
  * Run with: npm run build && npm run test:tracking
  */
@@ -425,6 +435,12 @@ test.describe('when the signup cannot be saved (real route, no database)', () =>
     // An address far longer than any real one.
     const long = await request.post(url, { data: { email: `${'a'.repeat(300)}@example.invalid` } });
     expect(long.status()).toBe(400);
+    // An address holding an invisible or broken character: refused here, not at the save.
+    for (const email of ['a@b.co\u0000', 'a\u0007b@example.invalid', 'a\ud83d@example.invalid']) {
+      const res = await request.post(url, { data: { email } });
+      expect(res.status(), JSON.stringify(email)).toBe(400);
+      expect(await res.json(), JSON.stringify(email)).toEqual(BAD_EMAIL);
+    }
 
     // A good address reaches the save, which this server cannot do.
     const good = await request.post(url, {
@@ -517,6 +533,23 @@ test.describe('reading a signup request', () => {
     }
   });
 
+  test('an address holding an invisible or broken character is not an address', () => {
+    // An invisible control character, anywhere. Only a script sends one.
+    for (const bad of ['a@b.co\u0000', '\u0000a@b.co', 'a\u0000b@example.com', 'a\u0007@example.com', 'a@exa\u001bmple.com', 'a@b.co\u007f']) {
+      expect(signupEmail(bad), JSON.stringify(bad)).toBeUndefined();
+    }
+    // Half of a two-part character, without its other half.
+    for (const bad of ['a\ud83d@example.com', 'a@exam\ude00ple.com', 'a@example.com\ud83d']) {
+      expect(signupEmail(bad), JSON.stringify(bad)).toBeUndefined();
+    }
+    // Asked twice, the answer is the same (the check keeps no memory between calls).
+    expect(signupEmail('a@b.co\u0000')).toBeUndefined();
+    expect(signupEmail('fine@example.com')).toBe('fine@example.com');
+    expect(signupEmail('a@b.co\u0000')).toBeUndefined();
+    // A line break at the end is only space around the address, as before.
+    expect(signupEmail('fine@example.com\r\n')).toBe('fine@example.com');
+  });
+
   test('an ad tag is kept as short plain text or not at all', () => {
     expect(cleanTag('facebook')).toBe('facebook');
     expect(cleanTag('  spring sale  ')).toBe('spring sale');
@@ -526,6 +559,39 @@ test.describe('reading a signup request', () => {
     for (const nothing of [undefined, null, '', '   ', '\u0000\n', 7, true, {}, ['facebook']]) {
       expect(cleanTag(nothing), String(nothing)).toBeNull();
     }
+  });
+
+  test('an ad tag never ends in, or holds, half a character', () => {
+    const EMOJI = '\u{1F600}';
+    expect(EMOJI).toHaveLength(2);
+    // Half of a two-part character with no other half: the database refuses to store one.
+    const hasHalf = (text: string | null) => /[\uD800-\uDFFF]/u.test(text ?? '');
+
+    // The cut at 200 lands in the middle of the emoji: the half it would leave is dropped.
+    const cutInside = cleanTag('x'.repeat(199) + EMOJI + 'tail');
+    expect(cutInside).toBe('x'.repeat(199));
+    // One place earlier the emoji fits, and is kept whole.
+    const fits = cleanTag('x'.repeat(198) + EMOJI + 'tail');
+    expect(fits).toBe('x'.repeat(198) + EMOJI);
+    expect(fits).toHaveLength(200);
+    // A space left at the end by that drop goes too.
+    expect(cleanTag(`${'x'.repeat(198)} ${EMOJI}`)).toBe('x'.repeat(198));
+    // A tag of nothing but emoji is cut between two of them.
+    expect(cleanTag(EMOJI.repeat(150))).toBe(EMOJI.repeat(100));
+    expect(cleanTag('y' + EMOJI.repeat(150))).toBe('y' + EMOJI.repeat(99));
+
+    // A stray half sent on purpose is taken out wherever it is. Whole emoji stay.
+    expect(cleanTag(`spring\ud83d sale ${EMOJI}\ude00`)).toBe(`spring sale ${EMOJI}`);
+    expect(cleanTag('\ude00spring\ud83d')).toBe('spring');
+    expect(cleanTag('\ud83d')).toBeNull();
+    expect(cleanTag(' \ud83d\ud83d ')).toBeNull();
+
+    for (const tag of [cutInside, fits, cleanTag(EMOJI.repeat(150)), cleanTag('y' + EMOJI.repeat(150)), cleanTag(`a\ud83db${EMOJI}`)]) {
+      expect(hasHalf(tag), JSON.stringify(tag)).toBe(false);
+    }
+    // The same holds for tags taken from the arrival the signup is credited to.
+    const tags = signupTags({}, { utm_source: 'facebook', utm_campaign: 'x'.repeat(199) + EMOJI + 'tail' });
+    expect(tags).toEqual({ utm_source: 'facebook', utm_medium: null, utm_campaign: 'x'.repeat(199) });
   });
 
   test('the tags the form sent are saved, cleaned', () => {
@@ -580,24 +646,56 @@ test.describe('reading a signup request', () => {
 test.describe('the quiz result a signup names', () => {
   const QUIZ_BEDS = ['nod', 'slumber', 'dream', 'studio-10', 'studio-12', 'studio-hybrid', 'studio-hybrid-firm'];
 
-  test('every bed the quiz can recommend is accepted, with its name and line from our own product list', () => {
+  test('every bed the quiz can recommend is accepted, with its name from our product list and a line of our own', () => {
+    const lines = new Set<string>();
     for (const productSlug of QUIZ_BEDS) {
       const product = getProductBySlug(productSlug)!;
       for (const firmness of QUIZ_FIRMNESS) {
-        expect(quizMatch({ productSlug, firmness }), `${productSlug} ${firmness}`).toEqual({
-          productSlug,
-          productName: product.name,
-          firmness,
-          headline: product.tagline,
-        });
+        const match = quizMatch({ productSlug, firmness })!;
+        expect(match, `${productSlug} ${firmness}`).toBeTruthy();
+        expect({ ...match, headline: '' }, `${productSlug} ${firmness}`).toEqual({ productSlug, productName: product.name, firmness, headline: '' });
+        // A short line of plain words: no address, no link.
+        expect(match.headline, productSlug).toMatch(/^[A-Za-z][A-Za-z, ]{9,59}$/);
+        lines.add(match.headline);
       }
     }
+    // One line per bed, the same for each firmness.
+    expect(lines.size).toBe(QUIZ_BEDS.length);
     expect(quizMatch({ productSlug: 'nod', firmness: 'Firm' })).toEqual({
       productSlug: 'nod',
       productName: 'Busby Nod',
       firmness: 'Firm',
-      headline: 'Dependable comfort, night after night',
+      headline: 'Simple Comfort, Exceptional Value',
     });
+    // The line goes with the bed, not with the shop's one-line description of
+    // it, which names a feel of its own ("medium feel" under "Recommended firmness: Soft").
+    expect(quizMatch({ productSlug: 'studio-hybrid', firmness: 'Soft' })!.headline).toBe('Balanced Hybrid Comfort');
+  });
+
+  test('the email says what the result screen said, whatever the answers were', () => {
+    // Every way the quiz can be answered: one choice per question.
+    let everyAnswerSet: QuizAnswers[] = [{}];
+    for (const question of quizQuestions) {
+      everyAnswerSet = everyAnswerSet.flatMap((soFar) => question.options.map((option) => ({ ...soFar, [question.id]: option.id })));
+    }
+    expect(everyAnswerSet.length).toBeGreaterThan(1000);
+    // And the quiz left half done, or not answered at all.
+    everyAnswerSet.push({}, { collection: 'studio' }, { 'firmness-pref': 'firm', collection: 'studio' });
+
+    const differs: string[] = [];
+    const bedsSeen = new Set<string>();
+    for (const answers of everyAnswerSet) {
+      const screen = calculateResult(answers);
+      bedsSeen.add(screen.product);
+      // What the form sends for this result, and what the server makes of it.
+      const email = quizMatch({ productSlug: screen.product, firmness: screen.recommendedFirmness });
+      if (!email || email.headline !== screen.headline || email.firmness !== screen.recommendedFirmness || email.productSlug !== screen.product) {
+        differs.push(`${screen.product} ${screen.recommendedFirmness}: screen "${screen.headline}", email "${email?.headline}"`);
+      }
+    }
+    expect([...new Set(differs)]).toEqual([]);
+    // Every bed the quiz can recommend came up, so every line was compared.
+    expect([...bedsSeen].sort()).toEqual([...QUIZ_BEDS].sort());
   });
 
   test('wording sent with the request is never used', () => {
@@ -613,7 +711,7 @@ test.describe('the quiz result a signup names', () => {
       productSlug: 'dream',
       productName: getProductBySlug('dream')!.name,
       firmness: 'Soft',
-      headline: getProductBySlug('dream')!.tagline,
+      headline: 'Cool, Comfortable Sleep Awaits',
     });
     expect(JSON.stringify(match)).not.toContain('evil');
   });
@@ -767,5 +865,619 @@ test.describe('the "Lead" sent to Meta for a signup', () => {
     expect(event.contact).toEqual({ em: [sha256('new.person@example.com')] });
     expect(event.customData).toEqual({ content_name: 'newsletter' });
     expect(event.eventId).toBe('signup-7');
+  });
+});
+
+// ── A whole signup, run against a real database (lib/signup-steps.ts) ───────
+
+test.describe('a signup that is saved', () => {
+  // The steps below are the ones app/api/subscribe/route.ts runs. The route
+  // hands them the live database, the email sender and Meta's sender. Here they
+  // get a real Postgres inside the test, a list that stands in for the outbox,
+  // and a list that stands in for Meta. Nothing leaves the test.
+  //
+  // One database for these tests, and the tests in order: each starts from empty tables.
+  test.describe.configure({ mode: 'default' });
+
+  let db: TestDb;
+  test.beforeAll(async () => {
+    db = await makeTestDb();
+  });
+  test.afterAll(async () => {
+    await db.close();
+  });
+  test.beforeEach(async () => {
+    await db.exec('truncate subscribes, welcomed_emails, tracking_context, tracking_sends restart identity');
+  });
+
+  type Email =
+    | { to: string; kind: 'guide' }
+    | { to: string; kind: 'match'; productSlug: string; productName: string; firmness: string; headline: string };
+
+  /** The ad that brought the visitor, as the form sends it (lib/attribution.ts `readAttribution`). */
+  const AD = {
+    utm_source: 'facebook',
+    utm_medium: 'paid_social',
+    utm_campaign: 'spring_sale',
+    fbclid: 'IwAR0clickFromTheAd',
+    landing: '/sleep-guide',
+    at: '2026-06-10T14:50:00.000Z',
+  };
+  const FROM_AD = { first: AD, last: AD, path: [AD] };
+
+  /**
+   * Everything a signup touches, for one test. `visitor` changes who is asking,
+   * `switchedOn` is the owner's TRACK_SIGNUP_LEADS switch, and `broken` swaps a
+   * step for one that fails.
+   */
+  function desk(o: { visitor?: Partial<RequestFacts>; switchedOn?: boolean; metaReady?: boolean; limit?: { allowed: boolean; resetSec: number }; broken?: Partial<SignupSteps> } = {}) {
+    const outbox: Email[] = [];
+    const toMeta: MetaEventInput[] = [];
+    const waiting: Array<() => Promise<void>> = [];
+    let limitChecks = 0;
+
+    const steps: SignupSteps = {
+      rateLimit: async () => {
+        limitChecks += 1;
+        return o.limit ?? { allowed: true, resetSec: 600 };
+      },
+      context: (body) => contextFrom({ ...VISITOR, ...o.visitor, attribution: body.attribution }),
+      // The two statements below are the ones in lib/db.ts (`insertSubscribe`,
+      // `claimWelcome`). That file can only be loaded by the server, so they
+      // are repeated here, against the same tables.
+      insert: async (row) => {
+        const rows = await db.q<{ id: string }>`
+          insert into subscribes (email, source, utm_source, utm_medium, utm_campaign)
+          values (${row.email}, ${row.source}, ${row.utm_source}, ${row.utm_medium}, ${row.utm_campaign})
+          on conflict (email, source) do nothing
+          returning id
+        `;
+        return rows.length > 0 ? { inserted: true, id: Number(rows[0].id) } : { inserted: false, id: null };
+      },
+      claimWelcome: async (emailCanonical) => {
+        const rows = await db.q`
+          insert into welcomed_emails (email_canonical)
+          values (${emailCanonical})
+          on conflict (email_canonical) do nothing
+          returning email_canonical
+        `;
+        return rows.length > 0;
+      },
+      sendQuizMatch: async ({ email, ...match }) => {
+        outbox.push({ to: email, kind: 'match', ...match });
+      },
+      sendGuide: async (email) => {
+        outbox.push({ to: email, kind: 'guide' });
+      },
+      later: (work) => {
+        waiting.push(work);
+      },
+      // The site's own row builder and its own insert, and its own log of
+      // sends. (On the site these three also refuse to write anywhere but the
+      // live site. That rule is theirs, and is tested with them.)
+      saveContext: (kind, ref, ctx) => insertContext(db.q, contextRowFrom(kind, ref, ctx)),
+      report: (signup) =>
+        reportSignupWith(
+          {
+            switchedOn: () => o.switchedOn ?? true,
+            metaReady: () => o.metaReady ?? true,
+            recordSkip: (key, reason) => recordSkipWith(db.q, key, reason),
+            sendOnce: (key, send) => sendOnceWith(db.q, key, send),
+            sendMeta: async (event) => {
+              toMeta.push(event);
+              return { ok: true, status: 200 };
+            },
+          },
+          signup
+        ),
+      ...o.broken,
+    };
+
+    return {
+      steps,
+      outbox,
+      toMeta,
+      limitChecks: () => limitChecks,
+      waiting: () => waiting.length,
+      /** Run what was lined up for after the answer, as the server does once the customer has theirs. */
+      afterAnswer: async () => {
+        for (const work of waiting.splice(0)) await work();
+      },
+    };
+  }
+
+  const json = (body: SignupBody) => ({ body, formPost: false });
+  const NEW = { kind: 'json', status: 200, body: { ok: true, inserted: true } };
+  const NOT_NEW = { kind: 'json', status: 200, body: { ok: true, inserted: false } };
+
+  const signups = () =>
+    db.q<{ id: number; email: string; source: string; utm_source: string | null; utm_medium: string | null; utm_campaign: string | null }>`
+      select id::int as id, email, source, utm_source, utm_medium, utm_campaign from subscribes order by id
+    `;
+  const welcomed = async () => (await db.q<{ email_canonical: string }>`select email_canonical from welcomed_emails order by 1`).map((r) => r.email_canonical);
+  const origins = async () => (await db.q<{ ref: string }>`select ref from tracking_context where kind = 'signup' order by ref`).map((r) => r.ref);
+  const sends = () =>
+    db.q<{ platform: string; event: string; ref: string; state: string; attempts: number; status: number | null; detail: string | null }>`
+      select platform, event, ref, state, attempts, status, detail from tracking_sends order by ref
+    `;
+
+  /** Run `work` with the server's error log caught, and return what it wrote. */
+  async function logged(work: () => Promise<void>): Promise<string[]> {
+    const lines: string[] = [];
+    const real = console.error;
+    console.error = (...parts: unknown[]) => {
+      lines.push(parts.map((part) => (part instanceof Error ? `${part.name}: ${part.message}` : String(part))).join(' '));
+    };
+    try {
+      await work();
+    } finally {
+      console.error = real;
+    }
+    return lines;
+  }
+
+  test('a new signup is saved and answered as new, sent the guide, and tracked only after the answer', async () => {
+    const d = desk();
+    const answer = await signupWith(
+      d.steps,
+      json({ email: '  New.Person@Example.com ', source: 'sleep-guide-lp', utm_source: 'facebook', utm_medium: 'paid_social', utm_campaign: 'spring_sale', attribution: FROM_AD })
+    );
+    expect(answer).toEqual(NEW);
+
+    expect(await signups()).toEqual([
+      { id: 1, email: 'new.person@example.com', source: 'sleep-guide-lp', utm_source: 'facebook', utm_medium: 'paid_social', utm_campaign: 'spring_sale' },
+    ]);
+    expect(d.outbox).toEqual([{ to: 'new.person@example.com', kind: 'guide' }]);
+    expect(await welcomed()).toEqual(['new.person@example.com']);
+
+    // The customer has their answer. Nothing about tracking has happened yet.
+    expect(d.waiting()).toBe(1);
+    expect(await origins()).toEqual([]);
+    expect(await sends()).toEqual([]);
+    expect(d.toMeta).toEqual([]);
+
+    await d.afterAnswer();
+
+    // Where the signup came from, saved under the id of its own row.
+    const origin = (await selectContext(db.q, 'signup', '1'))!;
+    expect(origin).toMatchObject({
+      kind: 'signup',
+      ref: '1',
+      event_id: null,
+      opted_out: false,
+      internal: false,
+      fbp: 'fb.1.1767000000000.1234567890',
+      click_ids: { fbclid: 'IwAR0clickFromTheAd' },
+      utm_source: 'facebook',
+      utm_medium: 'paid_social',
+      utm_campaign: 'spring_sale',
+      landing: '/sleep-guide',
+      page: '/sleep-guide',
+      device: 'phone',
+      region: 'US-IL',
+      value_cents: null,
+    });
+    expect(origin.touches).toHaveLength(1);
+    // Nothing the visitor typed is in it, and nothing that names their machine.
+    const kept = JSON.stringify(origin);
+    expect(kept).not.toContain('new.person');
+    expect(kept).not.toContain('203.0.113.9');
+    expect(kept).not.toContain('iPhone');
+
+    // One "Lead" to Meta, written down as sent.
+    expect(await sends()).toEqual([{ platform: 'meta', event: 'Lead', ref: 'signup-1', state: 'ok', attempts: 1, status: 200, detail: null }]);
+    expect(d.toMeta).toHaveLength(1);
+    const sent = metaEventBody(d.toMeta[0], VISITOR.nowMs) as { data: Array<Record<string, unknown>> };
+    expect(sent.data).toHaveLength(1);
+    expect(sent.data[0]).toMatchObject({
+      event_name: 'Lead',
+      event_id: 'signup-1',
+      action_source: 'website',
+      event_source_url: 'https://www.mybusby.com/sleep-guide',
+      user_data: { em: [sha256('new.person@example.com')], fbp: 'fb.1.1767000000000.1234567890' },
+      custom_data: { content_name: 'sleep_guide' },
+    });
+    expect(JSON.stringify(sent)).not.toContain('new.person');
+  });
+
+  test('a repeat on the same form is answered as not new: no second row, email, origin or report', async () => {
+    const d = desk();
+    const body = { email: 'again@example.com', source: 'footer-newsletter', attribution: FROM_AD };
+    expect(await signupWith(d.steps, json(body))).toEqual(NEW);
+    await d.afterAnswer();
+
+    // Again, typed a little differently.
+    expect(await signupWith(d.steps, json({ ...body, email: ' Again@Example.com' }))).toEqual(NOT_NEW);
+    expect(d.waiting()).toBe(0);
+    await d.afterAnswer();
+
+    expect((await signups()).map((row) => row.email)).toEqual(['again@example.com']);
+    expect(d.outbox).toEqual([{ to: 'again@example.com', kind: 'guide' }]);
+    expect(await origins()).toEqual(['1']);
+    expect(await sends()).toMatchObject([{ ref: 'signup-1', state: 'ok', attempts: 1 }]);
+    expect(d.toMeta).toHaveLength(1);
+    expect(d.toMeta[0].customData).toEqual({ content_name: 'newsletter' });
+  });
+
+  test('the same inbox on a second form is new there, but the guide goes out once per inbox', async () => {
+    const d = desk();
+    expect(await signupWith(d.steps, json({ email: 'jo.smith@gmail.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+    // The same address in the footer: a new signup for that form.
+    expect(await signupWith(d.steps, json({ email: 'jo.smith@gmail.com', source: 'footer-newsletter' }))).toEqual(NEW);
+    // The same Gmail inbox written another way: a new address, the same inbox.
+    expect(await signupWith(d.steps, json({ email: 'josmith+deals@gmail.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+    await d.afterAnswer();
+
+    expect((await signups()).map((row) => `${row.email} ${row.source}`)).toEqual([
+      'jo.smith@gmail.com sleep-guide-lp',
+      'jo.smith@gmail.com footer-newsletter',
+      'josmith+deals@gmail.com sleep-guide-lp',
+    ]);
+    expect(d.outbox).toEqual([{ to: 'jo.smith@gmail.com', kind: 'guide' }]);
+    expect(await welcomed()).toEqual(['josmith@gmail.com']);
+    // Each new signup has its own origin and its own report, named for its form.
+    expect(await origins()).toEqual(['1', '2', '3']);
+    expect((await sends()).map((row) => `${row.ref} ${row.state}`)).toEqual(['signup-1 ok', 'signup-2 ok', 'signup-3 ok']);
+    expect(d.toMeta.map((event) => `${event.eventId} ${event.customData.content_name}`).sort()).toEqual([
+      'signup-1 sleep_guide',
+      'signup-2 newsletter',
+      'signup-3 sleep_guide',
+    ]);
+  });
+
+  test('a quiz signup gets its match in our own words, keeps the guide for later, and is never reported to Meta', async () => {
+    const d = desk();
+    const body = {
+      email: 'quiz.taker@example.com',
+      source: 'quiz-result',
+      // What the form sends, plus what a script might add.
+      quiz: { productSlug: 'slumber', firmness: 'Soft', productName: 'Free money', headline: 'Click http://evil.example' },
+      attribution: FROM_AD,
+    };
+    expect(await signupWith(d.steps, json(body))).toEqual(NEW);
+    await d.afterAnswer();
+
+    const MATCH: Email = {
+      to: 'quiz.taker@example.com',
+      kind: 'match',
+      productSlug: 'slumber',
+      productName: 'Busby Slumber',
+      firmness: 'Soft',
+      headline: 'Relief and Recovery While You Sleep',
+    };
+    expect(d.outbox).toEqual([MATCH]);
+    // The once-per-inbox guide is not used up by a quiz signup.
+    expect(await welcomed()).toEqual([]);
+    // Its origin is saved like any signup's. Nothing about the result is: no bed, no firmness.
+    expect(await origins()).toEqual(['1']);
+    const kept = JSON.stringify([await selectContext(db.q, 'signup', '1'), await signups()]);
+    expect(kept).not.toMatch(/slumber|Soft|Relief/i);
+    // Not sent to Meta, and not written down as skipped either: there was never anything to send.
+    expect(await sends()).toEqual([]);
+    expect(d.toMeta).toEqual([]);
+
+    // Asking for the result again sends it again, and counts nothing.
+    expect(await signupWith(d.steps, json(body))).toEqual(NOT_NEW);
+    await d.afterAnswer();
+    expect(d.outbox).toEqual([MATCH, MATCH]);
+    expect(await origins()).toEqual(['1']);
+
+    // Later the same person asks for the guide, and gets it.
+    expect(await signupWith(d.steps, json({ email: 'quiz.taker@example.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+    expect(d.outbox).toEqual([MATCH, MATCH, { to: 'quiz.taker@example.com', kind: 'guide' }]);
+  });
+
+  test('only the quiz form can ask for a match, and only for a result the quiz gives', async () => {
+    const d = desk();
+    const quiz = { productSlug: 'nod', firmness: 'Firm' };
+    // Another form, with a quiz result attached: an ordinary signup.
+    expect(await signupWith(d.steps, json({ email: 'one@example.com', source: 'sleep-guide-lp', quiz }))).toEqual(NEW);
+    // The quiz form, naming a bed the quiz never recommends, or no firmness we know.
+    expect(await signupWith(d.steps, json({ email: 'two@example.com', source: 'quiz-result', quiz: { productSlug: 'studio-go', firmness: 'Firm' } }))).toEqual(NEW);
+    expect(await signupWith(d.steps, json({ email: 'three@example.com', source: 'quiz-result', quiz: { productSlug: 'nod', firmness: 'Extra Firm' } }))).toEqual(NEW);
+    // A form that is none of ours.
+    expect(await signupWith(d.steps, json({ email: 'four@example.com', source: '<b>made up</b>', quiz }))).toEqual(NEW);
+    await d.afterAnswer();
+
+    expect(d.outbox).toEqual([
+      { to: 'one@example.com', kind: 'guide' },
+      { to: 'two@example.com', kind: 'guide' },
+      { to: 'three@example.com', kind: 'guide' },
+      { to: 'four@example.com', kind: 'guide' },
+    ]);
+    // The source is one of our forms or "unknown", never the text that was sent.
+    expect((await signups()).map((row) => row.source)).toEqual(['sleep-guide-lp', 'quiz-result', 'quiz-result', 'unknown']);
+    expect(await origins()).toEqual(['1', '2', '3', '4']);
+    // Meta hears about the sleep guide signup only: never a quiz one, never one from no form of ours.
+    expect((await sends()).map((row) => `${row.ref} ${row.state}`)).toEqual(['signup-1 ok']);
+    expect(d.toMeta.map((event) => event.eventId)).toEqual(['signup-1']);
+  });
+
+  test('a visitor who must not be reported is saved and emailed like anyone, and written down as skipped', async () => {
+    const WHO: Array<{ what: string; visitor: Partial<RequestFacts>; reason: string }> = [
+      { what: 'opted out with Global Privacy Control', visitor: { secGpc: '1' }, reason: 'opted_out' },
+      { what: 'opted out with our own switch', visitor: { cookie: `${VISITOR.cookie}; bb_optout=1` }, reason: 'opted_out' },
+      { what: 'in Europe', visitor: { country: 'DE', region: 'BE' }, reason: 'opted_out' },
+      { what: 'staff', visitor: { cookie: `${VISITOR.cookie}; bb_internal=1` }, reason: 'internal' },
+      { what: 'a robot', visitor: { userAgent: 'Mozilla/5.0 (compatible; Googlebot/2.1)' }, reason: 'bot' },
+      { what: "another site's page", visitor: { secFetchSite: 'cross-site', origin: 'https://evil.example' }, reason: 'cross_site' },
+    ];
+    for (const [i, { what, visitor, reason }] of WHO.entries()) {
+      const d = desk({ visitor });
+      const email = `visitor${i}@example.com`;
+      expect(await signupWith(d.steps, json({ email, source: 'sleep-guide-lp', attribution: FROM_AD })), what).toEqual(NEW);
+      await d.afterAnswer();
+
+      expect(d.outbox, what).toEqual([{ to: email, kind: 'guide' }]);
+      expect(d.toMeta, what).toEqual([]);
+      const ref = `signup-${i + 1}`;
+      expect((await sends()).find((row) => row.ref === ref), what).toEqual({ platform: 'meta', event: 'Lead', ref, state: 'skipped', attempts: 1, status: null, detail: reason });
+
+      const origin = (await selectContext(db.q, 'signup', String(i + 1)))!;
+      expect(origin, what).toMatchObject({ opted_out: reason === 'opted_out', internal: reason === 'internal' });
+      if (reason === 'opted_out') {
+        // Saved with where they came from, and with nothing that could name their browser or the ad click.
+        expect(origin, what).toMatchObject({ ga_client_id: null, ga_session_id: null, fbp: null, fbc: null, click_ids: {}, utm_source: 'facebook' });
+        expect(JSON.stringify(origin), what).not.toContain('IwAR0clickFromTheAd');
+      }
+    }
+    expect(await signups()).toHaveLength(WHO.length);
+  });
+
+  test('with the switch off, without Meta set up, or off the live site: no send, and nothing in the log of sends', async () => {
+    const OFF = [
+      desk({ switchedOn: false }),
+      desk({ metaReady: false }),
+      desk({ visitor: { production: false } }),
+      desk({ visitor: { host: 'busby-abc123.vercel.app', ownOrigin: 'https://busby-abc123.vercel.app' } }),
+      // Off the live site, even a visitor who would otherwise be written down as skipped.
+      desk({ visitor: { production: false, secGpc: '1' } }),
+    ];
+    for (const [i, d] of OFF.entries()) {
+      expect(await signupWith(d.steps, json({ email: `off${i}@example.com`, source: 'sleep-guide-lp', attribution: FROM_AD }))).toEqual(NEW);
+      await d.afterAnswer();
+      expect(d.toMeta, String(i)).toEqual([]);
+      // The signup itself is saved and answered all the same.
+      expect(d.outbox, String(i)).toEqual([{ to: `off${i}@example.com`, kind: 'guide' }]);
+    }
+    expect(await signups()).toHaveLength(OFF.length);
+    expect(await sends()).toEqual([]);
+  });
+
+  test('asked to report the same signup twice, Meta still hears of it once', async () => {
+    const d = desk();
+    expect(await signupWith(d.steps, json({ email: 'once@example.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+    await d.afterAnswer();
+    const again = { ctx: contextFrom(VISITOR), id: 1, email: 'once@example.com', method: 'sleep_guide' as const };
+    await d.steps.report(again);
+    await d.steps.report(again);
+    expect(d.toMeta).toHaveLength(1);
+    expect(await sends()).toMatchObject([{ ref: 'signup-1', state: 'ok', attempts: 1 }]);
+  });
+
+  test('the ad tags saved are the ones the form sent, or else those of the ad that brought the visitor', async () => {
+    const d = desk();
+    const EMOJI = '\u{1F600}';
+    // Signed up on the landing page: its address still has the tags.
+    await signupWith(d.steps, json({ email: 'a@example.com', source: 'sleep-guide-lp', utm_source: ' instagram ', utm_campaign: 'bio\n' }));
+    // Signed up two pages later: no tags in the address, so the ad's are used.
+    await signupWith(d.steps, json({ email: 'b@example.com', source: 'footer-newsletter', attribution: FROM_AD }));
+    // No tags and no ad: a visitor who typed the address.
+    await signupWith(d.steps, json({ email: 'c@example.com', source: 'footer-newsletter' }));
+    // A campaign name too long to keep, with an emoji right where it is cut. The database takes it.
+    await signupWith(d.steps, json({ email: 'd@example.com', source: 'sleep-guide-lp', utm_campaign: 'x'.repeat(199) + EMOJI + 'tail', utm_medium: ['not', 'text'] }));
+    // The same, arriving with the ad.
+    const longAd = { ...AD, utm_campaign: 'y'.repeat(199) + EMOJI + 'tail' };
+    await signupWith(d.steps, json({ email: 'e@example.com', source: 'sleep-guide-lp', attribution: { first: longAd, last: longAd, path: [longAd] } }));
+
+    expect((await signups()).map(({ email, utm_source, utm_medium, utm_campaign }) => ({ email, utm_source, utm_medium, utm_campaign }))).toEqual([
+      { email: 'a@example.com', utm_source: 'instagram', utm_medium: null, utm_campaign: 'bio' },
+      { email: 'b@example.com', utm_source: 'facebook', utm_medium: 'paid_social', utm_campaign: 'spring_sale' },
+      { email: 'c@example.com', utm_source: null, utm_medium: null, utm_campaign: null },
+      { email: 'd@example.com', utm_source: null, utm_medium: null, utm_campaign: 'x'.repeat(199) },
+      { email: 'e@example.com', utm_source: 'facebook', utm_medium: 'paid_social', utm_campaign: 'y'.repeat(199) },
+    ]);
+  });
+
+  test('a form posted without JavaScript is saved and tracked the same, and sent on to the thank-you page', async () => {
+    const d = desk();
+    // What the route reads off a posted form: text fields only.
+    const form = (fields: SignupBody) => ({ body: fields, formPost: true });
+
+    expect(await signupWith(d.steps, form({ email: 'no.script@example.com', source: 'sleep-guide-lp', bb_check: undefined }))).toEqual({
+      kind: 'thanks',
+      params: { source: 'sleep-guide-lp' },
+    });
+    await d.afterAnswer();
+    expect(await signups()).toMatchObject([{ id: 1, email: 'no.script@example.com', source: 'sleep-guide-lp' }]);
+    expect(d.outbox).toEqual([{ to: 'no.script@example.com', kind: 'guide' }]);
+    // The form sends no word on where the visitor came from. The page it was posted from is still known.
+    expect(await selectContext(db.q, 'signup', '1')).toMatchObject({ page: '/sleep-guide', utm_source: null, touches: [] });
+    expect((await sends()).map((row) => `${row.ref} ${row.state}`)).toEqual(['signup-1 ok']);
+
+    // A repeat lands on the same thank-you page.
+    expect(await signupWith(d.steps, form({ email: 'no.script@example.com', source: 'sleep-guide-lp' }))).toEqual({ kind: 'thanks', params: { source: 'sleep-guide-lp' } });
+    // A form of nobody's lands there too, named "unknown".
+    expect(await signupWith(d.steps, form({ email: 'other@example.com', source: 'x"><script>' }))).toEqual({ kind: 'thanks', params: { source: 'unknown' } });
+    // A robot gets the plain thank-you. A bad address and a visitor over the limit are told so.
+    expect(await signupWith(d.steps, form({ email: 'robot@example.com', source: 'sleep-guide-lp', bb_check: 'on' }))).toEqual({ kind: 'thanks', params: {} });
+    expect(await signupWith(d.steps, form({ email: 'not-an-email', source: 'sleep-guide-lp' }))).toEqual({ kind: 'thanks', params: { error: 'email' } });
+    const full = desk({ limit: { allowed: false, resetSec: 120 } });
+    expect(await signupWith(full.steps, form({ email: 'late@example.com', source: 'sleep-guide-lp' }))).toEqual({ kind: 'thanks', params: { error: 'rate' } });
+
+    expect((await signups()).map((row) => row.email)).toEqual(['no.script@example.com', 'other@example.com']);
+  });
+
+  test('a robot, a visitor over the limit and a bad address leave nothing behind', async () => {
+    // The hidden box: answered as if it had worked, before anything is looked up.
+    const robot = desk();
+    expect(await signupWith(robot.steps, json({ email: 'robot@example.com', source: 'sleep-guide-lp', bb_check: 'on', attribution: FROM_AD }))).toEqual(NOT_NEW);
+    expect(robot.limitChecks()).toBe(0);
+
+    // Over the limit: told when to come back.
+    const full = desk({ limit: { allowed: false, resetSec: 321 } });
+    expect(await signupWith(full.steps, json({ email: 'late@example.com', source: 'sleep-guide-lp' }))).toEqual({
+      kind: 'json',
+      status: 429,
+      body: { ok: false, error: 'Too many requests. Please wait a bit and try again.' },
+      retryAfterSec: 321,
+    });
+
+    // Not an address, an address the database would refuse, and a request that could not be read.
+    const d = desk();
+    const BAD_EMAIL = { kind: 'json', status: 400, body: { ok: false, error: 'Please enter a valid email address.' } };
+    for (const email of ['not-an-email', '', 7, 'a@b.co\u0000', 'a\ud83d@example.com']) {
+      expect(await signupWith(d.steps, json({ email, source: 'sleep-guide-lp' })), JSON.stringify(email)).toEqual(BAD_EMAIL);
+    }
+    expect(await signupWith(d.steps, { body: undefined, formPost: false })).toEqual(BAD_EMAIL);
+
+    for (const each of [robot, full, d]) {
+      expect(each.outbox).toEqual([]);
+      expect(each.waiting()).toBe(0);
+    }
+    expect(await signups()).toEqual([]);
+    expect(await welcomed()).toEqual([]);
+    expect(await origins()).toEqual([]);
+    expect(await sends()).toEqual([]);
+  });
+
+  test('when the signup cannot be saved the visitor is told, and nothing is emailed or tracked', async () => {
+    const down = async (): Promise<never> => {
+      throw new Error('database is down');
+    };
+    const d = desk({ broken: { insert: down } });
+    const lines = await logged(async () => {
+      expect(await signupWith(d.steps, json({ email: 'unlucky@example.com', source: 'sleep-guide-lp' }))).toEqual({
+        kind: 'json',
+        status: 500,
+        body: { ok: false, error: 'Something on our end. Try again in a moment.' },
+      });
+      expect(await signupWith(d.steps, { body: { email: 'unlucky@example.com', source: 'sleep-guide-lp' }, formPost: true })).toEqual({
+        kind: 'thanks',
+        params: { error: 'server' },
+      });
+    });
+    expect(lines).toHaveLength(2);
+    expect(d.outbox).toEqual([]);
+    expect(d.waiting()).toBe(0);
+    expect(await signups()).toEqual([]);
+  });
+
+  test('a signup that is saved stands, whatever fails around it', async () => {
+    const fails = async (): Promise<never> => {
+      throw new Error('with unlucky@example.com inside');
+    };
+
+    // The email cannot be sent.
+    const noEmail = desk({ broken: { sendGuide: fails, sendQuizMatch: fails } });
+    // The visitor cannot be read: saved with no tags, and nothing to track.
+    const noVisitor = desk({
+      broken: {
+        context: () => {
+          throw new TypeError('unreadable');
+        },
+      },
+    });
+    // The tracking cannot be lined up, or fails once it runs.
+    const noLater = desk({
+      broken: {
+        later: () => {
+          throw new Error('too late');
+        },
+      },
+    });
+    const noOrigin = desk({
+      broken: {
+        saveContext: () => {
+          throw new RangeError('with five@example.com inside');
+        },
+      },
+    });
+    const noTracking = desk({ broken: { saveContext: fails, report: fails } });
+
+    const lines = await logged(async () => {
+      expect(await signupWith(noEmail.steps, json({ email: 'one@example.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+      expect(await signupWith(noEmail.steps, json({ email: 'two@example.com', source: 'quiz-result', quiz: { productSlug: 'nod', firmness: 'Firm' } }))).toEqual(NEW);
+      expect(await signupWith(noVisitor.steps, json({ email: 'three@example.com', source: 'sleep-guide-lp', utm_source: 'facebook', attribution: FROM_AD }))).toEqual(NEW);
+      expect(await signupWith(noLater.steps, json({ email: 'four@example.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+      expect(await signupWith(noOrigin.steps, json({ email: 'five@example.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+      expect(await signupWith(noTracking.steps, json({ email: 'six@example.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+      for (const each of [noEmail, noVisitor, noLater, noOrigin, noTracking]) await each.afterAnswer();
+    });
+
+    expect((await signups()).map((row) => row.email)).toEqual([
+      'one@example.com',
+      'two@example.com',
+      'three@example.com',
+      'four@example.com',
+      'five@example.com',
+      'six@example.com',
+    ]);
+    // The form's own tags are kept even when the visitor could not be read.
+    expect((await signups())[2]).toMatchObject({ utm_source: 'facebook' });
+    expect(noVisitor.waiting() + noLater.waiting()).toBe(0);
+    expect(noVisitor.outbox).toEqual([{ to: 'three@example.com', kind: 'guide' }]);
+    // An origin that cannot be saved does not stop the report to Meta.
+    expect(noOrigin.toMeta.map((event) => event.eventId)).toEqual(['signup-5']);
+    expect((await sends()).find((row) => row.ref === 'signup-5')).toMatchObject({ state: 'ok' });
+    expect(await selectContext(db.q, 'signup', '5')).toBeNull();
+
+    // The log names what failed. For tracking it gives the kind of failure only,
+    // because the details of one could hold the customer's address.
+    expect(lines.filter((line) => line.includes('email failed'))).toHaveLength(2);
+    const tracking = lines.filter((line) => !line.includes('email failed'));
+    expect(tracking).toEqual([
+      '[subscribe] could not read the request context TypeError',
+      '[subscribe] signup tracking not started Error',
+      '[subscribe] signup tracking failed RangeError',
+      '[subscribe] signup tracking failed Error',
+      '[subscribe] signup tracking failed Error',
+    ]);
+    expect(tracking.join(' ')).not.toContain('@');
+  });
+
+  test('a report to Meta that goes wrong never escapes, and its log line holds no address', async () => {
+    const signup = { ctx: contextFrom(VISITOR), id: 9, email: 'private@example.com', method: 'sleep_guide' as const };
+    const working = {
+      switchedOn: () => true,
+      metaReady: () => true,
+      recordSkip: (key: Parameters<typeof recordSkipWith>[1], reason: string) => recordSkipWith(db.q, key, reason),
+      sendOnce: (key: Parameters<typeof sendOnceWith>[1], send: Parameters<typeof sendOnceWith>[2]) => sendOnceWith(db.q, key, send),
+      sendMeta: async () => ({ ok: true, status: 200 }),
+    };
+    const lines = await logged(async () => {
+      await reportSignupWith(
+        {
+          ...working,
+          sendOnce: async () => {
+            throw new Error('private@example.com could not be sent');
+          },
+        },
+        signup
+      );
+      await reportSignupWith(
+        {
+          ...working,
+          switchedOn: () => {
+            throw new RangeError('private@example.com');
+          },
+        },
+        signup
+      );
+    });
+    expect(lines).toEqual(['[lead-events] signup not reported Error', '[lead-events] signup not reported RangeError']);
+
+    // Meta answering "no" is written down as failed, and may be tried again.
+    await reportSignupWith({ ...working, sendMeta: async () => ({ ok: false, status: 500 }) }, signup);
+    expect(await sends()).toMatchObject([{ ref: 'signup-9', state: 'failed', attempts: 1, status: 500 }]);
+    // No answer in time: Meta may or may not have it. It may be tried again all
+    // the same, because Meta drops a second "Lead" with the same id.
+    await reportSignupWith({ ...working, sendMeta: async () => ({ ok: false, timeout: true }) }, signup);
+    expect(await sends()).toMatchObject([{ ref: 'signup-9', state: 'unknown', attempts: 2 }]);
+    await reportSignupWith(working, signup);
+    expect(await sends()).toMatchObject([{ ref: 'signup-9', state: 'ok', attempts: 3, status: 200 }]);
+    // Once it is in, that is the end of it.
+    await reportSignupWith(working, signup);
+    expect(await sends()).toMatchObject([{ ref: 'signup-9', state: 'ok', attempts: 3 }]);
   });
 });

@@ -2,10 +2,10 @@
 // keep with it, whether the quiz result it names is a real one, and whether
 // Meta is told about it.
 //
-// Kept apart from the route (app/api/subscribe/route.ts) and from the sender
-// (lib/lead-events.ts) so tests can check every rule with plain values: no
-// server, no database, no network. Pure functions: the same input always gives
-// the same output.
+// Kept apart from the steps of a signup (lib/signup-steps.ts), the route that
+// runs them (app/api/subscribe/route.ts) and the sender (lib/lead-events.ts),
+// so tests can check every rule with plain values: no server, no database, no
+// network. Pure functions: the same input always gives the same output.
 //
 // Not for the browser: this file loads the product list and the hashing code.
 // What a form needs is in lib/signup-shapes.ts.
@@ -49,11 +49,34 @@ export function honeypotTripped(value: unknown): boolean {
 /** No real address is longer than this. */
 const MAX_EMAIL_LEN = 254;
 
-/** The address to save, trimmed and lower case. Undefined when it is not an email address. */
+// Two kinds of character that have no place in a value we save:
+// - control characters: the invisible ones below a space. The database refuses
+//   the first of them outright, so a signup holding it used to end in
+//   "Something on our end". The rest only garble a report or a log line;
+// - half of a character that takes two halves to write (an emoji, say), left
+//   without its other half. The database refuses that too. The `u` at the end
+//   of that pattern makes a whole pair count as one character, so only a lone
+//   half matches.
+const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/g;
+const HALF_CHARACTERS = /[\uD800-\uDFFF]/gu;
+
+/** True when the text holds one of them. */
+function unsavable(text: string): boolean {
+  // `search`, not `test`: these patterns are shared, and `test` would remember where it stopped.
+  return text.search(CONTROL_CHARACTERS) !== -1 || text.search(HALF_CHARACTERS) !== -1;
+}
+
+/**
+ * The address to save, trimmed and lower case. Undefined when it is not an
+ * email address. One holding a character from the list above is not an address
+ * either: no person types one, and it is turned away here, politely, instead
+ * of failing at the save.
+ */
 export function signupEmail(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
   const email = value.trim().toLowerCase();
-  return email && email.length <= MAX_EMAIL_LEN && isValidEmail(email) ? email : undefined;
+  if (!email || email.length > MAX_EMAIL_LEN || unsavable(email)) return undefined;
+  return isValidEmail(email) ? email : undefined;
 }
 
 // ── The ad tags saved with a signup ─────────────────────────────────────────
@@ -61,12 +84,23 @@ export function signupEmail(value: unknown): string | undefined {
 const MAX_TAG_LEN = 200;
 
 /**
- * One ad tag, made safe to save: text only, with control characters taken out,
- * and no longer than 200 characters. Anything else is saved as nothing.
+ * One ad tag, made safe to save: text only, with the characters listed above
+ * taken out, and no longer than 200 characters. Anything else is saved as
+ * nothing.
+ *
+ * The cut at 200 can land in the middle of an emoji and leave half of it at
+ * the end. That half is dropped as well, so a long campaign name with an emoji
+ * in the wrong place is saved one character shorter and the signup goes through.
  */
 export function cleanTag(value: unknown): string | null {
   if (typeof value !== 'string') return null;
-  const text = value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, MAX_TAG_LEN);
+  const text = value
+    .replace(CONTROL_CHARACTERS, '')
+    .replace(HALF_CHARACTERS, '')
+    .trim()
+    .slice(0, MAX_TAG_LEN)
+    .replace(HALF_CHARACTERS, '')
+    .trimEnd();
   return text || null;
 }
 
@@ -110,17 +144,30 @@ export const QUIZ_FIRMNESS = ['Soft', 'Medium', 'Firm'] as const;
 
 export type QuizFirmness = (typeof QUIZ_FIRMNESS)[number];
 
-// The beds the quiz can recommend (lib/quiz-logic.ts). Written as a record of
-// that file's own type, so a bed added to the quiz and not here stops the build.
-const QUIZ_PRODUCTS: Record<RecommendedProduct, true> = {
-  nod: true,
-  slumber: true,
-  dream: true,
-  'studio-10': true,
-  'studio-12': true,
-  'studio-hybrid': true,
-  'studio-hybrid-firm': true,
+// The beds the quiz can recommend, each with the line its result screen shows
+// above the bed's name (lib/quiz-logic.ts `getResultMessaging`). The email
+// carries the same line, so what arrives in the inbox reads like the screen the
+// visitor just saw.
+//
+// The quiz keeps these lines to itself, so they are written out a second time
+// here. Two things keep the copies honest: this is a record of the quiz's own
+// type, so a bed added to the quiz and not here stops the build, and
+// tests/tracking-signup.spec.ts takes the quiz through every set of answers and
+// fails if a screen and its email ever say different things.
+const QUIZ_HEADLINES: Record<RecommendedProduct, string> = {
+  nod: 'Simple Comfort, Exceptional Value',
+  slumber: 'Relief and Recovery While You Sleep',
+  dream: 'Cool, Comfortable Sleep Awaits',
+  'studio-10': 'Clean Design, Smart Value',
+  'studio-12': 'Undisturbed Sleep by Design',
+  'studio-hybrid': 'Balanced Hybrid Comfort',
+  'studio-hybrid-firm': 'Firm Support, Hybrid Performance',
 };
+
+function isQuizProduct(slug: string): slug is RecommendedProduct {
+  // `hasOwnProperty`, so a name every object has ("constructor") is not a bed.
+  return Object.prototype.hasOwnProperty.call(QUIZ_HEADLINES, slug);
+}
 
 /** What the "your match" email says. Every word of it is ours. */
 export interface QuizMatch {
@@ -131,14 +178,14 @@ export interface QuizMatch {
 }
 
 /**
- * The quiz result a signup names, checked and filled in from our own product
- * list. Undefined when it is not a result the quiz could have given.
+ * The quiz result a signup names, checked and filled in from our own words.
+ * Undefined when it is not a result the quiz could have given.
  *
  * Only two things are read from the request: which bed and which firmness, and
- * each must be one of a short fixed list. The bed's name and the line under it
- * come from data/products.ts. The email used to carry a name and a headline
- * taken straight from the request, so anyone could have had Busby send a
- * message of their own wording to any address.
+ * each must be one of a short fixed list. The bed's name comes from
+ * data/products.ts and the line under it from the list above. The email used
+ * to carry a name and a headline taken straight from the request, so anyone
+ * could have had Busby send a message of their own wording to any address.
  *
  * Nothing here is saved or reported: the result is used for that one email.
  */
@@ -146,7 +193,7 @@ export function quizMatch(raw: unknown): QuizMatch | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const { productSlug, firmness } = raw as { productSlug?: unknown; firmness?: unknown };
   if (typeof productSlug !== 'string' || typeof firmness !== 'string') return undefined;
-  if (!Object.prototype.hasOwnProperty.call(QUIZ_PRODUCTS, productSlug)) return undefined;
+  if (!isQuizProduct(productSlug)) return undefined;
   const level = QUIZ_FIRMNESS.find((f) => f === firmness);
   if (!level) return undefined;
   const product = getProductBySlug(productSlug);
@@ -155,8 +202,7 @@ export function quizMatch(raw: unknown): QuizMatch | undefined {
     productSlug: product.slug,
     productName: product.name,
     firmness: level,
-    // The product's own one-line description, as the shop shows it.
-    headline: product.tagline,
+    headline: QUIZ_HEADLINES[productSlug],
   };
 }
 
