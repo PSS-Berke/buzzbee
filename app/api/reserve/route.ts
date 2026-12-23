@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto';
 import { after, NextRequest, NextResponse } from 'next/server';
-import { canonicalizeEmail, isValidEmail, normalizePhone } from '@/lib/submissions';
+import { isPlainEmail } from '@/lib/plain-email';
+import { canonicalizeEmail, normalizePhone } from '@/lib/submissions';
 import { elmhurstStore } from '@/data/store';
 import { insertReservation, setReservationMeeting, SlotTakenError } from '@/lib/db';
 import { sendAdminReservationEmail, sendUserReservationEmail } from '@/lib/email';
@@ -176,7 +177,9 @@ export async function POST(req: NextRequest) {
       ? NextResponse.redirect(new URL('/locations/elmhurst?reserve=error', req.url), 303)
       : NextResponse.json({ ok: false, error: msg }, { status: 400 });
 
-  if (!name || !normalizedEmail || !isValidEmail(normalizedEmail)) {
+  // One plain address, with no name or brackets around it. Otherwise the daily
+  // limit on confirmations below would take each new spelling for a new inbox.
+  if (!name || !isPlainEmail(normalizedEmail)) {
     return bad('Name and a valid email are required.');
   }
 

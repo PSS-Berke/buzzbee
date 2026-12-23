@@ -16,6 +16,7 @@ import {
 } from '../lib/lead-shapes';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import { sha256 } from '../lib/order-events';
+import { isPlainEmail } from '../lib/plain-email';
 import { QUIZ_HEADLINES } from '../lib/quiz-headlines';
 import { QUIZ_HEADLINES as QUIZ_HEADLINES_OF_THE_QUIZ, calculateResult, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
 import { contextFrom, contextRowFrom, type RequestFacts } from '../lib/request-shapes';
@@ -79,6 +80,32 @@ const VISITOR: RequestFacts = {
 
 /** Every name a signup has ever been reported under, old or new, to Google or to Meta. */
 const SIGNUP_EVENTS = new Set(['sign_up', 'lp_form_submit', 'quiz_email_capture', 'Lead', 'CompleteRegistration']);
+
+/**
+ * One inbox, victim@gmail.com, written so that a check for "something@something"
+ * is content and a count by address sees a new one each time.
+ */
+const WRAPPED_ADDRESSES = [
+  'a1<victim@gmail.com>',
+  'a2<victim@gmail.com>',
+  '<victim@gmail.com>',
+  '"victim"@gmail.com',
+  '(a)victim@gmail.com',
+  'victim(a)@gmail.com',
+  'victim@gmail.com(a)',
+  'victim@gmail.com.',
+  'victim@[gmail.com]',
+  'x@example.com,victim@gmail.com',
+  'x@example.com;victim@gmail.com',
+  'mailto:victim@gmail.com',
+  'vic\\tim@gmail.com',
+  // Double-width letters, a full stop from another alphabet, an invisible hyphen.
+  'victim@\uff47mail.com',
+  'victim@gmail.com\u3002',
+  'victim@gm\u00adail.com',
+  // "victim" in the form email uses for other alphabets.
+  '=?utf-8?q?victim?=@gmail.com',
+];
 
 type Posted = Record<string, unknown>;
 
@@ -448,6 +475,11 @@ test.describe('when the signup cannot be saved (real route, no database)', () =>
       expect(await res.json(), JSON.stringify(email)).toEqual(BAD_EMAIL);
     }
 
+    // An address with a name around it.
+    const wrapped = await request.post(url, { data: { email: 'a1<victim@example.invalid>', source: 'quiz-result', quiz: { productSlug: 'nod', firmness: 'Firm' } } });
+    expect(wrapped.status()).toBe(400);
+    expect(await wrapped.json()).toEqual(BAD_EMAIL);
+
     // A good address reaches the save, which this server cannot do.
     const good = await request.post(url, {
       data: { email: 'nobody@example.invalid', source: 'not-one-of-ours', quiz: { productSlug: 'nod', firmness: 'Firm' }, attribution: 'nonsense' },
@@ -478,6 +510,8 @@ test.describe('when the signup cannot be saved (real route, no database)', () =>
     // A mistyped address, and no address.
     expect(await landing({ email: 'not-an-email', source: 'sleep-guide-lp' })).toBe('/sleep-guide/thanks?error=email');
     expect(await landing({ source: 'footer-newsletter' })).toBe('/sleep-guide/thanks?error=email');
+    // An address with a name around it.
+    expect(await landing({ email: 'a1<victim@example.invalid>', source: 'sleep-guide-lp' })).toBe('/sleep-guide/thanks?error=email');
     // A good address, on a server that cannot save it.
     expect(await landing({ email: 'nobody@example.invalid', source: 'sleep-guide-lp' })).toBe('/sleep-guide/thanks?error=server');
   });
@@ -536,6 +570,35 @@ test.describe('reading a signup request', () => {
     expect(signupEmail(`${'a'.repeat(242)}@example.com`)).toHaveLength(254);
     for (const bad of [undefined, null, '', '   ', 'no-at-sign', 'two words@example.com', 'a@b', 5, {}, ['a@b.co'], `${'a'.repeat(243)}@example.com`]) {
       expect(signupEmail(bad), String(bad).slice(0, 40)).toBeUndefined();
+    }
+  });
+
+  test('an address with anything around it is not taken: each spelling would pass the limits per inbox as a new one', () => {
+    for (const wrapped of WRAPPED_ADDRESSES) {
+      expect(signupEmail(wrapped), wrapped).toBeUndefined();
+      expect(isPlainEmail(wrapped), wrapped).toBe(false);
+    }
+    // Spaces at either end are only spaces, as before.
+    expect(signupEmail(' victim@gmail.com ')).toBe('victim@gmail.com');
+    // Every sign a real address uses still passes.
+    for (const real of [
+      'victim@gmail.com',
+      'v.ictim+quiz@gmail.com',
+      "sean.o'brien@example.com",
+      'first_last-2@mail.sub-domain.example.co.uk',
+      '6305550142@example.com',
+      'sales&service/elmhurst=1@example.com',
+      'x@y.co',
+      // A name in another alphabet, the way a browser hands it over.
+      'info@xn--mnchen-3ya.de',
+      'a@1and1.com',
+      `a@${'b'.repeat(63)}.com`,
+    ]) {
+      expect(signupEmail(real), real).toBe(real);
+    }
+    // Not a domain a mail server could be found under.
+    for (const bad of ['a@b', 'a@.com', 'a@b..com', 'a@-b.com', 'a@b-.com', `a@${'b'.repeat(64)}.com`, 'a@b@c.com']) {
+      expect(signupEmail(bad), bad).toBeUndefined();
     }
   });
 
@@ -1303,6 +1366,23 @@ test.describe('a signup that is saved', () => {
     expect(await signupWith(d.steps, json({ email: 'victim@gmail.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
     expect(d.outbox.at(-1)).toEqual({ to: 'victim@gmail.com', kind: 'guide' });
     expect(d.matchAsks).toHaveLength(8);
+  });
+
+  test('an address with anything around it gets no email at all, so neither limit can be passed by respelling an inbox', async () => {
+    const d = desk();
+    const BAD_EMAIL = { kind: 'json', status: 400, body: { ok: false, error: 'Please enter a valid email address.' } };
+    const quiz = { productSlug: 'nod', firmness: 'Soft' };
+    // The same trick with a new name each time, and every other way we know to write that inbox.
+    const respelled = [...Array.from({ length: 25 }, (_, i) => `a${i}<victim@gmail.com>`), ...WRAPPED_ADDRESSES];
+    for (const email of respelled) {
+      expect(await signupWith(d.steps, json({ email, source: 'quiz-result', quiz })), email).toEqual(BAD_EMAIL);
+      expect(await signupWith(d.steps, json({ email, source: 'sleep-guide-lp' })), email).toEqual(BAD_EMAIL);
+    }
+    expect(d.outbox).toEqual([]);
+    expect(d.matchAsks).toEqual([]);
+    expect(d.waiting()).toBe(0);
+    expect(await signups()).toEqual([]);
+    expect(await welcomed()).toEqual([]);
   });
 
   test('a limit on matches that cannot be read lets the match through, and its log line holds no address', async () => {

@@ -13,6 +13,7 @@
 import { getProductBySlug } from '../data/products';
 import type { Touch } from './attribution';
 import { metaContact } from './order-events';
+import { isPlainEmail } from './plain-email';
 // The quiz's own lines, from the small file that holds them and loads nothing
 // else: none of the quiz's questions, scoring or drawings comes along.
 import { QUIZ_HEADLINES } from './quiz-headlines';
@@ -20,7 +21,6 @@ import { QUIZ_HEADLINES } from './quiz-headlines';
 import type { RecommendedProduct } from './quiz-logic';
 import type { RequestContext } from './request-context';
 import type { MetaEventInput } from './server-event-shapes';
-import { isValidEmail } from './submissions';
 import type { SignupMethod } from './tracking-config';
 
 // ── What the form sent ──────────────────────────────────────────────────────
@@ -54,39 +54,40 @@ export function honeypotTripped(value: unknown): boolean {
 /** No real address is longer than this. */
 const MAX_EMAIL_LEN = 254;
 
-// Two kinds of character that have no place in a value we save:
+/**
+ * The address to save, trimmed and lower case. Undefined when it is not one
+ * plain email address.
+ *
+ * Plain, because everything after this counts by it: the guide goes to an inbox
+ * once ever and the quiz's match three times a day. An address with a name or
+ * brackets around it reaches the same inbox under a new spelling each time, and
+ * would pass both (lib/plain-email.ts).
+ *
+ * It also keeps out invisible and half characters. The database refuses some of
+ * those outright, so a signup holding one used to end in "Something on our
+ * end". No person types one, and it is turned away here, politely, instead of
+ * failing at the save.
+ */
+export function signupEmail(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const email = value.trim().toLowerCase();
+  return email.length <= MAX_EMAIL_LEN && isPlainEmail(email) ? email : undefined;
+}
+
+// ── The ad tags saved with a signup ─────────────────────────────────────────
+
+const MAX_TAG_LEN = 200;
+
+// Two kinds of character that have no place in a tag we save:
 // - control characters: the invisible ones below a space. The database refuses
-//   the first of them outright, so a signup holding it used to end in
-//   "Something on our end". The rest only garble a report or a log line;
+//   the first of them outright, and the signup with it. The rest only garble a
+//   report or a log line;
 // - half of a character that takes two halves to write (an emoji, say), left
 //   without its other half. The database refuses that too. The `u` at the end
 //   of that pattern makes a whole pair count as one character, so only a lone
 //   half matches.
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f]/g;
 const HALF_CHARACTERS = /[\uD800-\uDFFF]/gu;
-
-/** True when the text holds one of them. */
-function unsavable(text: string): boolean {
-  // `search`, not `test`: these patterns are shared, and `test` would remember where it stopped.
-  return text.search(CONTROL_CHARACTERS) !== -1 || text.search(HALF_CHARACTERS) !== -1;
-}
-
-/**
- * The address to save, trimmed and lower case. Undefined when it is not an
- * email address. One holding a character from the list above is not an address
- * either: no person types one, and it is turned away here, politely, instead
- * of failing at the save.
- */
-export function signupEmail(value: unknown): string | undefined {
-  if (typeof value !== 'string') return undefined;
-  const email = value.trim().toLowerCase();
-  if (!email || email.length > MAX_EMAIL_LEN || unsavable(email)) return undefined;
-  return isValidEmail(email) ? email : undefined;
-}
-
-// ── The ad tags saved with a signup ─────────────────────────────────────────
-
-const MAX_TAG_LEN = 200;
 
 /**
  * One ad tag, made safe to save: text only, with the characters listed above

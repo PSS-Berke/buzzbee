@@ -1031,6 +1031,21 @@ test.describe('/api/reserve itself', () => {
     }
   });
 
+  test('an address with anything around it is refused, so the daily limit on confirmations counts every email to an inbox', async ({ request }) => {
+    const refusal = async (email: string) => {
+      const res = await post(request, { name: 'Avery Chen', email, phone: '12345' });
+      expect(res.status(), email).toBe(400);
+      return ((await res.json()) as { error: string }).error;
+    };
+    for (const email of ['a1<victim@gmail.com>', '"victim"@gmail.com', '(a)victim@gmail.com', 'victim@gmail.com.', 'x@example.com,victim@gmail.com']) {
+      expect(await refusal(email), email).toBe('Name and a valid email are required.');
+    }
+    // A plain address passes, tag and apostrophe and all. The phone number is the next thing looked at.
+    for (const email of ['victim@gmail.com', ' Avery.Chen+busby@Gmail.com ', "sean.o'brien@example.co.uk"]) {
+      expect(await refusal(email), email).toBe('Please enter a valid 10-digit US phone number.');
+    }
+  });
+
   test('a request that is not a form at all is refused, not answered with a server error', async ({ request }) => {
     const json = { 'content-type': 'application/json' };
     const bodies = ['null', '[]', '"booking"', '42', '{"name":', ''];
