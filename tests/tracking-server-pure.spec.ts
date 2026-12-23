@@ -1,4 +1,7 @@
+import { readdirSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { sanitizeAttribution, sanitizeTouch, withoutClickIds, type Attribution, type Touch } from '../lib/attribution';
+import { describeAttribution } from '../lib/attribution-describe';
 import { creditPath } from '../lib/attribution-models';
 import {
   CHANNEL_GROUPS,
@@ -20,7 +23,6 @@ import {
   gclidFromGclAw,
   hostIsLive,
   isBotUserAgent,
-  isConsentCountry,
   isSameOrigin,
   originAndPath,
   pagePath,
@@ -40,6 +42,7 @@ import {
   syntheticClientId,
 } from '../lib/server-event-shapes';
 import { SEARCH_SOURCES, SHOPPING_SOURCES, SOCIAL_SOURCES, VIDEO_SOURCES } from '../lib/source-categories';
+import { isDirect as isDirectInBrowser, isPaymentReferrer as isPaymentReferrerInBrowser, isUntaggedMetaLink } from '../lib/touch-checks';
 import {
   BOT_UA_RE,
   CLICK_ID_KEYS,
@@ -71,6 +74,23 @@ const UA = {
     'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36',
   androidTablet:
     'Mozilla/5.0 (Linux; Android 13; SM-X710) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36',
+  // The browsers inside apps on an Android phone. Instagram, Threads, Pinterest
+  // and Snapchat write "Android" a second time, after the word "Mobile".
+  instagramOnAndroid:
+    'Mozilla/5.0 (Linux; Android 13; SM-S908U Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/119.0.6045.163 Mobile Safari/537.36 Instagram 309.1.0.41.113 Android (33/13; 450dpi; 1080x2115; samsung; SM-S908U; b0q; qcom; en_US; 541635890)',
+  threadsOnAndroid:
+    'Mozilla/5.0 (Linux; Android 14; Pixel 8 Build/AP1A.240305.019; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.71 Mobile Safari/537.36 Barcelona 338.0.0.0.83 Android (34/14; 420dpi; 1080x2400; Google/google; Pixel 8; shiba; shiba; en_US; 0)',
+  pinterestOnAndroid:
+    'Mozilla/5.0 (Linux; Android 13; SM-G991U Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.71 Mobile Safari/537.36 [Pinterest/Android]',
+  snapchatOnAndroid:
+    'Mozilla/5.0 (Linux; Android 13; SM-G991U Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.71 Mobile Safari/537.36 Snapchat/12.90.0.46 (SM-G991U; Android 13#G991USQS9EWJ1#33; gzip; )',
+  facebookOnAndroid:
+    'Mozilla/5.0 (Linux; Android 14; SM-S918U Build/UP1A.231005.007; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/126.0.6478.134 Mobile Safari/537.36 [FB_IAB/FB4A;FBAV/470.0.0.37.106;IABMV/1;]',
+  tiktokOnAndroid:
+    'Mozilla/5.0 (Linux; Android 13; SM-A536U Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/120.0.6099.230 Mobile Safari/537.36 trill_2023205030 JsSdk/1.0 NetType/WIFI Channel/googleplay AppName/musical_ly app_version/32.5.3 ByteLocale/en Region/US BytedanceWebview/d8a21c6',
+  // The same app on a tablet says "Android" twice as well, and never "Mobile".
+  instagramOnAndroidTablet:
+    'Mozilla/5.0 (Linux; Android 13; SM-X710 Build/TP1A.220624.014; wv) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/119.0.6045.163 Safari/537.36 Instagram 309.1.0.41.113 Android (33/13; 240dpi; 2560x1600; samsung; SM-X710; gts9; qcom; en_US; 541635890)',
   firefoxAndroidPhone: 'Mozilla/5.0 (Android 14; Mobile; rv:127.0) Gecko/127.0 Firefox/127.0',
   firefoxAndroidTablet: 'Mozilla/5.0 (Android 13; Tablet; rv:127.0) Gecko/127.0 Firefox/127.0',
   kindle:
@@ -111,6 +131,14 @@ test.describe('reading a request', () => {
       ['ipad', 'tablet'],
       ['androidPhone', 'phone'],
       ['androidTablet', 'tablet'],
+      // Most ad clicks open inside one of these apps. Each of the first four was a "tablet".
+      ['instagramOnAndroid', 'phone'],
+      ['threadsOnAndroid', 'phone'],
+      ['pinterestOnAndroid', 'phone'],
+      ['snapchatOnAndroid', 'phone'],
+      ['facebookOnAndroid', 'phone'],
+      ['tiktokOnAndroid', 'phone'],
+      ['instagramOnAndroidTablet', 'tablet'],
       ['firefoxAndroidPhone', 'phone'],
       ['firefoxAndroidTablet', 'tablet'],
       ['kindle', 'tablet'],
@@ -121,6 +149,13 @@ test.describe('reading a request', () => {
     for (const [name, device] of cases) expect(deviceClass(name === 'empty' ? '' : UA[name]), name).toBe(device);
     expect(deviceClass(null)).toBe('desktop');
     expect(deviceClass(undefined)).toBe('desktop');
+    // The four that went wrong do say "Android" again after "Mobile": the table above holds the case it is there for.
+    for (const name of ['instagramOnAndroid', 'threadsOnAndroid', 'pinterestOnAndroid', 'snapchatOnAndroid'] as const) {
+      expect(UA[name], name).toMatch(/Mobile.*Android/);
+    }
+    // It is what gets saved with a booking, a checkout and a signup, and what the Device view reads.
+    expect(contextFrom(facts({ userAgent: UA.instagramOnAndroid })).device).toBe('phone');
+    expect(contextRowFrom('booking', '1', contextFrom(facts({ userAgent: UA.instagramOnAndroid }))).device).toBe('phone');
   });
 
   test('the state, as "country-state"', () => {
@@ -144,10 +179,14 @@ test.describe('reading a request', () => {
   });
 
   test('countries where a visitor must be asked first', () => {
-    for (const code of CONSENT_COUNTRIES) expect(isConsentCountry(code), code).toBe(true);
-    for (const code of ['de', ' FR ', 'gb', 'Ch']) expect(isConsentCountry(code), code).toBe(true);
-    for (const code of ['US', 'CA', 'MX', 'AU', 'JP', 'BR', 'XX', '', null, undefined]) {
-      expect(isConsentCountry(code), String(code)).toBe(false);
+    // Asked the way every route asks: through the one reading of a request. The
+    // rule itself is lib/privacy.ts `optedOutFromRequest`. This file used to keep
+    // a second copy of it that nothing but this test called.
+    const optedOut = (country: string | null) => contextFrom(facts({ country })).optedOut;
+    for (const code of CONSENT_COUNTRIES) expect(optedOut(code), code).toBe(true);
+    for (const code of ['de', ' FR ', 'gb', 'Ch']) expect(optedOut(code), code).toBe(true);
+    for (const code of ['US', 'CA', 'MX', 'AU', 'JP', 'BR', 'XX', '', null]) {
+      expect(optedOut(code), String(code)).toBe(false);
     }
   });
 
@@ -607,30 +646,77 @@ test.describe('the visitor behind a request', () => {
     }
   });
 
-  test('an ad known only by its click id is still an ad for an opted-out visitor', () => {
-    // A Meta ad whose link carried no tags, opened in an app that sends no referrer: the click id is all there is.
-    const metaAd: Touch = { fbclid: 'IwAR-Only_This', landing: '/sale-booking', at: '2026-12-10T10:00:00.000Z' };
-    const search: Touch = { referrer: 'https://www.google.com/', landing: '/', at: '2026-12-05T10:00:00.000Z' };
-    const attribution: Attribution = { first: search, last: metaAd, path: [search, metaAd, DIRECT] };
-    const asked = contextFrom(facts({ attribution }));
-    const optedOut = contextFrom(facts({ attribution, secGpc: '1' }));
+  test('an arrival known only by its click id is still what it was for an opted-out visitor', () => {
+    // Opened in an app that sends no referrer, from a link with no tags: the click id is all there is.
+    // [the id it came with, the name of its kind, the name and the bucket it has with the id and without]
+    const cases: Array<[Partial<Touch>, string, string, ChannelGroup]> = [
+      // A TikTok ad: only an ad click carries TikTok's id.
+      [{ ttclid: 'E.C.P.Only_This' }, 'ttclid', 'TikTok ad', 'Paid Social'],
+      // A Meta ad nobody tagged, known as one by the ad's own ids beside the click id.
+      [{ fbclid: 'IwAR-Only_This', campaign_id: '120212345', ad_id: '120255555' }, 'fbclid', 'Facebook or Instagram ad', 'Paid Social'],
+      // Meta's click id and nothing else: a post, the link in a profile, or an ad nobody tagged.
+      // Not an ad for certain, so it is counted with the posts. Never as a typed address.
+      [{ fbclid: 'IwAR-Only_This' }, 'fbclid', 'Facebook or Instagram (untagged link)', 'Organic Social'],
+    ];
+    for (const [id, kind, channel, group] of cases) {
+      const arrival: Touch = { ...id, landing: '/sale-booking', at: '2026-12-10T10:00:00.000Z' };
+      const search: Touch = { referrer: 'https://www.google.com/', landing: '/', at: '2026-12-05T10:00:00.000Z' };
+      const attribution: Attribution = { first: search, last: arrival, path: [search, arrival, DIRECT] };
+      const asked = contextFrom(facts({ attribution }));
+      const optedOut = contextFrom(facts({ attribution, secGpc: '1' }));
 
-    const kept = { click_kinds: 'fbclid', landing: '/sale-booking', at: '2026-12-10T10:00:00.000Z' };
-    expect(optedOut).toMatchObject({ optedOut: true, credited: kept, channel: 'Facebook or Instagram ad', channelGroup: 'Paid Social', clickIds: {} });
-    expect(asked).toMatchObject({ credited: metaAd, channel: optedOut.channel, channelGroup: optedOut.channelGroup });
+      const kept = withoutClickIds(arrival);
+      expect(kept.click_kinds, channel).toBe(kind);
+      expect(optedOut, channel).toMatchObject({ optedOut: true, credited: kept, channel, channelGroup: group, clickIds: {} });
+      expect(asked, channel).toMatchObject({ credited: arrival, channel, channelGroup: group });
 
-    const row = contextRowFrom('booking', '4103', optedOut);
-    expect(row.touches).toEqual([search, kept, DIRECT]);
-    expect(JSON.stringify(row)).not.toContain('IwAR');
-    // Without the kind, the saved arrival is a landing page and a time. It read
-    // as a typed address, stood back, and "First visit" and "Shared" gave the
-    // booking to the search alone.
-    expect(isDirect(kept)).toBe(false);
-    expect(isDirect({ landing: kept.landing, at: kept.at })).toBe(true);
-    for (const model of ['first', 'last', 'linear'] as const) {
-      expect(creditPath(row.touches, model), model).toEqual(creditPath(attribution.path!, model));
+      const row = contextRowFrom('booking', '4103', optedOut);
+      expect(row.touches, channel).toEqual([search, kept, DIRECT]);
+      expect(JSON.stringify(row), channel).not.toContain('Only_This');
+      // Without the kind, the saved arrival is a landing page and a time (and
+      // for the Meta ad the ad's ids, which say nothing without the click id).
+      // It read as a typed address, stood back, and "First visit" and "Shared"
+      // gave the booking to the search alone.
+      const bare = { ...kept };
+      delete bare.click_kinds;
+      expect([isDirect(kept), isDirect(bare)], channel).toEqual([false, true]);
+      for (const model of ['first', 'last', 'linear'] as const) {
+        expect(creditPath(row.touches, model), `${channel}, ${model}`).toEqual(creditPath(attribution.path!, model));
+      }
+      expect(creditPath(row.touches, 'linear').map((s) => channelGroup(row.touches[s.index])), channel).toEqual(['Organic Search', group]);
     }
-    expect(creditPath(row.touches, 'linear').map((s) => channelGroup(row.touches[s.index]))).toEqual(['Organic Search', 'Paid Social']);
+  });
+
+  test("a visitor from the link in our Instagram profile is counted with the posts, never as an ad", () => {
+    // Instagram adds Meta's click id to the link in a profile as it does to an
+    // ad's. The bio page (/linkinbio) is where that link lands.
+    const at = '2026-12-10T10:00:00.000Z';
+    const fromBio: Touch = { fbclid: 'IwAR-Bio_Link', referrer: 'https://l.instagram.com/', landing: '/linkinbio', at };
+    const plain = contextFrom(facts({ attribution: { first: fromBio, last: fromBio, path: [fromBio] } }));
+    expect(plain).toMatchObject({ credited: fromBio, channel: 'Instagram (untagged link)', channelGroup: 'Organic Social' });
+    // It was "Instagram ad" in Paid Social, where it lowered the cost of a booking from the real ads.
+    expect(nameBefore(fromBio)).toBe('Instagram ad');
+    // The same visit without the click id (an app that adds none) lands in the same bucket.
+    expect(channelGroup({ referrer: fromBio.referrer, landing: fromBio.landing, at })).toBe('Organic Social');
+
+    // Once the visitor presses one of that page's tagged buttons, the browser
+    // fills the tags in (lib/attribution.ts, tests/tracking-attribution.spec.ts).
+    // The click id is still there, and the arrival is named as the post it is.
+    const named: Touch = { ...fromBio, utm_source: 'instagram', utm_medium: 'social', utm_campaign: 'bio' };
+    const filled = contextFrom(facts({ attribution: { first: fromBio, last: named, path: [named] } }));
+    expect(filled).toMatchObject({ credited: named, channel: 'Instagram (not an ad)', channelGroup: 'Organic Social' });
+    const row = contextRowFrom('booking', '4104', filled);
+    expect(row).toMatchObject({ channel: 'Instagram (not an ad)', channel_group: 'Organic Social', utm_source: 'instagram', utm_campaign: 'bio', landing: '/linkinbio' });
+    // An opted-out visitor's arrival holds only the kind of the id, and reads the same.
+    for (const arrival of [fromBio, named]) {
+      const quiet = contextFrom(facts({ secGpc: '1', attribution: { last: arrival, path: [arrival] } }));
+      expect(quiet.credited).toEqual(withoutClickIds(arrival));
+      expect([quiet.channel, quiet.channelGroup]).toEqual([channelLabel(arrival), 'Organic Social']);
+    }
+    // A real ad from the same place is still an ad: tagged, or with the ad's own ids.
+    for (const ad of [{ ...fromBio, utm_medium: 'paid_social' }, { ...fromBio, campaign_id: '120212345' }] as Touch[]) {
+      expect([channelLabel(ad), channelGroup(ad)], JSON.stringify(ad)).toEqual(['Instagram ad', 'Paid Social']);
+    }
   });
 
   test('the credited arrival is the latest that was not direct and not our own', () => {
@@ -855,7 +941,8 @@ test.describe('the row saved with a conversion', () => {
       opted_out: false,
       internal: false,
       ga_client_id: '1234567890.1733400000',
-      ga_session_id: '1766000000',
+      // Known, and sent with the booking's own event, but not kept: nothing reads it back.
+      ga_session_id: null,
       fbp: 'fb.1.1766000000000.1116446470',
       fbc: `fb.1.${Date.parse('2026-12-10T10:00:00.000Z')}.IwAR-Mixed_Case`,
       click_ids: { gclid: 'Cj0-first_click', fbclid: 'IwAR-Mixed_Case' },
@@ -1139,12 +1226,50 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['Pinterest click id', { epik: 'x' }, 'Paid Social'],
   ['Snapchat click id', { sccid: 'x' }, 'Paid Social'],
   ['Reddit click id', { rdt_cid: 'x' }, 'Paid Social'],
-  ['Meta click id, no tags', { fbclid: 'x' }, 'Paid Social'],
-  ['Meta click id, no tags, from Instagram', { fbclid: 'x', referrer: 'https://l.instagram.com/' }, 'Paid Social'],
+  // Meta adds its click id to every link clicked in Facebook or Instagram, ads
+  // and posts alike. It proves an ad only on a link that says it is a Meta ad:
+  // a paid or banner medium with a source that is empty or Meta's...
   ['Meta click id on a tagged ad', { fbclid: 'x', utm_source: 'ig', utm_medium: 'paid' }, 'Paid Social'],
-  // Facebook adds its id to ordinary posts and shared links too.
+  ['Meta click id, paid medium, no source', { fbclid: 'x', utm_medium: 'cpc' }, 'Paid Social'],
+  ['Meta click id on a Meta banner', { fbclid: 'x', utm_source: 'facebook', utm_medium: 'display' }, 'Paid Social'],
+  ['Meta click id, source written as an address', { fbclid: 'x', utm_source: 'l.instagram.com', utm_medium: 'paid_social' }, 'Paid Social'],
+  // ...or no medium and the ids a tagged Meta ad adds.
+  ['Meta click id with the ad\'s own ids', { fbclid: 'x', campaign_id: '120212345', adset_id: '120298765', ad_id: '120255555', referrer: 'https://l.instagram.com/' }, 'Paid Social'],
+  ['Meta click id with utm_id alone', { fbclid: 'x', utm_id: '120212345' }, 'Paid Social'],
+  ['Meta click id with ad ids, source facebook', { fbclid: 'x', utm_source: 'facebook', ad_id: '120255555' }, 'Paid Social'],
+  ['Meta click id with ad ids, source in somebody\'s own words', { fbclid: 'x', utm_source: 'FacebookAds', ad_id: '120255555' }, 'Paid Social'],
+  ['the kind of a Meta click id that was taken out, with ad ids', { click_kinds: 'fbclid', ad_id: '120255555', landing: '/' }, 'Paid Social'],
+  // With no tags and no ad ids it cannot be told from a post. Counted with the
+  // posts, and never as a direct visit, also when the app sent no referring site.
+  ['Meta click id, no tags', { fbclid: 'x' }, 'Organic Social'],
+  ['Meta click id, no tags, from Instagram', { fbclid: 'x', referrer: 'https://l.instagram.com/' }, 'Organic Social'],
+  ['Meta click id, no tags, on our Instagram bio page', { fbclid: 'x', referrer: 'https://l.instagram.com/', landing: '/linkinbio' }, 'Organic Social'],
+  ['Meta click id, no tags, from Facebook', { fbclid: 'x', referrer: 'https://l.facebook.com/l.php' }, 'Organic Social'],
+  ['only the kind of a Meta click id', { click_kinds: 'fbclid', landing: '/' }, 'Organic Social'],
+  ['Meta click id and only a campaign name', { fbclid: 'x', utm_campaign: 'spring' }, 'Organic Social'],
+  ['Meta click id on a visit that came through a payment page', { fbclid: 'x', referrer: 'https://www.paypal.com/checkoutnow' }, 'Organic Social'],
+  // With tags that name another platform, the tags decide. The id only says the link was passed on there.
+  ['a Google ad passed on in Facebook', { fbclid: 'x', utm_source: 'google', utm_medium: 'cpc' }, 'Paid Search'],
+  ['a Bing ad passed on in Facebook', { fbclid: 'x', utm_source: 'bing', utm_medium: 'cpc' }, 'Paid Search'],
+  ['a Google banner passed on in Facebook', { fbclid: 'x', utm_source: 'google', utm_medium: 'display' }, 'Display'],
+  ['a TikTok ad passed on in Instagram', { fbclid: 'x', utm_source: 'tiktok', utm_medium: 'paid_social' }, 'Paid Social'],
+  ['a partner\'s ad passed on in Facebook', { fbclid: 'x', utm_source: 'partner', utm_medium: 'cpc' }, 'Paid Other'],
+  ['a partner\'s banner passed on in Facebook', { fbclid: 'x', utm_source: 'partner', utm_medium: 'display' }, 'Display'],
+  ['ad ids on a link that names another platform', { fbclid: 'x', utm_source: 'tiktok', campaign_id: '7' }, 'Organic Social'],
+  ['ad ids on a link that names a search engine', { fbclid: 'x', utm_source: 'google', utm_id: '7' }, 'Organic Search'],
+  ['ad ids on a link that names a partner', { fbclid: 'x', utm_source: 'partner', utm_id: '7' }, 'Referral'],
+  ['a paid medium, a source in somebody\'s own words', { fbclid: 'x', utm_source: 'FacebookAds', utm_medium: 'cpc' }, 'Paid Other'],
+  ['Meta click id, source google, no medium', { fbclid: 'x', utm_source: 'google' }, 'Organic Search'],
+  // With a medium that is not an ad's, the tags decide as well.
   ['Meta click id on an ordinary post', { fbclid: 'x', utm_source: 'facebook', utm_medium: 'social' }, 'Organic Social'],
   ['Meta click id on a shared email link', { fbclid: 'x', utm_source: 'newsletter', utm_medium: 'email' }, 'Email'],
+  ['Meta click id on a partner\'s link', { fbclid: 'x', utm_source: 'partner', utm_medium: 'referral' }, 'Referral'],
+  ['Meta click id, medium social, no source', { fbclid: 'x', utm_medium: 'social' }, 'Organic Social'],
+  ['Meta click id, source facebook, no medium, no ad ids', { fbclid: 'x', utm_source: 'facebook' }, 'Organic Social'],
+  // Next to a click id only an ad carries, or Google's own marks, that one decides.
+  ['Meta click id next to a TikTok click id', { fbclid: 'x', ttclid: 'y' }, 'Paid Social'],
+  ['Meta click id next to a Google click id', { fbclid: 'x', gclid: 'y' }, 'Paid Search'],
+  ['Meta click id next to a Google ad mark', { fbclid: 'x', gad_source: '1' }, 'Paid Search'],
   ["Google's free product listing", { srsltid: 'x', referrer: 'https://www.google.com/' }, 'Organic Shopping'],
   ['a free listing id next to an ad click id', { srsltid: 'x', gclid: 'y' }, 'Paid Search'],
 
@@ -1263,6 +1388,9 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['came from DuckDuckGo', { referrer: 'https://duckduckgo.com/' }, 'Organic Search'],
   ['came from Yahoo search', { referrer: 'https://search.yahoo.com/search' }, 'Organic Search'],
   ['came from Brave search (not in Google\'s list)', { referrer: 'https://search.brave.com/search' }, 'Organic Search'],
+  // A search made in the Google app on an Android phone arrives under the app's name, not google.com.
+  ['came from the Google app on Android', { referrer: 'android-app://com.google.android.googlequicksearchbox/' }, 'Organic Search'],
+  ['came from the Gmail app on Android', { referrer: 'android-app://com.google.android.gm/' }, 'Referral'],
   ['came from Google Images', { referrer: 'https://images.google.com/' }, 'Organic Search'],
   ['came from Google Images in Germany', { referrer: 'https://images.google.de/' }, 'Organic Search'],
   ['came from Yahoo search in the UK', { referrer: 'https://uk.search.yahoo.com/search' }, 'Organic Search'],
@@ -1503,8 +1631,9 @@ function nameBefore(t: Touch): string {
  * at commit a1223b3, `nameBefore` above) on each touch. These names are saved
  * with every order and booking; if one changed, the same source would show as
  * two rows in a report.
- * Two were changed all the same, and their rows say so: Gemini, and a link
- * whose medium is "email" on a source named for Facebook.
+ * Some were changed all the same, on purpose, and each of those rows says what
+ * it used to be. The test that runs the old rules beside the new ones lists
+ * them all again with their old names, so a row cannot change unnoticed.
  */
 const OLD_LABELS: Array<[Touch, string]> = [
   [{ gclid: 'abc' }, 'Google ad'],
@@ -1520,40 +1649,61 @@ const OLD_LABELS: Array<[Touch, string]> = [
   [{ utm_source: 'instagram' }, 'Instagram (not an ad)'],
   [{ utm_source: 'instagram', utm_medium: 'social' }, 'Instagram (not an ad)'],
   [{ utm_source: 'fb', utm_medium: 'cpc' }, 'Facebook ad'],
-  [{ utm_source: 'facebook', fbclid: 'xyz' }, 'Facebook ad'],
+  // Changed on purpose. Meta adds its click id to every link clicked in
+  // Facebook, so on a link that names no ad it proves none. Was "Facebook ad".
+  [{ utm_source: 'facebook', fbclid: 'xyz' }, 'Facebook (not an ad)'],
+  // The same link with a paid medium, or with a Meta ad's own ids, is the ad it always was.
+  [{ utm_source: 'facebook', utm_medium: 'cpc', fbclid: 'xyz' }, 'Facebook ad'],
+  [{ utm_source: 'facebook', utm_id: '120212345', fbclid: 'xyz' }, 'Facebook ad'],
   [{ utm_source: 'facebook', utm_medium: 'social' }, 'Facebook (not an ad)'],
-  // The second name in this table that was changed on purpose. It used to read
-  // "Facebook (not an ad)" while the same link sat in the Email bucket (the
-  // medium decides the bucket). A name must not deny its own bucket, so the
-  // medium now names the link as well. Hardly any link is tagged this way.
+  // Changed on purpose. It used to read "Facebook (not an ad)" while the same
+  // link sat in the Email bucket (the medium decides the bucket). A name must
+  // not deny its own bucket, so the medium now names the link as well. Hardly
+  // any link is tagged this way.
   [{ utm_source: 'facebook', utm_medium: 'email' }, 'Email'],
   [{ utm_source: 'meta', utm_medium: 'ads' }, 'Meta ad'],
   [{ utm_source: 'an', utm_medium: 'paid' }, 'Meta Audience Network ad'],
   [{ utm_source: 'msg' }, 'Messenger (not an ad)'],
   [{ utm_source: 'messenger', utm_medium: 'ad' }, 'Messenger ad'],
-  [{ fbclid: 'xyz' }, 'Facebook or Instagram ad'],
-  [{ fbclid: 'xyz', referrer: 'https://l.instagram.com/' }, 'Instagram ad'],
-  [{ fbclid: 'xyz', referrer: 'https://m.facebook.com/' }, 'Facebook ad'],
-  [{ fbclid: 'xyz', referrer: 'https://l.facebook.com/l.php' }, 'Facebook ad'],
-  [{ fbclid: 'xyz', referrer: 'https://fb.me/' }, 'Facebook ad'],
-  [{ fbclid: 'xyz', referrer: 'https://www.google.com/' }, 'Facebook or Instagram ad'],
+  // Changed on purpose, all six. Meta's click id with no tags and no ad ids
+  // cannot be told from a post or a profile link. Each of these was a
+  // "Facebook or Instagram ad", an "Instagram ad" or a "Facebook ad".
+  [{ fbclid: 'xyz' }, 'Facebook or Instagram (untagged link)'],
+  [{ fbclid: 'xyz', referrer: 'https://l.instagram.com/' }, 'Instagram (untagged link)'],
+  [{ fbclid: 'xyz', referrer: 'https://m.facebook.com/' }, 'Facebook (untagged link)'],
+  [{ fbclid: 'xyz', referrer: 'https://l.facebook.com/l.php' }, 'Facebook (untagged link)'],
+  [{ fbclid: 'xyz', referrer: 'https://fb.me/' }, 'Facebook (untagged link)'],
+  [{ fbclid: 'xyz', referrer: 'https://www.google.com/' }, 'Facebook or Instagram (untagged link)'],
+  // With the ad's own ids, or a paid medium, they are the ads they always were.
+  [{ fbclid: 'xyz', utm_id: '120212345' }, 'Facebook or Instagram ad'],
+  [{ fbclid: 'xyz', utm_id: '120212345', referrer: 'https://l.instagram.com/' }, 'Instagram ad'],
+  [{ fbclid: 'xyz', utm_medium: 'cpc', referrer: 'https://m.facebook.com/' }, 'Facebook ad'],
   [{ utm_source: 'bing', utm_medium: 'cpc' }, 'Microsoft (Bing) ad'],
   [{ utm_source: 'microsoft', utm_medium: 'ppc' }, 'Microsoft (Bing) ad'],
   [{ utm_source: 'bing' }, 'bing'],
   [{ utm_source: 'bing', utm_medium: 'organic' }, 'bing / organic'],
-  [{ utm_source: 'tiktok', utm_medium: 'cpc' }, 'tiktok / cpc'],
-  [{ utm_source: 'TikTok', utm_medium: 'Paid_Social', utm_campaign: 'x' }, 'TikTok / Paid_Social'],
-  [{ utm_source: 'yelp', utm_medium: 'referral' }, 'yelp / referral'],
+  // Changed on purpose, the next four. No pair of source and medium the link
+  // builder offers shows its raw tags any more. They were "tiktok / cpc",
+  // "TikTok / Paid_Social", "yelp / referral" and "nextdoor / social".
+  [{ utm_source: 'tiktok', utm_medium: 'cpc' }, 'TikTok ad'],
+  [{ utm_source: 'TikTok', utm_medium: 'Paid_Social', utm_campaign: 'x' }, 'TikTok ad'],
+  [{ utm_source: 'yelp', utm_medium: 'referral' }, 'Yelp'],
   [{ utm_source: 'newsletter' }, 'newsletter'],
   [{ utm_source: 'partner', utm_medium: 'banner' }, 'partner / banner'],
-  [{ utm_source: 'nextdoor', utm_medium: 'social', referrer: 'https://nextdoor.com/' }, 'nextdoor / social'],
+  [{ utm_source: 'nextdoor', utm_medium: 'social', referrer: 'https://nextdoor.com/' }, 'Nextdoor (not an ad)'],
+  // A source alone, and a medium the builder does not offer, show as typed, as before.
+  [{ utm_source: 'tiktok' }, 'tiktok'],
+  [{ utm_source: 'tiktok', utm_medium: 'organic' }, 'tiktok / organic'],
   [{ referrer: 'https://www.google.com/' }, 'Google search (not an ad)'],
   [{ referrer: 'https://www.google.co.uk/search' }, 'Google search (not an ad)'],
-  [{ referrer: 'https://mail.google.com/mail/u/0/' }, 'Google search (not an ad)'],
-  // The one name in this table that was changed on purpose. Gemini's address
-  // used to read "Google search (not an ad)", only because it ends in
-  // google.com. It is an AI assistant, as its bucket (above) always said, and
-  // too few bookings carry the old name for two rows in a report to matter.
+  // Changed on purpose. Gmail is not a search, and the bucket never took it
+  // for one: it sat under "Link on another site" with the name "Google search
+  // (not an ad)" below it. The name asks the bucket's question now.
+  [{ referrer: 'https://mail.google.com/mail/u/0/' }, 'Link on mail.google.com'],
+  // Changed on purpose. Gemini's address used to read "Google search (not an
+  // ad)", only because it ends in google.com. It is an AI assistant, as its
+  // bucket (above) always said, and too few bookings carry the old name for
+  // two rows in a report to matter.
   [{ referrer: 'https://gemini.google.com/app' }, 'Gemini (AI assistant)'],
   [{ referrer: 'https://www.bing.com/search' }, 'Bing search (not an ad)'],
   [{ referrer: 'https://duckduckgo.com/' }, 'Web search (not an ad)'],
@@ -1572,6 +1722,28 @@ const OLD_LABELS: Array<[Touch, string]> = [
   [{ landing: '/', at: '2026-06-01T12:00:00.000Z' }, 'Direct visit, typed the address or a bookmark'],
   [{}, 'Direct visit, typed the address or a bookmark'],
   // A medium alone never renamed a visit that already had a name from its site.
+  [{ utm_medium: 'email', referrer: 'https://www.google.com/' }, 'Google search (not an ad)'],
+  // Changed on purpose, with Gmail above: Gmail has no name of its own any
+  // more, so the medium names the visit. Was "Google search (not an ad)".
+  [{ utm_medium: 'email', referrer: 'https://mail.google.com/' }, 'Email'],
+];
+
+/** The rows of the table above that were changed on purpose, each with the name the old rules gave it. */
+const OLD_LABELS_CHANGED: Array<[Touch, string]> = [
+  [{ utm_source: 'facebook', fbclid: 'xyz' }, 'Facebook ad'],
+  [{ utm_source: 'facebook', utm_medium: 'email' }, 'Facebook (not an ad)'],
+  [{ fbclid: 'xyz' }, 'Facebook or Instagram ad'],
+  [{ fbclid: 'xyz', referrer: 'https://l.instagram.com/' }, 'Instagram ad'],
+  [{ fbclid: 'xyz', referrer: 'https://m.facebook.com/' }, 'Facebook ad'],
+  [{ fbclid: 'xyz', referrer: 'https://l.facebook.com/l.php' }, 'Facebook ad'],
+  [{ fbclid: 'xyz', referrer: 'https://fb.me/' }, 'Facebook ad'],
+  [{ fbclid: 'xyz', referrer: 'https://www.google.com/' }, 'Facebook or Instagram ad'],
+  [{ utm_source: 'tiktok', utm_medium: 'cpc' }, 'tiktok / cpc'],
+  [{ utm_source: 'TikTok', utm_medium: 'Paid_Social', utm_campaign: 'x' }, 'TikTok / Paid_Social'],
+  [{ utm_source: 'yelp', utm_medium: 'referral' }, 'yelp / referral'],
+  [{ utm_source: 'nextdoor', utm_medium: 'social', referrer: 'https://nextdoor.com/' }, 'nextdoor / social'],
+  [{ referrer: 'https://mail.google.com/mail/u/0/' }, 'Google search (not an ad)'],
+  [{ referrer: 'https://gemini.google.com/app' }, 'Google search (not an ad)'],
   [{ utm_medium: 'email', referrer: 'https://mail.google.com/' }, 'Google search (not an ad)'],
 ];
 
@@ -1589,9 +1761,13 @@ const NEW_LABELS: Array<[Touch, string]> = [
   [{ epik: 'x' }, 'Pinterest ad'],
   [{ sccid: 'x' }, 'Snapchat ad'],
   [{ rdt_cid: 'x', referrer: 'https://www.reddit.com/' }, 'Reddit ad'],
-  // A Google or Meta click id still comes first, as before.
+  // A Google click id still comes first, as before.
   [{ gclid: 'x', msclkid: 'y' }, 'Google ad'],
-  [{ fbclid: 'x', ttclid: 'y' }, 'Facebook or Instagram ad'],
+  [{ gclid: 'x', fbclid: 'y' }, 'Google ad'],
+  // A click id only an ad carries names the arrival before Meta's does: Meta's
+  // is on every link clicked in Facebook or Instagram. This read "Facebook or
+  // Instagram ad".
+  [{ fbclid: 'x', ttclid: 'y' }, 'TikTok ad'],
   // The marks Google Ads adds to every ad's landing address, with no click id
   // beside them: all an opted-out browser keeps of an ad click.
   [{ gad_source: '1' }, 'Google ad'],
@@ -1599,15 +1775,22 @@ const NEW_LABELS: Array<[Touch, string]> = [
   [{ gad_source: '1', gad_campaignid: '2201', referrer: 'https://www.google.com/' }, 'Google ad'],
   [{ gad_source: '1', utm_source: 'newsletter', utm_medium: 'email' }, 'Google ad'],
   [{ gad_source: '1', ttclid: 'x' }, 'TikTok ad'],
-  [{ gad_source: '1', fbclid: 'x' }, 'Facebook or Instagram ad'],
+  // Meta's click id beside them proves no other ad, so the marks still say whose ad it was.
+  // With a Meta ad's own ids it does. The first of these read "Facebook or Instagram ad".
+  [{ gad_source: '1', fbclid: 'x' }, 'Google ad'],
+  [{ gad_source: '1', fbclid: 'x', ad_id: '120255555' }, 'Facebook or Instagram ad'],
   // Known by nothing but Google's display click id, or its free-listing id.
   // Both used to read "Direct visit, typed the address or a bookmark".
   [{ dclid: 'x' }, 'Google display ad'],
   [{ dclid: 'x', landing: '/', at: '2026-06-01T12:00:00.000Z' }, 'Google display ad'],
   [{ srsltid: 'x' }, 'Google free listing'],
   [{ srsltid: 'x', utm_campaign: 'spring' }, 'Google free listing'],
-  // Tags, or the site the visit came from, still name it first.
+  // Tags, or the site the visit came from, still name it first. Next to one of
+  // these two ids the link builder's words are shown as typed: the bucket goes
+  // by the id, and raw tags claim nothing.
   [{ dclid: 'x', utm_source: 'partner', utm_medium: 'banner' }, 'partner / banner'],
+  [{ dclid: 'x', utm_source: 'tiktok', utm_medium: 'social' }, 'tiktok / social'],
+  [{ srsltid: 'x', utm_source: 'partner', utm_medium: 'referral' }, 'partner / referral'],
   [{ srsltid: 'x', referrer: 'https://www.google.com/' }, 'Google search (not an ad)'],
   [{ utm_source: 'chatgpt.com' }, 'ChatGPT (AI assistant)'],
   [{ utm_source: 'chatgpt.com', utm_medium: 'referral' }, 'ChatGPT (AI assistant)'],
@@ -1636,6 +1819,25 @@ const NEW_LABELS: Array<[Touch, string]> = [
   [{ utm_source: 'wbbm', utm_medium: 'radio' }, 'Radio'],
   [{ utm_source: 'expo', utm_medium: 'event' }, 'Event'],
   [{ utm_source: 'partner', utm_medium: 'offline' }, 'Offline ad or printed piece'],
+  // The link builder's own words, however they are typed. Each showed its raw tags.
+  [{ utm_source: 'tiktok', utm_medium: 'paid_social' }, 'TikTok ad'],
+  [{ utm_source: 'YouTube', utm_medium: 'CPC' }, 'YouTube ad'],
+  [{ utm_source: 'pinterest', utm_medium: 'display' }, 'Pinterest ad'],
+  [{ utm_source: 'nextdoor', utm_medium: 'paid_social', utm_campaign: 'elmhurst' }, 'Nextdoor ad'],
+  [{ utm_source: 'yelp', utm_medium: 'ppc' }, 'Yelp ad'],
+  [{ utm_source: 'youtube', utm_medium: 'social' }, 'YouTube (not an ad)'],
+  [{ utm_source: 'partner', utm_medium: 'referral' }, 'Partner link'],
+  [{ utm_source: 'busby', utm_medium: 'social' }, 'Our own link'],
+  // The same links clicked in Facebook or Instagram: Meta's click id changes nothing about them.
+  [{ utm_source: 'tiktok', utm_medium: 'paid_social', fbclid: 'x' }, 'TikTok ad'],
+  [{ utm_source: 'partner', utm_medium: 'referral', fbclid: 'x', referrer: 'https://l.facebook.com/l.php' }, 'Partner link'],
+  // A visit from a search engine's other services, or from the Gmail app. The first three read
+  // "Google search (not an ad)" and "Web search (not an ad)" under "Link on another site".
+  [{ referrer: 'https://docs.google.com/document/d/1' }, 'Link on docs.google.com'],
+  [{ referrer: 'https://mail.yahoo.com/d/folders/1' }, 'Link on mail.yahoo.com'],
+  [{ referrer: 'android-app://com.google.android.gm/' }, 'Link on com.google.android.gm'],
+  // A search made in the Google app keeps the name it had. Its bucket was "Link on another site"; it is a search now.
+  [{ referrer: 'android-app://com.google.android.googlequicksearchbox/' }, 'Google search (not an ad)'],
 ];
 
 /**
@@ -1662,11 +1864,11 @@ const AGREED_LABELS: Array<[Touch, string, ChannelGroup]> = [
   [{ utm_source: 'klaviyo', utm_medium: 'sms', fbclid: 'x', referrer: 'https://l.facebook.com/l.php' }, 'Text message', 'SMS'],
   [{ utm_medium: 'qr', fbclid: 'x' }, 'QR code', 'Offline'],
   // A social ad in so many words is never a search ad. These read "Google ad"
-  // and "Microsoft (Bing) ad"; now they show their tags, as any site without a
-  // rule of its own does ("tiktok / paid_social" in the table above).
-  [{ utm_source: 'google', utm_medium: 'paid_social' }, 'google / paid_social', 'Paid Social'],
-  [{ utm_source: 'Google', utm_medium: 'paid-social' }, 'Google / paid-social', 'Paid Social'],
-  [{ utm_source: 'bing', utm_medium: 'paidsocial' }, 'bing / paidsocial', 'Paid Social'],
+  // and "Microsoft (Bing) ad"; now they say what the bucket says. A source
+  // written "microsoft" is not one of the link builder's words and shows its tags.
+  [{ utm_source: 'google', utm_medium: 'paid_social' }, 'Google social ad', 'Paid Social'],
+  [{ utm_source: 'Google', utm_medium: 'paid-social' }, 'Google social ad', 'Paid Social'],
+  [{ utm_source: 'bing', utm_medium: 'paidsocial' }, 'Microsoft (Bing) social ad', 'Paid Social'],
   [{ utm_source: 'microsoft', utm_medium: 'paid_social' }, 'microsoft / paid_social', 'Paid Social'],
   // "paid social" with a space was a social ad to the bucket and "not an ad" to the name.
   [{ utm_source: 'instagram', utm_medium: 'paid social' }, 'Instagram ad', 'Paid Social'],
@@ -1684,17 +1886,47 @@ const AGREED_LABELS: Array<[Touch, string, ChannelGroup]> = [
   // Only the medium "ai-assistant" leaves the assistant its own name, which says more.
   [{ utm_source: 'chatgpt.com', utm_medium: 'ai-assistant', fbclid: 'x' }, 'ChatGPT (AI assistant)', 'AI Assistant'],
   [{ utm_medium: 'ai-assistant', referrer: 'https://www.perplexity.ai/search' }, 'Perplexity (AI assistant)', 'AI Assistant'],
+  // A link that is not an ad, clicked in Facebook or Instagram. Meta's click id made each of these
+  // a "Facebook ad", an "Instagram ad" or a "Facebook or Instagram ad" in a bucket that is not for ads.
+  [{ utm_source: 'facebook', utm_medium: 'social', fbclid: 'x' }, 'Facebook (not an ad)', 'Organic Social'],
+  [{ utm_source: 'instagram', utm_medium: 'social', fbclid: 'x' }, 'Instagram (not an ad)', 'Organic Social'],
+  [{ utm_source: 'instagram', utm_medium: 'referral', fbclid: 'x' }, 'Instagram (not an ad)', 'Organic Social'],
+  [{ utm_source: 'partner', utm_medium: 'referral', fbclid: 'x' }, 'Partner link', 'Referral'],
+  [{ utm_source: 'yelp', utm_medium: 'social', fbclid: 'x' }, 'Yelp', 'Organic Social'],
+  [{ utm_medium: 'social', fbclid: 'x', referrer: 'https://l.instagram.com/' }, 'Instagram (not an ad)', 'Organic Social'],
+  // A medium and nothing else to go by: no source, no site it came from. It carries a tag, so it is not one of
+  // the untagged links the health screen counts, and it can sit in a bucket those never do.
+  [{ utm_medium: 'social', fbclid: 'x' }, 'Link on Facebook or Instagram', 'Organic Social'],
+  [{ utm_medium: 'referral', fbclid: 'x' }, 'Link on Facebook or Instagram', 'Referral'],
+  [{ utm_medium: 'organic', click_kinds: 'fbclid' }, 'Link on Facebook or Instagram', 'Organic Search'],
+  // An untagged visit from a search engine's mail, documents or help pages, and with a medium beside it.
+  // These read "Google search (not an ad)" and "Web search (not an ad)" in Referral and Email.
+  [{ referrer: 'https://mail.google.com/mail/u/0/' }, 'Link on mail.google.com', 'Referral'],
+  [{ referrer: 'https://mail.yahoo.com/d/folders/1' }, 'Link on mail.yahoo.com', 'Referral'],
+  [{ utm_medium: 'email', referrer: 'https://mail.google.com/mail/u/0/' }, 'Email', 'Email'],
 ];
 
 /** What stays as it was: where a click id or a paid medium proves the ad, the ad's own name stands. */
 const STILL_NAMED_BY_THE_AD: Array<[Touch, string, ChannelGroup]> = [
   [{ utm_source: 'instagram', utm_medium: 'paid_social' }, 'Instagram ad', 'Paid Social'],
   [{ utm_source: 'facebook', utm_medium: 'cpc', fbclid: 'x' }, 'Facebook ad', 'Paid Social'],
-  [{ utm_source: 'facebook', fbclid: 'x' }, 'Facebook ad', 'Paid Social'],
-  [{ fbclid: 'x', referrer: 'https://l.instagram.com/' }, 'Instagram ad', 'Paid Social'],
+  // Meta's click id proves the ad with the ad's own ids beside it, also on a link with no medium or no tags at all.
+  [{ utm_source: 'facebook', fbclid: 'x', campaign_id: '120212345' }, 'Facebook ad', 'Paid Social'],
+  [{ fbclid: 'x', ad_id: '120255555', referrer: 'https://l.instagram.com/' }, 'Instagram ad', 'Paid Social'],
+  [{ fbclid: 'x', utm_medium: 'paid_social', referrer: 'https://l.instagram.com/' }, 'Instagram ad', 'Paid Social'],
+  [{ click_kinds: 'fbclid', utm_id: '120212345' }, 'Facebook or Instagram ad', 'Paid Social'],
+  // A source that names no place we know does not take that away.
+  [{ fbclid: 'x', utm_source: 'FacebookAds', ad_id: '120255555', referrer: 'https://m.facebook.com/' }, 'Facebook ad', 'Paid Social'],
   [{ utm_source: 'google', utm_medium: 'cpc' }, 'Google ad', 'Paid Search'],
   [{ utm_source: 'google', utm_medium: 'display' }, 'Google ad', 'Display'],
   [{ utm_source: 'bing', utm_medium: 'cpc' }, 'Microsoft (Bing) ad', 'Paid Search'],
+  // An ad for another platform that somebody passed on in Facebook is still that ad, in that bucket.
+  // With Meta's click id these sat in Paid Social, away from their own campaign's spend.
+  [{ utm_source: 'google', utm_medium: 'cpc', fbclid: 'x' }, 'Google ad', 'Paid Search'],
+  [{ utm_source: 'bing', utm_medium: 'cpc', fbclid: 'x' }, 'Microsoft (Bing) ad', 'Paid Search'],
+  [{ utm_source: 'google', utm_medium: 'display', fbclid: 'x' }, 'Google ad', 'Display'],
+  [{ utm_source: 'tiktok', utm_medium: 'paid_social', fbclid: 'x' }, 'TikTok ad', 'Paid Social'],
+  [{ utm_source: 'partner', utm_medium: 'cpc', fbclid: 'x' }, 'Partner ad', 'Paid Other'],
   // Google's own click id outranks any tag, for the name and for the bucket alike.
   [{ utm_source: 'facebook', utm_medium: 'qr', gclid: 'x' }, 'Google ad', 'Paid Search'],
   [{ utm_source: 'google', utm_medium: 'paid_social', gclid: 'x' }, 'Google ad', 'Paid Search'],
@@ -1709,7 +1941,8 @@ const STILL_NAMED_BY_THE_AD: Array<[Touch, string, ChannelGroup]> = [
   [{ fbclid: 'x', msclkid: 'y' }, 'Microsoft (Bing) ad', 'Paid Search'],
   [{ utm_source: 'facebook', utm_medium: 'qr', ttclid: 'x' }, 'TikTok ad', 'Paid Social'],
   [{ utm_source: 'instagram', ttclid: 'x' }, 'TikTok ad', 'Paid Social'],
-  [{ utm_source: 'instagram', utm_medium: 'email', fbclid: 'x', ttclid: 'y' }, 'Instagram ad', 'Paid Social'],
+  // This one read "Instagram ad": Meta's click id beside an emailed link's tags proved nothing, and TikTok's proves its ad.
+  [{ utm_source: 'instagram', utm_medium: 'email', fbclid: 'x', ttclid: 'y' }, 'TikTok ad', 'Paid Social'],
   [{ utm_medium: 'email', dclid: 'x' }, 'Google display ad', 'Display'],
   [{ utm_medium: 'qr', srsltid: 'x' }, 'Google free listing', 'Organic Shopping'],
 ];
@@ -1718,23 +1951,73 @@ const STILL_NAMED_BY_THE_AD: Array<[Touch, string, ChannelGroup]> = [
  * Names kept from before the upgrade although they sit oddly in their bucket.
  * Each is what the old rules said, and bookings are saved under it: renaming
  * one would split a row in every report, so that is the owner's call, not a
- * side effect. The first is the one that matters: a tagged post (not an ad)
- * clicked on Facebook, which adds its click id to every link.
+ * side effect.
+ *
+ * The ones that mattered are gone from this list: a tagged post clicked on
+ * Facebook, which adds its click id to every link, was a "Facebook ad" in
+ * Organic Social. Those are named as the posts they are now (the table of
+ * agreed names above).
  */
 const KEPT_FROM_BEFORE: Array<[Touch, string, ChannelGroup]> = [
-  [{ utm_source: 'facebook', utm_medium: 'social', fbclid: 'x' }, 'Facebook ad', 'Organic Social'],
-  [{ utm_source: 'instagram', utm_medium: 'social', fbclid: 'x' }, 'Instagram ad', 'Organic Social'],
-  [{ utm_source: 'partner', utm_medium: 'referral', fbclid: 'x' }, 'Facebook or Instagram ad', 'Referral'],
   // A medium with no source, on a visit from a site that had a name of its own.
-  [{ utm_medium: 'email', referrer: 'https://mail.google.com/mail/u/0/' }, 'Google search (not an ad)', 'Email'],
+  [{ utm_medium: 'email', referrer: 'https://www.google.com/' }, 'Google search (not an ad)', 'Email'],
   [{ utm_medium: 'qr', referrer: 'https://www.instagram.com/' }, 'Instagram (not an ad)', 'Offline'],
+  // A medium that names no channel, and nothing beside it.
+  [{ utm_medium: 'social' }, 'Direct visit, typed the address or a bookmark', 'Organic Social'],
   // A paid medium the old rules did not know as one.
   [{ utm_source: 'instagram', utm_medium: 'cpm' }, 'Instagram (not an ad)', 'Paid Social'],
+  // A bare return from a payment page. It stands back for every other arrival,
+  // so it is credited, and shown, only when it is all a browser remembers.
+  [{ referrer: 'https://checkout.stripe.com/c/pay' }, 'Link on checkout.stripe.com', 'Direct'],
 ];
 
 /**
+ * The plain name of a link made with the link builder's own words, for the
+ * sources that had no name of their own before: [tagged as an ad, as a social
+ * post, as a link on another site]. Written out here on purpose, apart from the
+ * rules: these names are saved with bookings.
+ *
+ * "As an ad" is any medium the names have always read as paid. For Google and
+ * Bing only "social ad" is left for this table: with every other paid medium
+ * they are a "Google ad" or a "Microsoft (Bing) ad", as before.
+ */
+const BUILDER_NAMES: Record<string, [string, string, string]> = {
+  google: ['Google social ad', 'Google (not an ad)', 'Google search (not an ad)'],
+  bing: ['Microsoft (Bing) social ad', 'Bing (not an ad)', 'Bing search (not an ad)'],
+  tiktok: ['TikTok ad', 'TikTok (not an ad)', 'TikTok (not an ad)'],
+  youtube: ['YouTube ad', 'YouTube (not an ad)', 'YouTube (not an ad)'],
+  pinterest: ['Pinterest ad', 'Pinterest (not an ad)', 'Pinterest (not an ad)'],
+  nextdoor: ['Nextdoor ad', 'Nextdoor (not an ad)', 'Nextdoor (not an ad)'],
+  yelp: ['Yelp ad', 'Yelp', 'Yelp'],
+  partner: ['Partner ad', 'Partner (not an ad)', 'Partner link'],
+  showroom: ['Showroom ad', 'Showroom (not an ad)', 'Showroom link'],
+  busby: ['Our own link', 'Our own link', 'Our own link'],
+};
+
+/** The name that table gives a link, or undefined where it has none to give. Lower-case tags. */
+function builderNameFor(source: string | undefined, medium: string | undefined): string | undefined {
+  const names = source ? BUILDER_NAMES[source] : undefined;
+  if (!names || !medium) return undefined;
+  if (PAID_MEDIUMS_BEFORE.has(medium) || medium === 'paid social') return names[0];
+  return medium === 'social' ? names[1] : medium === 'referral' ? names[2] : undefined;
+}
+
+const META_AD_NAMES = ['Facebook or Instagram ad', 'Instagram ad', 'Facebook ad'];
+const UNTAGGED_NAMES = ['Facebook or Instagram (untagged link)', 'Instagram (untagged link)', 'Facebook (untagged link)'];
+
+/** The same arrival with no Meta click id, and no word of one having been there. */
+function withoutMetaId(t: Touch): Touch {
+  const out = { ...t };
+  delete out.fbclid;
+  const kinds = (out.click_kinds ?? '').split(' ').filter((kind) => kind && kind !== 'fbclid').join(' ');
+  if (kinds) out.click_kinds = kinds;
+  else delete out.click_kinds;
+  return out;
+}
+
+/**
  * The buckets a plain name can sit in without saying something the bucket
- * denies. A name that is only the link's own tags ("partner / cpc") claims
+ * denies. A name that is only the link's own tags ("newsletter / cpc") claims
  * nothing, so it fits anywhere: undefined.
  */
 function bucketsFor(name: string): ChannelGroup[] | undefined {
@@ -1742,25 +2025,36 @@ function bucketsFor(name: string): ChannelGroup[] | undefined {
   const offlineNames = new Set(UTM_VOCAB.offlineMediums.map((medium) => channelLabel({ utm_source: 'partner', utm_medium: medium })));
   // An ad on a search engine can be a search ad, a banner or a shopping ad. It is never a social ad.
   if (name === 'Google ad' || name === 'Microsoft (Bing) ad') return ['Paid Search', 'Display', 'Paid Shopping'];
+  // Unless it says so itself.
+  if (name.endsWith(' social ad')) return ['Paid Social'];
   // An ad on a social network can be a social ad or a banner. It is never a search ad.
-  if (/^(Facebook|Instagram|Meta|Messenger|Meta Audience Network|Facebook or Instagram|TikTok|X|LinkedIn|Pinterest|Snapchat|Reddit) ad$/.test(name)) return ['Paid Social', 'Display'];
+  if (/^(Facebook|Instagram|Meta|Messenger|Meta Audience Network|Facebook or Instagram|TikTok|X|LinkedIn|Pinterest|Snapchat|Reddit|YouTube|Nextdoor|Yelp) ad$/.test(name)) return ['Paid Social', 'Display'];
   if (name.endsWith(' ad')) return paid;
   if (name.endsWith('search (not an ad)')) return ['Organic Search'];
   if (name.endsWith('(not an ad)')) return ['Organic Social'];
+  // Clicked in Facebook or Instagram, and nothing says it was an ad: counted with the posts.
+  if (name.endsWith('(untagged link)')) return ['Organic Social'];
   // Ours or somebody else's: the bucket "Own" says whose email it was, not that it was none.
   if (name === 'Email') return ['Email', 'Own'];
   if (name === 'Text message') return ['SMS', 'Own'];
   if (name.endsWith('(AI assistant)') || name === 'AI assistant') return ['AI Assistant', 'Own'];
   if (offlineNames.has(name)) return ['Offline', 'Own'];
+  if (name === 'Our own link') return ['Own'];
   if (name === 'Google free listing') return ['Organic Shopping'];
   if (name.startsWith('Direct visit')) return ['Direct'];
   if (name.startsWith('Link on ') || name === 'Yelp') return ['Referral', 'Organic Social', 'Organic Search', 'Organic Shopping'];
+  // Somebody else's link, tagged as one: "Partner link".
+  if (name.endsWith(' link')) return ['Referral'];
   return undefined;
 }
 
 test.describe('the plain name of a visit', () => {
-  test('names given before this change are unchanged', () => {
+  test('names given before this change are unchanged, but for the rows changed on purpose', () => {
     for (const [touch, label] of OLD_LABELS) expect(channelLabel(touch), JSON.stringify(touch)).toBe(label);
+    // The copy of the old rules is the function the table was taken from: it
+    // gives every name in the table, but for the rows changed on purpose.
+    const notAsBefore = OLD_LABELS.filter(([touch, label]) => nameBefore(touch) !== label).map(([touch]) => [touch, nameBefore(touch)]);
+    expect(notAsBefore).toEqual(OLD_LABELS_CHANGED);
   });
 
   test('a medium that names its channel names the visit before the site does, so the name agrees with the bucket', () => {
@@ -1769,21 +2063,16 @@ test.describe('the plain name of a visit', () => {
       expect(channelGroup(touch), JSON.stringify(touch)).toBe(group);
       expect(bucketsFor(label) ?? [group], `${label} in ${group}`).toContain(group);
     }
-    // What the three used to say, to show the check below would have caught them.
+    // What some of them used to say, to show the check would have caught them.
     expect(bucketsFor('Facebook (not an ad)')).not.toContain('Offline');
     expect(bucketsFor('Instagram (not an ad)')).not.toContain('Email');
     expect(bucketsFor('Google ad')).not.toContain('Paid Social');
+    expect(bucketsFor('Facebook ad')).not.toContain('Organic Social');
+    expect(bucketsFor('Facebook or Instagram ad')).not.toContain('Referral');
+    expect(bucketsFor('Google search (not an ad)')).not.toContain('Referral');
   });
 
   test('run beside the old rules over thousands of visits, every name that differs is a change that was meant', () => {
-    // The copy of the old rules is the function the table above was taken from:
-    // it gives every name in the table, but for the two rows changed on purpose.
-    const notAsBefore = OLD_LABELS.filter(([touch, label]) => nameBefore(touch) !== label).map(([touch]) => [touch, nameBefore(touch)]);
-    expect(notAsBefore).toEqual([
-      [{ utm_source: 'facebook', utm_medium: 'email' }, 'Facebook (not an ad)'],
-      [{ referrer: 'https://gemini.google.com/app' }, 'Google search (not an ad)'],
-    ]);
-
     const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), 'ig', 'fb', 'meta', 'an', 'msg', 'messenger', 'microsoft', 'newsletter', 'klaviyo', 'chatgpt.com', 'Google', 'Facebook'];
     const offered: readonly string[] = UTM_VOCAB.mediums.map((m) => m.value);
     const mediums = [undefined, ...new Set([...offered, ...UTM_VOCAB.offlineMediums]), 'text', 'e-mail', 'ai-assistant', 'paid-social', 'paid social', 'paidsocial', 'ppc', 'paid', 'ads', 'ad', 'organic', 'banner', 'cpm', 'video', 'affiliate', 'Email', 'CPC'];
@@ -1794,6 +2083,7 @@ test.describe('the plain name of a visit', () => {
       'https://gemini.google.com/app',
       'https://www.bing.com/search',
       'https://duckduckgo.com/',
+      'https://mail.yahoo.com/d/folders/1',
       'https://l.instagram.com/',
       'https://l.facebook.com/l.php',
       'https://fb.me/',
@@ -1802,29 +2092,38 @@ test.describe('the plain name of a visit', () => {
       'https://example.org/blog',
       'https://www.paypal.com/checkoutnow',
     ];
-    // The click ids the site stored then.
-    const ids: Array<Partial<Touch>> = [{}, { gclid: 'g' }, { gbraid: 'g' }, { wbraid: 'g' }, { fbclid: 'f' }, { gclid: 'g', fbclid: 'f' }];
+    // The click ids the site stored then, and the one ad id it stored (utm_id).
+    const ids: Array<Partial<Touch>> = [{}, { gclid: 'g' }, { gbraid: 'g' }, { wbraid: 'g' }, { fbclid: 'f' }, { gclid: 'g', fbclid: 'f' }, { fbclid: 'f', utm_id: '120212345' }];
 
-    const metaClickNames = ['Facebook or Instagram ad', 'Instagram ad', 'Facebook ad'];
     const socialAdWords = ['paid_social', 'paid-social', 'paidsocial'];
     /** Which of the changes listed in lib/channels.ts `channelLabel` this one is. Undefined: none of them. */
     const kindOfChange = (t: Touch, was: string, now: string): string | undefined => {
       const source = t.utm_source?.toLowerCase();
       const medium = t.utm_medium?.toLowerCase();
       // The name a medium gives when it names its channel outright ("Email", "QR code").
-      const named = medium ? channelLabel({ utm_source: 'partner', utm_medium: medium }) : undefined;
-      const byMedium = named && !named.startsWith('partner') ? named : undefined;
+      const named = medium ? channelLabel({ utm_source: 'newsletter', utm_medium: medium }) : undefined;
+      const byMedium = named && !named.startsWith('newsletter') ? named : undefined;
       const anAssistant = now.endsWith('(AI assistant)');
       const rawTags = `${t.utm_source}${t.utm_medium ? ` / ${t.utm_medium}` : ''}`;
       const metaSource = source ? META_NAMES_BEFORE.get(source) : undefined;
+      const wasAMetaAd = META_AD_NAMES.includes(was) || (metaSource !== undefined && was === `${metaSource} ad`);
+      const referrerHost = t.referrer ? new URL(t.referrer).hostname.replace(/^www\./, '') : undefined;
 
       const hadNoName = (t.utm_source !== undefined && was === rawTags) || was.startsWith('Link on ') || was.startsWith('Direct visit');
       if (hadNoName && (now === byMedium || anAssistant)) return 'a name where there was none';
+      if (t.utm_source !== undefined && was === rawTags && now === builderNameFor(source, medium)) return "a plain name for the link builder's own words";
       if (was === 'Google search (not an ad)' && t.referrer?.includes('//gemini.google.com/') && (now === 'Gemini (AI assistant)' || now === byMedium)) return 'Gemini';
       if (byMedium && metaSource && (was === `${metaSource} ad` || was === `${metaSource} (not an ad)`) && now === byMedium) return 'a medium that names its channel, on a Meta source';
-      if (byMedium && t.fbclid && metaClickNames.includes(was) && (now === byMedium || anAssistant)) return 'a medium that names its channel, with a Meta click id';
-      if (medium && socialAdWords.includes(medium) && (was === 'Google ad' || was === 'Microsoft (Bing) ad') && (now === rawTags || (t.fbclid && metaClickNames.includes(now)))) return 'a search engine tagged as a social ad';
+      if (byMedium && t.fbclid && META_AD_NAMES.includes(was) && (now === byMedium || anAssistant)) return 'a medium that names its channel, with a Meta click id';
+      if (medium && socialAdWords.includes(medium) && (was === 'Google ad' || was === 'Microsoft (Bing) ad') && now === (builderNameFor(source, medium) ?? rawTags)) return 'a search engine tagged as a social ad';
       if (medium === 'paid social' && metaSource && was === `${metaSource} (not an ad)` && now === `${metaSource} ad`) return '"paid social" with a space';
+      // Meta's click id no longer makes an ad by itself.
+      if (t.fbclid && wasAMetaAd && !t.utm_source && !t.utm_medium && now === was.replace(/ ad$/, ' (untagged link)')) return "Meta's click id on a link with no tags";
+      if (t.fbclid && wasAMetaAd && !t.utm_source && t.utm_medium && !t.referrer && now === 'Link on Facebook or Instagram') return "Meta's click id on a link that is not a Meta ad";
+      if (t.fbclid && wasAMetaAd && now === channelLabel(withoutMetaId(t)) && channelGroup(t) === channelGroup(withoutMetaId(t))) return "Meta's click id on a link that is not a Meta ad";
+      // A search engine's mail and documents are not its search page.
+      const noSearch = (was === 'Google search (not an ad)' && referrerHost === 'mail.google.com') || (was === 'Web search (not an ad)' && referrerHost === 'mail.yahoo.com');
+      if (!t.utm_source && noSearch && (now === `Link on ${referrerHost}` || now === byMedium)) return "a search engine's other services";
       return undefined;
     };
 
@@ -1849,17 +2148,111 @@ test.describe('the plain name of a visit', () => {
         }
       }
     }
-    expect(notMeant).toEqual([]);
+    expect(notMeant.slice(0, 20)).toEqual([]);
     // Every kind of change in the list does happen, so the list holds nothing that is not so.
     expect([...found.keys()].sort()).toEqual([
       '"paid social" with a space',
       'Gemini',
+      "Meta's click id on a link that is not a Meta ad",
+      "Meta's click id on a link with no tags",
       'a medium that names its channel, on a Meta source',
       'a medium that names its channel, with a Meta click id',
       'a name where there was none',
+      "a plain name for the link builder's own words",
       'a search engine tagged as a social ad',
+      "a search engine's other services",
     ]);
     expect(asBefore).toBeGreaterThan(50_000);
+  });
+
+  test("Meta's click id proves an ad only on a link that says it is a Meta ad", () => {
+    // The rule, written out again here so the code is held to it and not to itself.
+    const metaSites = new Set(['facebook', 'instagram', 'ig', 'fb', 'meta', 'an', 'msg', 'messenger', 'th', 'threads', 'facebook.com', 'l.instagram.com']);
+    const adMediums = new Set(['cpc', 'ppc', 'paid', 'paid_social', 'paid-social', 'paid social', 'paidsocial', 'ads', 'ad', 'display', 'banner', 'cpm', 'retargeting']);
+    // Sources that name a place that is not Meta's. A word nobody knows is not one of them.
+    const otherPlaces = new Set(['google', 'bing', 'microsoft', 'tiktok', 'youtube', 'pinterest', 'nextdoor', 'yelp', 'partner', 'showroom', 'busby', 'chatgpt.com', 'email', 'sms', 'reddit.com']);
+    for (const { value } of UTM_VOCAB.sources) expect(metaSites.has(value) || otherPlaces.has(value), `source "${value}" is on neither list in this test`).toBe(true);
+    const saysMetaAd = (t: Touch): boolean => {
+      const source = t.utm_source?.toLowerCase();
+      const medium = t.utm_medium?.toLowerCase();
+      if (medium) return adMediums.has(medium) && (!source || metaSites.has(source));
+      return Boolean(t.campaign_id || t.adset_id || t.ad_id || t.utm_id) && !(source && otherPlaces.has(source));
+    };
+    const placeOf = (referrer: string | undefined) => (referrer?.includes('instagram') ? 'Instagram' : referrer?.includes('facebook') || referrer?.includes('fb.me') ? 'Facebook' : 'Facebook or Instagram');
+
+    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), ...metaSites, ...otherPlaces, 'Facebook', 'newsletter', 'FacebookAds'];
+    const mediums = [undefined, ...UTM_VOCAB.mediums.map((m) => m.value), ...adMediums, 'CPC', 'organic', 'video', 'affiliate', 'text', 'ai-assistant'];
+    const referrers = [undefined, 'https://l.instagram.com/', 'https://l.facebook.com/l.php', 'https://m.facebook.com/', 'https://fb.me/', 'https://www.google.com/', 'https://example.org/blog', 'https://www.paypal.com/checkoutnow'];
+    const adIds: Array<Partial<Touch>> = [{}, { campaign_id: '120212345' }, { adset_id: '120298765' }, { ad_id: '120255555' }, { utm_id: '120212345' }, { utm_campaign: 'spring', utm_content: 'reel-2' }];
+    // The id itself, and what is left of it for an opted-out visitor or after 100 days.
+    const metaIds: Array<Partial<Touch>> = [{ fbclid: 'IwAR-x' }, { click_kinds: 'fbclid' }];
+
+    const wrong: string[] = [];
+    const seen = { ads: 0, untagged: 0, byTheTags: 0 };
+    for (const utm_source of new Set(sources)) {
+      for (const utm_medium of new Set(mediums)) {
+        for (const referrer of referrers) {
+          for (const ids of adIds) {
+            for (const metaId of metaIds) {
+              const visit: Touch = { ...ids, ...metaId, ...(utm_source ? { utm_source } : {}), ...(utm_medium ? { utm_medium } : {}), ...(referrer ? { referrer } : {}), landing: '/' };
+              const without = withoutMetaId(visit);
+              const got = `"${channelLabel(visit)}" in ${channelGroup(visit)}`;
+              const metaName = utm_source ? META_NAMES_BEFORE.get(utm_source.toLowerCase()) : undefined;
+              let want: string;
+              if (utm_source?.toLowerCase() === UTM_VOCAB.ownedSource) {
+                // Our own link first, whatever else its address carries.
+                want = `"${channelLabel(without)}" in Own`;
+              } else if (saysMetaAd(visit)) {
+                want = `"${metaName ?? placeOf(referrer)} ad" in Paid Social`;
+                seen.ads += 1;
+              } else if (!utm_source && !utm_medium) {
+                // No tags and no ad ids: it cannot be told from a post.
+                want = `"${placeOf(referrer)} (untagged link)" in Organic Social`;
+                seen.untagged += 1;
+              } else {
+                // The tags decide, as they do on the same link without the id.
+                let name = channelLabel(without);
+                // Two things the id still says, both about a medium with no source. A medium that names its channel
+                // is believed before the site the link came through, and a visit with nothing else to name it was
+                // not a typed address.
+                const byMedium = utm_medium ? channelLabel({ utm_source: 'newsletter', utm_medium }) : '';
+                if (!utm_source && byMedium && !byMedium.startsWith('newsletter')) name = byMedium;
+                if (name.startsWith('Direct visit')) name = 'Link on Facebook or Instagram';
+                want = `"${name}" in ${channelGroup(without)}`;
+                seen.byTheTags += 1;
+              }
+              if (got !== want) wrong.push(`${JSON.stringify(visit)}: ${got}, not ${want}`);
+              // Whatever it is, somebody's link brought this visitor. It is never a direct visit and never stands back
+              // (but for our own links), and the browser's own question about it agrees with the name.
+              if (isDirect(visit) || channelGroup(visit) === 'Direct') wrong.push(`${JSON.stringify(visit)}: direct`);
+              if (standsBack(visit) !== isOwned(visit)) wrong.push(`${JSON.stringify(visit)}: stands back`);
+              const untagged = !utm_source && !utm_medium && !saysMetaAd(visit);
+              if (isUntaggedMetaLink(visit) !== untagged) wrong.push(`${JSON.stringify(visit)}: isUntaggedMetaLink is ${!untagged}`);
+              // The three names the health screen counts are given to exactly those links, and to no link with a tag.
+              if (UNTAGGED_NAMES.includes(channelLabel(visit)) !== untagged) wrong.push(`${JSON.stringify(visit)}: ${got}`);
+            }
+          }
+        }
+      }
+    }
+    expect(wrong.slice(0, 20)).toEqual([]);
+    expect(seen.ads).toBeGreaterThan(2_000);
+    expect(seen.untagged).toBe(2 * referrers.length * 2);
+    expect(seen.byTheTags).toBeGreaterThan(20_000);
+
+    // A click id only an ad carries, or Google's own marks, beside Meta's: that one decides, as it does alone.
+    for (const other of [{ gclid: 'g' }, { msclkid: 'm' }, { ttclid: 't' }, { dclid: 'd' }, { gad_source: '1' }] as Touch[]) {
+      for (const tags of [{}, { utm_source: 'google', utm_medium: 'cpc' }, { utm_source: 'facebook', utm_medium: 'social' }, { utm_medium: 'email' }] as Touch[]) {
+        const visit: Touch = { ...tags, ...other, fbclid: 'IwAR-x' };
+        expect([channelLabel(visit), channelGroup(visit)], JSON.stringify(visit)).toEqual([channelLabel({ ...tags, ...other }), channelGroup({ ...tags, ...other })]);
+        expect(isUntaggedMetaLink(visit), JSON.stringify(visit)).toBe(false);
+      }
+    }
+    // The health screen counts bookings saved under these three names, letter for letter.
+    expect([undefined, 'https://l.instagram.com/', 'https://l.facebook.com/l.php'].map((referrer) => channelLabel({ fbclid: 'x', ...(referrer ? { referrer } : {}) }))).toEqual(UNTAGGED_NAMES);
+    for (const name of UNTAGGED_NAMES) expect(name.endsWith('(untagged link)'), name).toBe(true);
+    expect(isUntaggedMetaLink(undefined)).toBe(false);
+    expect(isUntaggedMetaLink({ landing: '/' })).toBe(false);
   });
 
   test('a medium that names its channel names the visit whatever its source, and only another platform\'s click id is believed before it', () => {
@@ -1940,44 +2333,147 @@ test.describe('the plain name of a visit', () => {
     }
   });
 
-  test('for every source and medium the link builder offers, the name and the bucket it shows do not contradict each other', () => {
+  test('for every source and medium the link builder offers, clicked in Facebook or not, the name and the bucket do not contradict each other and no name is raw tags', () => {
     const sources = UTM_VOCAB.sources.map((s) => s.value);
     // The builder's own words, then the words a hand-made link uses for the same things, then no medium at all.
     const offered: readonly string[] = UTM_VOCAB.mediums.map((m) => m.value);
-    const mediums = [...offered, ...UTM_VOCAB.offlineMediums, 'text', 'e-mail', 'ai-assistant', 'paid-social', 'paid social', 'paidsocial', 'ppc', 'organic', undefined];
+    const mediums = [...new Set([...offered, ...UTM_VOCAB.offlineMediums, 'text', 'e-mail', 'ai-assistant', 'paid-social', 'paid social', 'paidsocial', 'ppc', 'organic']), undefined];
     const contradictions: string[] = [];
-    const judge = (what: string, source: string, shown: { name: string; group: ChannelGroup }) => {
+    const judge = (what: string, source: string, shown: { name: string; group: ChannelGroup }, mayShowTags: boolean) => {
       const fits = bucketsFor(shown.name);
       if (fits && !fits.includes(shown.group)) contradictions.push(`${what}: "${shown.name}" in ${shown.group}`);
       // Only a name made of the link's own tags may go unjudged: it claims nothing.
       if (!fits && !shown.name.toLowerCase().startsWith(source)) contradictions.push(`${what}: "${shown.name}" is not judged`);
+      // And a link made with the builder's own words never shows them ("tiktok / paid_social").
+      if (!mayShowTags && (!fits || shown.name.includes('/'))) contradictions.push(`${what}: "${shown.name}" is raw tags`);
     };
     let checked = 0;
+    let pairs = 0;
     for (const source of sources) {
+      // A new source in the builder's list must be given its names first.
+      expect(source in BUILDER_NAMES || source === 'facebook' || source === 'instagram', `source "${source}" has no names in this test`).toBe(true);
       for (const medium of mediums) {
         const what = `${source} / ${medium}`;
+        const isOffered = medium !== undefined && offered.includes(medium);
         const tags = { utm_source: source, ...(medium ? { utm_medium: medium } : {}) };
         // What the link builder shows next to the link it makes.
         const shown = linkChannel(tags);
-        judge(what, source, shown);
+        judge(what, source, shown, !isOffered);
         // A word the builder offers is saved as written, so a visit through the
         // link is named and counted exactly as the builder showed.
-        if (!medium || offered.includes(medium)) expect({ group: channelGroup(tags), name: channelLabel(tags) }, what).toEqual(shown);
+        if (!medium || isOffered) expect({ group: channelGroup(tags), name: channelLabel(tags) }, what).toEqual(shown);
+        if (isOffered) pairs += 1;
         // What a visit is saved as, however the link was typed.
         for (const typed of [tags, { utm_source: source.toUpperCase(), ...(medium ? { utm_medium: medium.toUpperCase() } : {}) }]) {
-          judge(what, source, { name: channelLabel(typed), group: channelGroup(typed) });
-          // The same link clicked on Facebook, which adds its click id to every link.
-          // Where the medium names the channel outright, the id proves nothing either way.
-          if (medium && (['email', 'e-mail', 'sms', 'text', 'ai-assistant'].includes(medium) || UTM_VOCAB.offlineMediums.some((m) => m === medium))) {
-            const clicked: Touch = { ...typed, fbclid: 'x' };
-            judge(`${what} with a Meta click id`, source, { name: channelLabel(clicked), group: channelGroup(clicked) });
+          const saved = { name: channelLabel(typed), group: channelGroup(typed) };
+          judge(what, source, saved, !isOffered);
+          // The same link clicked in Facebook or Instagram, which add Meta's click id to every link,
+          // and what is left of that id for an opted-out visitor.
+          for (const metaId of [{ fbclid: 'x' }, { click_kinds: 'fbclid' }] as Touch[]) {
+            const clicked = { name: channelLabel({ ...typed, ...metaId }), group: channelGroup({ ...typed, ...metaId }) };
+            judge(`${what} with a Meta click id`, source, clicked, !isOffered);
+            // The id changes nothing about a link that says what it is. One thing it does add: on a Meta
+            // site's own banner it proves the ad, and the bucket for a Meta ad is Paid Social.
+            const metaBanner = (source === 'facebook' || source === 'instagram') && medium === 'display';
+            const want = metaBanner ? { name: saved.name, group: 'Paid Social' } : saved;
+            if (clicked.name !== want.name || clicked.group !== want.group) {
+              contradictions.push(`${what} with a Meta click id: "${clicked.name}" in ${clicked.group}, not "${want.name}" in ${want.group}`);
+            }
           }
           checked += 1;
         }
       }
     }
     expect(contradictions).toEqual([]);
+    expect(pairs).toBe(UTM_VOCAB.sources.length * UTM_VOCAB.mediums.length);
     expect(checked).toBeGreaterThan(2 * UTM_VOCAB.sources.length * UTM_VOCAB.mediums.length);
+
+    // The names themselves, for the pairs that showed their raw tags before.
+    for (const [source, [ad, post, link]] of Object.entries(BUILDER_NAMES)) {
+      const name = (medium: string) => channelLabel({ utm_source: source, utm_medium: medium });
+      expect([name('paid_social'), name('social'), name('referral')], source).toEqual([ad, post, link]);
+      if (source !== 'google' && source !== 'bing') expect([name('cpc'), name('display')], source).toEqual([ad, ad]);
+    }
+    // 46 of the builder's 192 pairs did: "tiktok / paid_social" in the box that says where a link counts.
+    const alreadyNamed = (source: string, medium: string) => (source === 'google' || source === 'bing') && (medium === 'cpc' || medium === 'display');
+    const wereRawTags = sources.flatMap((source) => offered.filter((medium) => builderNameFor(source, medium) && !alreadyNamed(source, medium)).map((medium) => `${source} / ${medium}`));
+    expect(wereRawTags).toHaveLength(46);
+  });
+
+  test('a visit known only by the site it came from is named by the same question that sorts it', () => {
+    // [the site, its name, its bucket]. No tags and no click id.
+    const visits: Array<[string, string, ChannelGroup]> = [
+      // A search engine's other services. Each of these was "Google search (not an ad)" or "Web search (not an ad)"
+      // under "Link on another site".
+      ['https://mail.google.com/mail/u/0/', 'Link on mail.google.com', 'Referral'],
+      ['https://docs.google.com/document/d/1', 'Link on docs.google.com', 'Referral'],
+      ['https://chat.google.com/room/AAAA', 'Link on chat.google.com', 'Referral'],
+      ['https://calendar.google.com/calendar/u/0/r', 'Link on calendar.google.com', 'Referral'],
+      ['https://classroom.google.com/c/1', 'Link on classroom.google.com', 'Referral'],
+      ['https://support.google.com/business/answer/1', 'Link on support.google.com', 'Referral'],
+      ['https://drive.google.com/file/d/1', 'Link on drive.google.com', 'Referral'],
+      ['https://meet.google.com/abc-defg-hij', 'Link on meet.google.com', 'Referral'],
+      ['https://accounts.google.com/', 'Link on accounts.google.com', 'Referral'],
+      ['https://photos.google.com/share/1', 'Link on photos.google.com', 'Referral'],
+      ['https://mail.google.co.uk/', 'Link on mail.google.co.uk', 'Referral'],
+      ['https://mail.yahoo.com/d/folders/1', 'Link on mail.yahoo.com', 'Referral'],
+      ['https://mg.mail.yahoo.com/neo/launch', 'Link on mg.mail.yahoo.com', 'Referral'],
+      ['android-app://com.google.android.gm/', 'Link on com.google.android.gm', 'Referral'],
+      // Google's own list files Google Sites and Google Groups under social. They were a "Google search" in Organic Social.
+      ['https://sites.google.com/view/sleep-tips', 'Link on sites.google.com', 'Organic Social'],
+      ['https://groups.google.com/g/sleep', 'Link on groups.google.com', 'Organic Social'],
+      // An address that only looks like a search engine's or a social site's was named as one in Referral.
+      ['https://google.com.example.net/', 'Link on google.com.example.net', 'Referral'],
+      ['https://bing.com.example.net/', 'Link on bing.com.example.net', 'Referral'],
+      ['https://instagram.com.example.net/', 'Link on instagram.com.example.net', 'Referral'],
+      ['https://facebook.com.example.net/', 'Link on facebook.com.example.net', 'Referral'],
+      // Where people do search, the name says so and the bucket agrees.
+      ['https://www.google.com/', 'Google search (not an ad)', 'Organic Search'],
+      ['https://www.google.co.uk/search', 'Google search (not an ad)', 'Organic Search'],
+      ['https://news.google.com/', 'Google search (not an ad)', 'Organic Search'],
+      ['https://maps.google.com/maps', 'Google search (not an ad)', 'Organic Search'],
+      ['https://images.google.de/', 'Google search (not an ad)', 'Organic Search'],
+      ['android-app://com.google.android.googlequicksearchbox/', 'Google search (not an ad)', 'Organic Search'],
+      ['https://www.bing.com/search', 'Bing search (not an ad)', 'Organic Search'],
+      ['https://cn.bing.com/search', 'Bing search (not an ad)', 'Organic Search'],
+      ['https://duckduckgo.com/', 'Web search (not an ad)', 'Organic Search'],
+      ['https://search.yahoo.com/search', 'Web search (not an ad)', 'Organic Search'],
+      ['https://uk.search.yahoo.com/search', 'Web search (not an ad)', 'Organic Search'],
+      ['https://search.brave.com/search', 'Link on search.brave.com', 'Organic Search'],
+      // The social sites that had a name of their own keep it, by every address they come from.
+      ['https://www.instagram.com/', 'Instagram (not an ad)', 'Organic Social'],
+      ['https://l.instagram.com/', 'Instagram (not an ad)', 'Organic Social'],
+      ['https://www.facebook.com/', 'Facebook (not an ad)', 'Organic Social'],
+      ['https://m.facebook.com/', 'Facebook (not an ad)', 'Organic Social'],
+      ['https://l.facebook.com/l.php', 'Facebook (not an ad)', 'Organic Social'],
+      ['https://lm.facebook.com/l.php', 'Facebook (not an ad)', 'Organic Social'],
+      ['https://business.facebook.com/', 'Facebook (not an ad)', 'Organic Social'],
+      ['https://www.yelp.com/biz/busby', 'Yelp', 'Organic Social'],
+      ['https://m.yelp.com/biz/busby', 'Yelp', 'Organic Social'],
+      ['https://www.tiktok.com/', 'Link on tiktok.com', 'Organic Social'],
+      ['https://www.amazon.com/dp/1', 'Link on amazon.com', 'Organic Shopping'],
+      ['https://gemini.google.com/app', 'Gemini (AI assistant)', 'AI Assistant'],
+      ['https://chatgpt.com/', 'ChatGPT (AI assistant)', 'AI Assistant'],
+      ['https://example.org/blog/best-mattress', 'Link on example.org', 'Referral'],
+    ];
+    for (const [referrer, name, group] of visits) {
+      const visit: Touch = { referrer, landing: '/' };
+      expect([channelLabel(visit), channelGroup(visit)], referrer).toEqual([name, group]);
+      expect(bucketsFor(name), `${name} in ${group}`).toContain(group);
+    }
+    // Every site named in the buckets' own table further up, with no tags: the name never denies the bucket.
+    // (Coming back from a payment page is the one kept oddity, in the list of names kept from before.)
+    let checked = 0;
+    for (const [what, touch, group] of GROUP_CASES) {
+      if (!touch?.referrer || Object.keys(touch).some((key) => key !== 'referrer' && key !== 'landing')) continue;
+      if (group === 'Direct') continue;
+      expect(bucketsFor(channelLabel(touch)), `${what}: "${channelLabel(touch)}" in ${group}`).toContain(group);
+      checked += 1;
+    }
+    expect(checked).toBeGreaterThan(60);
+    // The check has teeth: what Gmail used to be called does not fit where Gmail is counted.
+    expect(nameBefore({ referrer: 'https://mail.google.com/mail/u/0/' })).toBe('Google search (not an ad)');
+    expect(bucketsFor('Google search (not an ad)')).not.toContain(channelGroup({ referrer: 'https://mail.google.com/mail/u/0/' }));
   });
 
   test('new names: other ad platforms, AI assistants, email, text message, things off the internet', () => {
@@ -1988,6 +2484,21 @@ test.describe('the plain name of a visit', () => {
       expect(label, medium).not.toContain('/');
       expect(label, medium).not.toContain('partner');
     }
+  });
+
+  test('the "Came from" line of the team email and the saved note use the same names', () => {
+    const at = '2026-12-10T16:00:00.000Z';
+    const ad: Touch = { utm_source: 'tiktok', utm_medium: 'paid_social', utm_campaign: 'winter-sale', utm_content: 'reel-2', landing: '/sale-booking', at: '2026-12-01T16:00:00.000Z' };
+    const bio: Touch = { fbclid: 'IwAR-Bio_Link', referrer: 'https://l.instagram.com/', landing: '/linkinbio', at };
+    expect(describeAttribution({ first: ad, last: bio })).toEqual({
+      lines: ['Latest visit: Instagram (untagged link) (landed on /linkinbio, Dec 10)', 'First visit: TikTok ad (campaign "winter-sale", ad "reel-2", landed on /sale-booking, Dec 1)'],
+      oneLine: 'Latest visit: Instagram (untagged link) (landed on /linkinbio, Dec 10); First visit: TikTok ad (campaign "winter-sale", ad "reel-2", landed on /sale-booking, Dec 1)',
+    });
+    // One arrival is one line, and the click id is never in it.
+    expect(describeAttribution({ first: bio, last: bio })).toEqual({ lines: ['Instagram (untagged link) (landed on /linkinbio, Dec 10)'], oneLine: 'Instagram (untagged link) (landed on /linkinbio, Dec 10)' });
+    expect(describeAttribution({ last: { utm_medium: 'email', referrer: 'https://mail.google.com/mail/u/0/' } })?.oneLine).toBe('Latest visit: Email');
+    expect(describeAttribution(undefined)).toBeUndefined();
+    expect(describeAttribution({ path: [ad] })).toBeUndefined();
   });
 
   test('a source named like something built into every object is shown as typed', () => {
@@ -2047,7 +2558,8 @@ test.describe('an arrival whose click ids were taken out', () => {
     const sources = [undefined, 'google', 'Google', 'bing', 'facebook', 'ig', 'instagram', 'tiktok', 'partner', 'newsletter', 'busby', 'chatgpt.com'];
     const mediums = [undefined, 'cpc', 'paid_social', 'display', 'shopping', 'social', 'email', 'sms', 'qr', 'referral', 'organic'];
     const referrers = [undefined, 'https://www.google.com/', 'https://l.instagram.com/', 'https://m.facebook.com/', 'https://www.paypal.com/checkoutnow', 'https://example.org/blog', 'https://chatgpt.com/'];
-    const extras: Array<Partial<Touch>> = [{}, { gad_source: '1' }, { owned: true }, { utm_campaign: 'spring' }];
+    // The last two are a Meta ad's own ids: beside them Meta's click id proves the ad, and so must its kind.
+    const extras: Array<Partial<Touch>> = [{}, { gad_source: '1' }, { owned: true }, { utm_campaign: 'spring' }, { campaign_id: '120212345', ad_id: '120255555' }, { utm_id: '120212345' }];
     // No id, each kind alone, and some that come together.
     const ids: Array<Partial<Touch>> = [
       {},
@@ -2075,6 +2587,7 @@ test.describe('an arrival whose click ids were taken out', () => {
                 channelGroup(after) === channelGroup(before) &&
                 isDirect(after) === isDirect(before) &&
                 standsBack(after) === standsBack(before) &&
+                isUntaggedMetaLink(after) === isUntaggedMetaLink(before) &&
                 CLICK_ID_KEYS.every((key) => !(key in after) && cameWithClickId(after, key) === Boolean(before[key]));
               if (!same) differences.push(JSON.stringify(before));
             }
@@ -2091,10 +2604,15 @@ test.describe('an arrival whose click ids were taken out', () => {
       delete out.click_kinds;
       return out;
     };
-    const metaAd: Touch = { fbclid: 'x', referrer: 'https://l.instagram.com/', landing: '/' };
+    const metaAd: Touch = { fbclid: 'x', campaign_id: '120212345', referrer: 'https://l.instagram.com/', landing: '/' };
     expect([channelLabel(metaAd), channelGroup(metaAd)]).toEqual(['Instagram ad', 'Paid Social']);
     expect([channelLabel(stripped(metaAd)), channelGroup(stripped(metaAd))]).toEqual(['Instagram (not an ad)', 'Organic Social']);
     expect([channelLabel(withoutClickIds(metaAd)), channelGroup(withoutClickIds(metaAd))]).toEqual(['Instagram ad', 'Paid Social']);
+    // A link clicked in Instagram that says nothing else keeps its own name too, and stays out of the direct visits.
+    const untagged: Touch = { fbclid: 'x', landing: '/' };
+    expect([channelLabel(untagged), channelGroup(untagged), isUntaggedMetaLink(untagged)]).toEqual(['Facebook or Instagram (untagged link)', 'Organic Social', true]);
+    expect([channelLabel(stripped(untagged)), channelGroup(stripped(untagged)), isUntaggedMetaLink(stripped(untagged))]).toEqual(['Direct visit, typed the address or a bookmark', 'Direct', false]);
+    expect([channelLabel(withoutClickIds(untagged)), channelGroup(withoutClickIds(untagged)), isUntaggedMetaLink(withoutClickIds(untagged))]).toEqual(['Facebook or Instagram (untagged link)', 'Organic Social', true]);
     const bareAd: Touch = { ttclid: 'x', landing: '/' };
     expect([isDirect(bareAd), isDirect(stripped(bareAd)), isDirect(withoutClickIds(bareAd))]).toEqual([false, true, false]);
     expect([standsBack(bareAd), standsBack(stripped(bareAd)), standsBack(withoutClickIds(bareAd))]).toEqual([false, true, false]);
@@ -2352,6 +2870,149 @@ test.describe('the message a server event carries', () => {
     expect(metaErrorCode(JSON.stringify({ error: { type: 'Graph Method/Exception!', code: 100 } }))).toBe('GraphMethodException_100');
     for (const nothing of ['', 'Bad Gateway', '{}', '{"error":"plain text"}', 'null', '{"error":{"message":"only words"}}']) {
       expect(metaErrorCode(nothing), nothing).toBeUndefined();
+    }
+  });
+});
+
+// ── What a public page has to download ──────────────────────────────────────
+
+const ROOT = path.join(__dirname, '..');
+
+/** Every source file under a folder of the site, by its path from the top. */
+function sourceFiles(folder: string): string[] {
+  return readdirSync(path.join(ROOT, folder), { withFileTypes: true }).flatMap((entry) => {
+    const at = `${folder}/${entry.name}`;
+    if (entry.isDirectory()) return sourceFiles(at);
+    return /\.(ts|tsx|mjs)$/.test(entry.name) ? [at] : [];
+  });
+}
+
+const sourceText = new Map<string, string>();
+function readSource(file: string): string {
+  if (!sourceText.has(file)) sourceText.set(file, readFileSync(path.join(ROOT, file), 'utf8'));
+  return sourceText.get(file)!;
+}
+
+/** One of the site's own files, from the words of an import. Undefined for a package. */
+function ownFile(from: string, spec: string): string | undefined {
+  const base = spec.startsWith('@/') ? spec.slice(2) : spec.startsWith('.') ? path.posix.join(path.posix.dirname(from), spec) : undefined;
+  if (!base) return undefined;
+  for (const ending of ['', '.ts', '.tsx', '.mjs', '/index.ts', '/index.tsx']) {
+    try {
+      readSource(base + ending);
+      return base + ending;
+    } catch {
+      // Not under this name. Try the next ending.
+    }
+  }
+  return undefined;
+}
+
+/** The site's own files a file loads when it runs. An import that only names types loads nothing. */
+function loadedBy(file: string): string[] {
+  const found: string[] = [];
+  const imports = /(?:^|\n)[ \t]*(?:import|export)\s+(type\s+)?([^;]*?)\s+from\s+['"]([^'"]+)['"]|(?:^|\n)[ \t]*import\s+['"]([^'"]+)['"]|\bimport\(\s*['"]([^'"]+)['"]\s*\)/g;
+  for (const m of readSource(file).matchAll(imports)) {
+    if (m[1]) continue;
+    const names = m[2]?.trim() ?? '';
+    const onlyTypes = /^\{[^}]*\}$/.test(names) && names.slice(1, -1).split(',').map((name) => name.trim()).filter(Boolean).every((name) => name.startsWith('type '));
+    if (onlyTypes) continue;
+    const loaded = ownFile(file, m[3] ?? m[4] ?? m[5]);
+    if (loaded) found.push(loaded);
+  }
+  return found;
+}
+
+/** Every file reached from `start`, each with the file that led to it. */
+function reachedFrom(start: string): Map<string, string | undefined> {
+  const via = new Map<string, string | undefined>([[start, undefined]]);
+  const queue = [start];
+  for (let file = queue.shift(); file; file = queue.shift()) {
+    for (const next of loadedBy(file)) {
+      if (via.has(next)) continue;
+      via.set(next, file);
+      queue.push(next);
+    }
+  }
+  return via;
+}
+
+function chainTo(via: Map<string, string | undefined>, file: string): string {
+  const chain: string[] = [];
+  for (let at: string | undefined = file; at; at = via.get(at)) chain.unshift(at);
+  return chain.join(' -> ');
+}
+
+test.describe('what a public page has to download', () => {
+  // The naming rules and Google's lists of search, social, shopping and video
+  // sites: some 25 kB of script that only the server and the admin screens use.
+  const SERVER_ONLY_FILES = ['lib/channels.ts', 'lib/source-categories.ts', 'lib/attribution-describe.ts'];
+  // Words that are in those files and in no other script the site ships.
+  const THEIR_WORDS = ['duckduckgo', 'Paid Search', 'Organic Shopping', '(untagged link)'];
+
+  test("nothing a visitor's browser runs loads the naming rules or Google's lists of sites", () => {
+    // What a browser runs: every file marked 'use client' outside the admin
+    // screens, and everything those load. A page that is not marked runs on the
+    // server and may load what it likes.
+    const marked = (file: string) => /^(?:\s|\/\/[^\n]*\n|\/\*[\s\S]*?\*\/)*['"]use client['"]/.test(readSource(file));
+    const inBrowser = ['app', 'components', 'hooks', 'contexts'].flatMap(sourceFiles).filter((file) => !file.startsWith('app/admin/') && marked(file));
+    expect(inBrowser.length).toBeGreaterThan(30);
+    // The two files this rests on, named outright as well.
+    const starts = [...inBrowser, 'lib/attribution.ts', 'lib/touch-checks.ts', 'lib/tracker.ts', 'lib/track.ts', 'lib/privacy.ts', 'lib/booking-client.ts'];
+    const loaded: string[] = [];
+    let reachAttribution = 0;
+    for (const start of starts) {
+      const via = reachedFrom(start);
+      if (via.has('lib/attribution.ts')) reachAttribution += 1;
+      for (const file of SERVER_ONLY_FILES) if (via.has(file)) loaded.push(chainTo(via, file));
+    }
+    expect(loaded).toEqual([]);
+    // The walk does follow the pages to the file that used to load the rules: most of them record where a visitor came from.
+    expect(reachAttribution).toBeGreaterThan(20);
+    // And it sees the rules where they are loaded: the link builder, an admin screen, shows a link's name and bucket.
+    const builder = reachedFrom('app/admin/marketing/links/LinkBuilder.tsx');
+    expect(chainTo(builder, 'lib/source-categories.ts')).toBe('app/admin/marketing/links/LinkBuilder.tsx -> lib/link-shapes.ts -> lib/channels.ts -> lib/source-categories.ts');
+    // The small checks are one set of functions, asked for under either file's name.
+    expect(reachedFrom('lib/channels.ts').has('lib/touch-checks.ts')).toBe(true);
+    expect(isDirect).toBe(isDirectInBrowser);
+    expect(isPaymentReferrer).toBe(isPaymentReferrerInBrowser);
+  });
+
+  test('no script a public page loads holds them', async ({ request }) => {
+    test.setTimeout(180_000);
+    const scriptsOf = async (address: string, headers: Record<string, string> = {}) => {
+      const res = await request.get(LOCAL + address, { headers });
+      expect(res.status(), address).toBe(200);
+      // Every script the page names, in its own tags and in the notes Next leaves for the scripts to load next.
+      return [...new Set([...(await res.text()).matchAll(/\/_next\/static\/[^"'\\\s<>)]+?\.js/g)].map((m) => m[0]))];
+    };
+    const scriptText = new Map<string, string>();
+    const wordsIn = async (src: string) => {
+      if (!scriptText.has(src)) scriptText.set(src, await (await request.get(LOCAL + src)).text());
+      return THEIR_WORDS.filter((word) => scriptText.get(src)!.includes(word));
+    };
+
+    // Plain pages, the booking pages, the shop, the pages that record an arrival in the most ways.
+    const pages = ['/', '/about', '/faq', '/book-a-fitting', '/sale-booking', '/appointment', '/virtual-consultation', '/locations/elmhurst', '/shop/mattresses', '/products/dream', '/shop-by-feel', '/quiz', '/cart', '/checkout', '/compare', '/linkinbio', '/privacy-choices', '/studio-go'];
+    const held: string[] = [];
+    for (const page of pages) {
+      const scripts = await scriptsOf(page);
+      expect(scripts.length, page).toBeGreaterThan(5);
+      for (const src of scripts) {
+        const words = await wordsIn(src);
+        if (words.length) held.push(`${page} loads ${src}, which holds ${words.join(', ')}`);
+      }
+    }
+    expect(held).toEqual([]);
+
+    // The search can find them: the link builder's page still loads them, behind the admin sign-in.
+    const user = process.env.ADMIN_USER;
+    const password = process.env.ADMIN_PASSWORD;
+    if (user && password) {
+      const authorization = `Basic ${Buffer.from(`${user}:${password}`, 'utf8').toString('base64')}`;
+      const found = new Set<string>();
+      for (const src of await scriptsOf('/admin/marketing/links', { authorization })) for (const word of await wordsIn(src)) found.add(word);
+      expect([...found].sort()).toEqual([...THEIR_WORDS].sort());
     }
   });
 });

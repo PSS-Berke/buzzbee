@@ -207,16 +207,16 @@ test('a tagged link on our own pages does not rename a Google ad that an opted-o
 
 test('an ad known only by its click id is still an ad in an opted-out browser', async ({ page, context }) => {
   await withGpc(context);
-  // A Meta ad whose link carries no tags, opened in an app that sends no
+  // A TikTok ad whose link carries no tags, opened in an app that sends no
   // referrer: the click id is all the address says. The id itself is not kept.
-  // That it was Meta's kind of id is, or this would be no arrival at all and
+  // That it was TikTok's kind of id is, or this would be no arrival at all and
   // the booking would be put down to a typed address.
-  const ad = await arrive(page, '/terms?fbclid=MetaClick9');
-  const kept = { click_kinds: 'fbclid', landing: '/terms', at: expect.any(String) };
+  const ad = await arrive(page, '/terms?ttclid=TikTokClick9');
+  const kept = { click_kinds: 'ttclid', landing: '/terms', at: expect.any(String) };
   expect(ad.last).toEqual(kept);
   expect(ad.first).toEqual(kept);
   expect(ad.path).toEqual([kept]);
-  expect(JSON.stringify(ad)).not.toContain('MetaClick9');
+  expect(JSON.stringify(ad)).not.toContain('TikTokClick9');
 
   // It is an ad, so a tagged link on our own pages does not get to rename it.
   const after = await arrive(page, '/appointment?utm_source=instagram&utm_medium=social&utm_campaign=bio', LOCAL + '/linkinbio');
@@ -224,8 +224,59 @@ test('an ad known only by its click id is still an ad in an opted-out browser', 
 
   // The server takes what this browser sends, and reads an ad from it without any id to pass on.
   const cleaned = sanitizeAttribution(after)!;
-  expect(cleaned.last).toEqual({ click_kinds: 'fbclid', landing: '/terms', at: after.last!.at });
+  expect(cleaned.last).toEqual({ click_kinds: 'ttclid', landing: '/terms', at: after.last!.at });
   expect(clickIds(cleaned)).toEqual({});
+});
+
+// Instagram adds Meta's click id to the link in our profile, as it does to an
+// ad's. That link lands on the bio page, whose buttons are tagged.
+const BIO_BUTTON = '/appointment?utm_source=instagram&utm_medium=social&utm_campaign=bio';
+
+for (const [who, optedOut] of [['a visitor', false], ['an opted-out visitor', true]] as const) {
+  test(`${who} from the link in our Instagram profile is named by the bio page's own button, not left as an untagged link`, async ({ page, context }) => {
+    if (optedOut) await withGpc(context);
+    const before = await arrive(page, '/linkinbio?fbclid=BioLinkClick1', 'https://l.instagram.com/');
+    // The click id, or for an opted-out visitor only its kind, the app it came from, and nothing else.
+    const metaId = optedOut ? { click_kinds: 'fbclid' } : { fbclid: 'BioLinkClick1' };
+    const arrival = { ...metaId, referrer: 'https://l.instagram.com/', landing: '/linkinbio', at: expect.any(String) };
+    expect(before.last).toEqual(arrival);
+    expect(before.path).toEqual([arrival]);
+
+    // The button says what the click id cannot: this was our own profile, not an ad.
+    const after = await arrive(page, BIO_BUTTON, LOCAL + '/linkinbio');
+    const named = { ...before.last, utm_source: 'instagram', utm_medium: 'social', utm_campaign: 'bio' };
+    expect(after.last).toEqual(named);
+    // Still one arrival, with its own page and time. Our own page is not a new one.
+    expect(after.path).toEqual([named]);
+    expect(after.first).toEqual(before.first);
+    if (optedOut) expect(JSON.stringify(after)).not.toContain('BioLinkClick1');
+  });
+}
+
+test('a tagged link on our own pages does not rename a Meta ad, tagged or known by the ids of the ad', async ({ page }) => {
+  // The same click id on a link that says it is an ad. Each is opened in a
+  // browser that remembers nothing yet, so it is the latest arrival.
+  const ads = [
+    '/terms?fbclid=MetaAdClick1&utm_medium=paid_social',
+    '/terms?fbclid=MetaAdClick2&campaign_id=120212345&adset_id=120298765&ad_id=120255555',
+    '/terms?fbclid=MetaAdClick3&utm_id=120212345',
+  ];
+  for (const address of ads) {
+    await arrive(page, '/terms');
+    await page.evaluate(() => localStorage.clear());
+    const ad = await arrive(page, address, 'https://l.instagram.com/');
+    expect(ad.last, address).toMatchObject({ fbclid: expect.stringContaining('MetaAdClick'), landing: '/terms' });
+    const after = await arrive(page, BIO_BUTTON, LOCAL + '/linkinbio');
+    expect(after, address).toEqual(ad);
+  }
+  // Nor a link that some other tag or click id already names.
+  for (const address of ['/terms?fbclid=Shared1&utm_source=newsletter&utm_medium=email', '/terms?fbclid=Shared2&gclid=GoogleClick2', '/terms?fbclid=Shared3&gad_source=1']) {
+    await arrive(page, '/terms');
+    await page.evaluate(() => localStorage.clear());
+    const linked = await arrive(page, address);
+    const after = await arrive(page, BIO_BUTTON, LOCAL + '/linkinbio');
+    expect(after, address).toEqual(linked);
+  }
 });
 
 test('our own emails and printed pieces join the path but never take the credit', async ({ page }) => {

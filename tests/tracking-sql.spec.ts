@@ -775,6 +775,8 @@ test.describe('the nightly clean-up', () => {
       { gad_source: '1', gad_campaignid: '2201' },
       { click_kinds: 'ttclid' },
       { click_kinds: 'gclid srsltid', utm_source: 'partner', utm_medium: 'referral' },
+      // A Meta ad's own ids, on a link with no tags.
+      { campaign_id: '120212345', ad_id: '120255555' },
     ];
     const ids: Array<Partial<Touch>> = [{}, ...CLICK_ID_KEYS.map((key) => ({ [key]: `Id-Of_${key}` })), { gclid: 'G-1', fbclid: 'F-1' }, { srsltid: 'S-1', msclkid: 'M-1', dclid: 'D-1' }];
     const arrivals: Touch[] = [];
@@ -811,9 +813,16 @@ test.describe('the nightly clean-up', () => {
       for (const model of ['first', 'last', 'linear'] as const) expect(creditPath(cleaned, model), `${n} ${model}`).toEqual(creditPath(list, model));
     }
     // An ad that came with a click id and nothing else is the case this is for.
-    const [bare] = (await selectContext(db.q, 'booking', 'kept-0'))!.touches.filter((t) => t.click_kinds === 'fbclid');
-    expect(Object.keys(bare).sort()).toEqual(['at', 'click_kinds', 'landing']);
-    expect([channelLabel(bare), channelGroup(bare), isDirect(bare)]).toEqual(['Facebook or Instagram ad', 'Paid Social', false]);
+    const all = (await Promise.all(lists.map((_, n) => selectContext(db.q, 'booking', `kept-${n}`)))).flatMap((saved) => saved!.touches);
+    const onlyKind = (kind: string) => all.find((t) => t.click_kinds === kind && Object.keys(t).sort().join() === 'at,click_kinds,landing')!;
+    const tiktok = onlyKind('ttclid');
+    expect([channelLabel(tiktok), channelGroup(tiktok), isDirect(tiktok)]).toEqual(['TikTok ad', 'Paid Social', false]);
+    // Meta adds its click id to every link, so alone it proves no ad. It still says a link brought the visitor.
+    const bare = onlyKind('fbclid');
+    expect([channelLabel(bare), channelGroup(bare), isDirect(bare)]).toEqual(['Facebook or Instagram (untagged link)', 'Organic Social', false]);
+    // Beside the ad's own ids it does prove the ad, and what is left of it still does.
+    const metaAd = all.find((t) => t.click_kinds === 'fbclid' && t.campaign_id)!;
+    expect([channelLabel(metaAd), channelGroup(metaAd), isDirect(metaAd)]).toEqual(['Facebook or Instagram ad', 'Paid Social', false]);
     expect(await blankOldContextIds(db.q)).toBe(0);
   });
 

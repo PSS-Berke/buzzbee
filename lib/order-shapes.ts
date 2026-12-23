@@ -15,7 +15,7 @@
 
 import type Stripe from 'stripe';
 import { itemFacts } from '../data/products';
-import { describeAttribution } from './attribution';
+import { describeAttribution } from './attribution-describe';
 import { gaPurchaseParams, gaRefundParams, metaItemsData, purchaseEventId, type TrackedOrder } from './event-shapes';
 import { metaContact, type OrderContact } from './order-events';
 import type { RefundLine, SavedRefund } from './order-queries';
