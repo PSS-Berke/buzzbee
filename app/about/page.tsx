@@ -76,7 +76,7 @@ const doBelieve = [
 
 export default function AboutPage() {
   return (
-    <div className="min-h-screen bg-[#faf8f5] linen-texture relative">
+    <div data-track-zone="about" className="min-h-screen bg-[#faf8f5] linen-texture relative">
       {/* Warm ambient glow */}
       <div
         className="fixed inset-0 pointer-events-none z-0"
@@ -348,6 +348,7 @@ export default function AboutPage() {
             <div className="text-center">
               <Link
                 href="/shop/mattresses"
+                data-track="about_explore_mattresses"
                 className="inline-flex items-center gap-2 text-gold-dark hover:text-navy font-semibold transition-colors"
               >
                 Explore our mattresses
@@ -455,6 +456,7 @@ export default function AboutPage() {
               <div className="flex flex-col sm:flex-row gap-4 justify-center">
                 <Link
                   href="/shop/mattresses"
+                  data-track="about_shop"
                   className="inline-flex items-center justify-center gap-2 bg-navy hover:bg-navy-light text-white font-semibold px-8 py-4 rounded-full transition-all hover:scale-105"
                 >
                   Shop Mattresses
@@ -462,6 +464,7 @@ export default function AboutPage() {
                 </Link>
                 <Link
                   href="/quiz"
+                  data-track="about_quiz"
                   className="inline-flex items-center justify-center gap-2 bg-white border-2 border-navy/20 hover:border-gold text-navy font-semibold px-8 py-4 rounded-full transition-all"
                 >
                   Take the Sleep Quiz

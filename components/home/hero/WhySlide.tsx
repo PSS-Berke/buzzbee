@@ -23,7 +23,8 @@ export type WhyContent = {
   reasons: { title: string; body: string; pin: { x: number; y: number } }[];
   summary: { label: string; value: string };
   rows: { label: string; value: string }[];
-  button: { href: string; label: string; onClick?: () => void; showVisit?: boolean };
+  /** `track` is the fixed name clicks on the button are counted under. */
+  button: { href: string; label: string; track: string; onClick?: () => void; showVisit?: boolean };
 };
 
 const number = (i: number) => String(i + 1).padStart(2, '0');
@@ -60,6 +61,7 @@ export default function WhySlide({
   return (
     <div
       data-slide={slideId}
+      data-track-zone={`hero_${slideId}`}
       data-why
       data-scene
       data-active={on}
@@ -183,6 +185,7 @@ export default function WhySlide({
                 <SlideButtons
                   href={button.href}
                   label={button.label}
+                  track={button.track}
                   onClick={button.onClick}
                   showVisit={button.showVisit}
                 />

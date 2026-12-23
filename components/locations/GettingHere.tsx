@@ -1,21 +1,11 @@
-'use client';
-
 import { MapPin, Car, Train, Accessibility, ExternalLink } from 'lucide-react';
 import { elmhurstStore, formatAddress } from '@/data/store';
 
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
-
+// "Get directions" needs no code here: the site-wide listener counts every maps
+// link (components/analytics/SiteTracker.tsx). The zone says it was this one.
 export default function GettingHere() {
-  const handleDirections = () => {
-    window.gtag?.('event', 'store_directions_click');
-  };
-
   return (
-    <section className="py-20 md:py-24 bg-[#faf8f5]">
+    <section data-track-zone="store_getting_here" className="py-20 md:py-24 bg-[#faf8f5]">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="text-center mb-12">
           <h2 className="text-3xl md:text-4xl font-serif text-navy mb-3">How to find us</h2>
@@ -48,7 +38,6 @@ export default function GettingHere() {
                     href={elmhurstStore.mapsLink}
                     target="_blank"
                     rel="noopener noreferrer"
-                    onClick={handleDirections}
                     className="inline-flex items-center gap-1.5 text-sm font-semibold text-gold-dark hover:text-navy transition-colors"
                   >
                     Get directions

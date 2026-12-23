@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Pause, Play } from 'lucide-react';
+import { trackVideo } from '@/lib/events';
 
 interface ProductVideoProps {
   src: string;
@@ -17,12 +18,28 @@ interface ProductVideoProps {
  * the file is never fetched for visitors who don't reach it
  * (`preload="none"`). Visitors who prefer reduced motion get the poster frame
  * and start it themselves. The pause button satisfies WCAG 2.2.2.
+ *
+ * What video_start "product_explainer" means: the visitor pressed Play on a
+ * clip that had not played at all in this page view, and it began playing. In
+ * practice those are the visitors who asked for less motion, and phones that
+ * hold a clip back until it is pressed. It is NOT how many people saw the
+ * clip: for most visitors it starts by itself, and that is never counted,
+ * because nobody chose it. Nor is Play after a pause, which only carries on a
+ * clip that started by itself. One name covers every bed.
+ *
+ * The site-wide video listener (components/analytics/SiteTracker.tsx) leaves
+ * every silent loop alone, so the video carries no data-video-id for it: the
+ * listener cannot tell the visitor's press from the page's own start, and
+ * this component can.
  */
 export default function ProductVideo({ src, poster, productName }: ProductVideoProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
   // Once the visitor pauses, scrolling back into view must not restart it
   const userPausedRef = useRef(false);
+  // Whether the clip has got going at all in this page view, by itself or not
+  const hasPlayedRef = useRef(false);
+  const startCountedRef = useRef(false);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -55,7 +72,18 @@ export default function ProductVideo({ src, poster, productName }: ProductVideoP
     if (!video) return;
     if (video.paused) {
       userPausedRef.current = false;
-      void video.play();
+      // Asked now: by the time play() has worked, the clip "has played"
+      const firstStart = !hasPlayedRef.current;
+      video
+        .play()
+        .then(() => {
+          // Counted once it is really playing: a press the browser refused, or
+          // one undone before the clip got going, is not a start.
+          if (!firstStart || startCountedRef.current) return;
+          startCountedRef.current = true;
+          trackVideo('start', { video_id: 'product_explainer', placement: 'product_page' });
+        })
+        .catch(() => {});
     } else {
       userPausedRef.current = true;
       video.pause();
@@ -83,6 +111,9 @@ export default function ProductVideo({ src, poster, productName }: ProductVideoP
             preload="none"
             aria-label={`${productName} video`}
             onPlay={() => setPlaying(true)}
+            onPlaying={() => {
+              hasPlayedRef.current = true;
+            }}
             onPause={() => setPlaying(false)}
             className="w-full h-full object-cover"
           />

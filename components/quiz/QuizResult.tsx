@@ -24,8 +24,11 @@ export default function QuizResult({ result, onRetake }: QuizResultProps) {
     headingRef.current?.focus();
   }, []);
 
+  // Clicks here are counted by a fixed name per button and nothing else. The
+  // mattress and the firmness are worked out from answers about a person's body,
+  // so neither goes into a name the site reports, nor into a link's "?" part.
   return (
-    <div className="text-center space-y-8">
+    <div data-track-zone="quiz_result" className="text-center space-y-8">
       <div className="space-y-4">
         <span className="inline-block text-gold-dark font-medium tracking-[0.15em] uppercase text-sm">
           Your Perfect Match
@@ -86,7 +89,8 @@ export default function QuizResult({ result, onRetake }: QuizResultProps) {
           {/* CTAs */}
           <div className="space-y-3">
             <Link
-              href={`/products/${result.product}?firmness=${result.recommendedFirmness}`}
+              href={`/products/${result.product}`}
+              data-track="quiz_result_shop"
               className="inline-flex items-center justify-center gap-2 w-full bg-gold hover:bg-gold-light text-navy font-semibold px-8 py-4 rounded-full transition-all hover:scale-105"
             >
               Shop Now
@@ -94,6 +98,7 @@ export default function QuizResult({ result, onRetake }: QuizResultProps) {
             </Link>
             <Link
               href={`/products/${result.product}`}
+              data-track="quiz_result_details"
               className="inline-flex items-center justify-center gap-2 w-full border-2 border-navy text-navy font-semibold px-8 py-3 rounded-full hover:bg-navy hover:text-white transition-all"
             >
               See Pricing & Details
@@ -102,7 +107,10 @@ export default function QuizResult({ result, onRetake }: QuizResultProps) {
         </div>
       </div>
 
-      <StudioGoNudge className="max-w-lg mx-auto" />
+      {/* The same offer for everyone, whatever the answers were. */}
+      <div data-track="quiz_result_studio_go" className="max-w-lg mx-auto">
+        <StudioGoNudge />
+      </div>
 
       <QuizEmailCapture
         productSlug={result.product}

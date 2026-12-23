@@ -1,14 +1,6 @@
-'use client';
-
 import Link from 'next/link';
 import { MapPin, Clock, Phone, ArrowRight, CalendarCheck } from 'lucide-react';
 import { elmhurstStore, formatAddress } from '@/data/store';
-
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
 
 const eyebrowByPhase: Record<typeof elmhurstStore.launchPhase, string> = {
   'coming-soon': 'COMING SOON',
@@ -17,13 +9,12 @@ const eyebrowByPhase: Record<typeof elmhurstStore.launchPhase, string> = {
   'steady-state': 'VISIT US IN ELMHURST',
 };
 
+// The two buttons are counted by name, and the map, address and phone links by
+// kind, all by the site-wide listener (components/analytics/SiteTracker.tsx).
+// The zone tells it they were pressed in this part of the home page.
 export default function ElmhurstAnnouncement() {
-  const handleCta = (cta: 'visit' | 'reserve') => {
-    window.gtag?.('event', 'home_store_section_click', { cta });
-  };
-
   return (
-    <section className="py-20 bg-gray-50">
+    <section data-track-zone="home_store" className="py-20 bg-gray-50">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
         <div className="bg-white rounded-3xl shadow-xl overflow-hidden border border-gold/10">
           <div className="grid lg:grid-cols-2">
@@ -115,7 +106,7 @@ export default function ElmhurstAnnouncement() {
               <div className="flex flex-col sm:flex-row gap-3">
                 <Link
                   href={`/locations/${elmhurstStore.slug}`}
-                  onClick={() => handleCta('visit')}
+                  data-track="home_store_visit"
                   className="inline-flex items-center justify-center gap-2 bg-gold hover:bg-gold-light text-navy font-semibold px-7 py-3.5 rounded-full transition-colors"
                 >
                   Visit the Showroom
@@ -123,7 +114,7 @@ export default function ElmhurstAnnouncement() {
                 </Link>
                 <Link
                   href="/appointment"
-                  onClick={() => handleCta('reserve')}
+                  data-track="home_store_reserve"
                   className="inline-flex items-center justify-center gap-2 border-2 border-gray-300 text-gray-700 hover:border-navy hover:text-navy font-semibold px-7 py-3.5 rounded-full transition-colors"
                 >
                   <CalendarCheck className="w-4 h-4" />

@@ -9,6 +9,7 @@ import { isStudioGo, productLines, type Product, type ProductLine } from '@/data
 import { comparableProducts, compareHref, MAX_COMPARE, parseCompareParam } from '@/lib/compare';
 import { useCart } from '@/contexts/CartContext';
 import { ROWS, SIZE_ORDER, sizePrice, type RowContext } from './compareRows';
+import { dropComparison, holdComparison, useHeldComparison } from './heldComparison';
 
 // Shown when someone lands on /compare with nothing picked: each line's flagship.
 const DEFAULT_PICKS = ['dream', 'studio-hybrid'];
@@ -23,7 +24,12 @@ export default function CompareClient() {
   const pathname = usePathname();
   const params = useSearchParams();
   const fromUrl = parseCompareParam(params.get('m'));
-  const selected = fromUrl.length ? fromUrl : DEFAULT_PICKS;
+  // A list that came from Shop by Feel is held in memory, never in the address
+  // (see heldComparison.ts). A list in the address wins: it is a link someone
+  // opened, or what the visitor picked here.
+  const held = useHeldComparison();
+  const offAddress = !fromUrl.length && held !== null;
+  const selected = fromUrl.length ? fromUrl : held ?? DEFAULT_PICKS;
   const picked = selected
     .map((slug) => comparableProducts.find((p) => p.slug === slug))
     .filter((p): p is Product => !!p);
@@ -65,15 +71,25 @@ export default function CompareClient() {
     openCartDrawer();
   };
 
-  // The URL is the state, so a comparison can be bookmarked or shared.
+  // The URL is the state, so a comparison can be bookmarked or shared. The one
+  // exception is a list that came from Shop by Feel.
   const setSelected = (next: string[]) => {
+    if (offAddress && next.length) {
+      // Still the Shop by Feel list, with the visitor's changes: most of it
+      // still follows from their picks, so it stays out of the address too.
+      holdComparison(next);
+      return;
+    }
+    // Emptied, the page starts over from its usual pair, and from the address.
+    if (!next.length) dropComparison();
     router.replace(next.length ? compareHref(next) : pathname, { scroll: false });
   };
   const toggle = (slug: string) =>
     setSelected(selected.includes(slug) ? selected.filter((s) => s !== slug) : atMax ? selected : [...selected, slug]);
 
+  // Clicks are counted by a fixed name per link, never by which beds are compared.
   return (
-    <div className="min-h-screen relative bg-[#faf8f5] linen-texture">
+    <div data-track-zone="compare" className="min-h-screen relative bg-[#faf8f5] linen-texture">
       {/* Warm ambient glow */}
       <div
         className="fixed inset-0 pointer-events-none z-0"
@@ -92,7 +108,9 @@ export default function CompareClient() {
             Compare <span className="wavy-underline">side by side</span>
           </h1>
           <p className="text-gray-600 max-w-xl mx-auto">
-            Pick up to {MAX_COMPARE} mattresses from either line. Share the link to send someone this exact comparison.
+            Pick up to {MAX_COMPARE} mattresses from either line.
+            {/* True only while the address holds the list. */}
+            {!offAddress && ' Share the link to send someone this exact comparison.'}
           </p>
         </div>
       </section>
@@ -227,7 +245,11 @@ export default function CompareClient() {
                             <span className="sr-only">Remove {p.name}</span>
                           </button>
                         </div>
-                        <Link href={`/products/${p.slug}`} className="mt-3 block text-lg font-semibold text-navy hover:underline">
+                        <Link
+                          href={`/products/${p.slug}`}
+                          data-track="compare_product_name"
+                          className="mt-3 block text-lg font-semibold text-navy hover:underline"
+                        >
                           {p.name}
                         </Link>
                       </th>
@@ -258,6 +280,7 @@ export default function CompareClient() {
                           // Studio Go skips the cart: pickup or delivery is chosen in its buy box.
                           <Link
                             href="/studio-go#buy"
+                            data-track="compare_buy_studio_go"
                             className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-full bg-gold px-4 font-semibold text-navy hover:bg-gold-light"
                           >
                             <ShoppingBag className="h-4 w-4" aria-hidden="true" />
@@ -277,6 +300,7 @@ export default function CompareClient() {
                         )}
                         <Link
                           href={`/products/${p.slug}`}
+                          data-track="compare_view_details"
                           className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-full bg-navy px-4 font-medium text-white hover:bg-navy-light"
                         >
                           View details<span className="sr-only">: {p.name}</span>
@@ -299,8 +323,16 @@ export default function CompareClient() {
                   Try {inShowroom.map(shortName).join(', ')} side by side. Book a free fitting, or stop by anytime — we&rsquo;re open 24/7.
                 </p>
               </div>
+              {/* "?try=" ticks these beds on the booking form. A list that came from
+                  Shop by Feel is not put in that address either: the visitor
+                  ticks the beds on the form themselves. */}
               <Link
-                href={`/appointment?try=${encodeURIComponent(inShowroom.map(shortName).join(','))}#book`}
+                href={
+                  offAddress
+                    ? '/appointment#book'
+                    : `/appointment?try=${encodeURIComponent(inShowroom.map(shortName).join(','))}#book`
+                }
+                data-track="compare_book_visit"
                 className="inline-flex min-h-11 shrink-0 items-center justify-center gap-2 rounded-full bg-gold px-6 py-3 font-semibold text-navy hover:bg-gold-light"
               >
                 <CalendarCheck className="h-5 w-5" aria-hidden="true" />
@@ -316,16 +348,20 @@ export default function CompareClient() {
         ref={videoDialog}
         onClose={() => setVideo(null)}
         aria-label={video ? `${video.name} explainer video` : undefined}
+        data-track-zone="compare_dialog"
         className="m-auto w-[min(92vw,56rem)] rounded-3xl bg-black p-0 backdrop:bg-navy/70"
       >
         {video?.video && (
           <div className="relative">
+            {/* One name for every bed's explainer: that a video was watched here
+                is counted, not which bed it was. */}
             <video
               src={video.video.src}
               poster={video.video.poster}
               controls
               autoPlay
               playsInline
+              data-video-id="compare_explainer"
               className="aspect-video w-full"
             >
               {/* Same as ShowroomPlayer: no caption files exist for the explainers yet */}
@@ -348,13 +384,14 @@ export default function CompareClient() {
           <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
             <Link
               href="/shop-by-feel"
+              data-track="compare_shop_by_feel"
               className="inline-flex items-center gap-2 text-navy font-medium hover:text-gold-dark transition-colors"
             >
               Find your matches by feel
               <ArrowRight className="w-4 h-4" aria-hidden="true" />
             </Link>
             <span aria-hidden="true" className="text-gray-300 hidden sm:inline">|</span>
-            <Link href="/quiz" className="text-gray-600 hover:text-navy transition-colors">
+            <Link href="/quiz" data-track="compare_quiz" className="text-gray-600 hover:text-navy transition-colors">
               Take the Sleep Quiz
             </Link>
           </div>

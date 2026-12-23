@@ -8,7 +8,6 @@ import SleepGuides from '@/components/locations/SleepGuides';
 import ProductsOnDisplay from '@/components/locations/ProductsOnDisplay';
 import GettingHere from '@/components/locations/GettingHere';
 import LocationFAQ from '@/components/locations/LocationFAQ';
-import StoreViewTracker from '@/components/locations/StoreViewTracker';
 
 export const metadata: Metadata = {
   title: 'Mattress Store in Elmhurst, IL — Busby Showroom, Open 24/7',
@@ -113,7 +112,6 @@ export default function ElmhurstPage() {
         type="application/ld+json"
         dangerouslySetInnerHTML={{ __html: JSON.stringify(breadcrumbSchema) }}
       />
-      <StoreViewTracker slug={elmhurstStore.slug} />
       <LocationHero />
       <WhatToExpect />
       <SleepGuides />

@@ -5,7 +5,6 @@ import { Quote, BookOpen, Search, Compass, ArrowRight } from 'lucide-react';
 import { SITE_URL } from '@/lib/site';
 import EmailCaptureForm from '@/components/forms/EmailCaptureForm';
 import PrivacyChoices from '@/components/privacy/PrivacyChoices';
-import LpViewTracker from './LpViewTracker';
 
 export const metadata: Metadata = {
   title: 'Free Sleep Guide | Busby Mattresses',
@@ -70,8 +69,6 @@ const faqs = [
 export default function SleepGuidePage() {
   return (
     <div className="min-h-screen bg-[#faf8f5] linen-texture">
-      <LpViewTracker />
-
       {/* Minimal header */}
       <header className="bg-white border-b border-gray-100">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-4 flex items-center">
@@ -193,7 +190,7 @@ export default function SleepGuidePage() {
       </section>
 
       {/* A5 — Sleep Quiz cross-link */}
-      <section className="py-16">
+      <section data-track-zone="sleep_guide" className="py-16">
         <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="bg-gradient-to-br from-navy to-navy-light rounded-3xl p-10 md:p-12 text-center text-white">
             <h2 className="text-2xl md:text-3xl font-serif mb-3">Want a recommendation right now?</h2>
@@ -203,7 +200,7 @@ export default function SleepGuidePage() {
             </p>
             <Link
               href="/quiz"
-              data-event="lp_quiz_click"
+              data-track="sleep_guide_quiz"
               className="inline-flex items-center gap-2 bg-gold hover:bg-gold-light text-navy font-semibold px-7 py-3.5 rounded-full transition-colors"
             >
               Take the Sleep Quiz
