@@ -46,6 +46,8 @@ export default function AnnouncementBar() {
 
   if (!mounted || hidden) return null;
   if (pathname?.startsWith('/sleep-guide')) return null;
+  // Staff screens: the notice is for shoppers, and it floats over the tables.
+  if (pathname === '/admin' || pathname?.startsWith('/admin/')) return null;
 
   const handleDismiss = () => {
     const until = Date.now() + DISMISS_DAYS * 24 * 60 * 60 * 1000;

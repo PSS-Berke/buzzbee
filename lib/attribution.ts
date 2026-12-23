@@ -159,8 +159,15 @@ const TOUCH_KEYS: readonly TouchTextKey[] = [...PARAM_KEYS, 'referrer', 'landing
 
 function clean(value: unknown, max = MAX_LEN): string | undefined {
   if (typeof value !== 'string') return undefined;
-  // Strip control characters; keep it short.
-  const v = value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
+  // Strip control characters; keep it short. The cut can land inside a
+  // character that takes two halves to write (an emoji, say); a lone half is
+  // dropped, because the database refuses to store one.
+  const v = value
+    .replace(/[\u0000-\u001f\u007f]/g, '')
+    .trim()
+    .slice(0, max)
+    .replace(/[\uD800-\uDFFF]/gu, '')
+    .trim();
   return v || undefined;
 }
 

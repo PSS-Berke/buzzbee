@@ -7,6 +7,8 @@ import { saveRefunds } from '@/lib/shop-record';
 export const runtime = 'nodejs';
 // Reads live Stripe orders and sends mail. Never serve this from cache.
 export const dynamic = 'force-dynamic';
+// A slow answer from Stripe, Google or Meta must not cut the night's work short.
+export const maxDuration = 60;
 
 const LABEL = 'cron/orders';
 

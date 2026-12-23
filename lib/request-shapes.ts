@@ -378,7 +378,9 @@ const MAX_TOUCHES_CHARS = 16_000;
 const MAX_INT = 2_147_483_647;
 
 function cut(value: string | null | undefined, max: number): string | null {
-  return value ? value.slice(0, max) : null;
+  // A cut can leave half of a two-part character (an emoji). The database
+  // refuses a lone half, so it is dropped.
+  return value ? value.slice(0, max).replace(/[\uD800-\uDFFF]/gu, '') || null : null;
 }
 
 /**
