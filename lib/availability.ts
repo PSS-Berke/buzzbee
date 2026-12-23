@@ -21,6 +21,9 @@ const WEEK_OVERRIDE: Record<string, readonly string[]> = {
   // No reservations existed on these dates when they were closed.
   '2026-08-29': CLOSED, // Sat
   '2026-08-30': CLOSED, // Sun
+  // Christmas Eve and Christmas Day: no appointments, showroom or video (per Berke).
+  '2026-12-24': CLOSED, // Thu
+  '2026-12-25': CLOSED, // Fri
 };
 
 // Share of each day's slots held back from booking, so the calendar never reads
