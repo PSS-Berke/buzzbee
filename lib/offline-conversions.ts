@@ -19,7 +19,16 @@
 import { rawCell, toCsv } from './csv';
 import { googleContact } from './order-events';
 import type { SoldRow } from './outcome-queries';
-import { SALE_MAX_CENTS, SALE_MIN_CENTS, chicagoStamp, isRealDate, saleOrderId, saleTime, storedPath } from './outcome-shapes';
+import {
+  SALE_MAX_CENTS,
+  SALE_MIN_CENTS,
+  chicagoOffsetStamp,
+  chicagoStamp,
+  isRealDate,
+  saleOrderId,
+  saleTime,
+  storedPath,
+} from './outcome-shapes';
 import { HASH_RE, REPORT_TZ } from './tracking-config';
 
 /** The name of the conversion in Google Ads, unless GOOGLE_ADS_SALE_CONVERSION_NAME gives another. Must match Google Ads letter for letter. */
@@ -51,8 +60,18 @@ export const DATA_MANAGER_HEADERS = [
 const GOOGLE_CLICK_KEYS = ['gclid', 'gbraid', 'wbraid'] as const;
 type GoogleClickKey = (typeof GOOGLE_CLICK_KEYS)[number];
 
-/** What a click id is made of. Anything else is not one, and goes in no file. */
-const CLICK_ID_RE = /^[A-Za-z0-9._-]+$/;
+/**
+ * What a click id is made of: letters, digits, dots, underscores and dashes,
+ * and never a dash or a dot in front. Anything else is not one, and goes in no
+ * file.
+ *
+ * The first character matters because the id comes from a visitor's address
+ * bar and is written into the file as it is. Opened in a spreadsheet before
+ * the upload, a cell that starts with "-" or "." is read as a sum ("-A1"
+ * becomes "minus cell A1"), and the id is garbled. Google's own ids start
+ * with a letter or a digit.
+ */
+const CLICK_ID_RE = /^[A-Za-z0-9_][A-Za-z0-9._-]*$/;
 
 /** Google does not take a sale more than 90 days after the click that led to it. */
 export const MAX_CLICK_AGE_DAYS = 90;
@@ -82,6 +101,9 @@ export interface OfflineFile {
     clickTooOld: number;
   };
 }
+
+/** Which of the two files: it decides how a time is written, and what "nothing to match on" means. */
+export type FileFormat = 'google-ads' | 'data-manager';
 
 /**
  * The conversion name to write. It comes from a setting, not from a visitor,
@@ -143,14 +165,17 @@ function checkClick(row: SoldRow, key: GoogleClickKey, soldMs: number, nowMs: nu
   return { state: 'ok', id };
 }
 
-/** What every row of both files starts from: when, how much, and the sale's own id. */
-function saleCells(row: SoldRow, opts: FileOptions): { soldMs: number; cells: Record<string, unknown> } {
+/**
+ * What every row of both files starts from: when, how much, and the sale's own
+ * id. `stamp` writes the time the way that file's reader takes it.
+ */
+function saleCells(row: SoldRow, opts: FileOptions, stamp: (at: Date) => string): { soldMs: number; cells: Record<string, unknown> } {
   const sold = saleTime({ soldOn: row.sold_on, slot: row.time_slot, bookedAt: row.booked_at, now: opts.now });
   return {
     soldMs: sold.getTime(),
     cells: {
       'Conversion Name': rawCell(conversionName(opts.conversionName)),
-      'Conversion Time': rawCell(chicagoStamp(sold)),
+      'Conversion Time': rawCell(stamp(sold)),
       'Conversion Value': rawCell((row.sale_cents / 100).toFixed(2)),
       'Conversion Currency': rawCell('USD'),
       'Order ID': rawCell(saleOrderId(row.reservation_id)),
@@ -164,8 +189,9 @@ function emptyCounts(): OfflineFile['leftOut'] {
 
 /**
  * The file for Google Ads' own upload page (Goals > Conversions > Uploads).
- * Its first line tells Google the times are the showroom's. Only sales that
- * began with a Google ad click whose id we hold can go in it.
+ * Its first line tells Google the times are the showroom's, so each time is
+ * written as the showroom's clock showed it, with no zone of its own. Only
+ * sales that began with a Google ad click whose id we hold can go in it.
  */
 export function googleAdsFile(sales: SoldRow[], opts: FileOptions): OfflineFile {
   const leftOut = emptyCounts();
@@ -175,7 +201,7 @@ export function googleAdsFile(sales: SoldRow[], opts: FileOptions): OfflineFile 
       leftOut.notEligible += 1;
       continue;
     }
-    const { soldMs, cells } = saleCells(sale, opts);
+    const { soldMs, cells } = saleCells(sale, opts, chicagoStamp);
     const click = checkClick(sale, 'gclid', soldMs, opts.now.getTime());
     if (click.state === 'none') leftOut.noClickId += 1;
     else if (click.state === 'bad') leftOut.badClickId += 1;
@@ -195,8 +221,11 @@ function hashCell(value: unknown): unknown {
  * sale with no click id is matched by the buyer's email and phone, which are
  * written as SHA-256 hashes of Google's tidied form, never as typed.
  *
- * The times have no zone written on them. In Data Manager, choose
- * America/Chicago for the file.
+ * This file has no line that names a time zone, so every time carries its own:
+ * the showroom's clock with how far it is from UTC, "2026-12-20T14:30:00-06:00"
+ * (one of the forms Data Manager lists). Data Manager skips a row with no zone
+ * unless a zone is chosen at upload, and reads every sale hours off if the
+ * wrong one is chosen. Written this way there is nothing to choose.
  */
 export function dataManagerFile(sales: SoldRow[], opts: FileOptions): OfflineFile {
   const leftOut = emptyCounts();
@@ -206,7 +235,7 @@ export function dataManagerFile(sales: SoldRow[], opts: FileOptions): OfflineFil
       leftOut.notEligible += 1;
       continue;
     }
-    const { soldMs, cells } = saleCells(sale, opts);
+    const { soldMs, cells } = saleCells(sale, opts, chicagoOffsetStamp);
     const clicks = GOOGLE_CLICK_KEYS.map((key) => checkClick(sale, key, soldMs, opts.now.getTime()));
     // One id that is not a click id means the visitor's address was tampered
     // with. The whole sale stays out rather than guessing which part to trust.
@@ -232,4 +261,26 @@ export function dataManagerFile(sales: SoldRow[], opts: FileOptions): OfflineFil
 /** How many sales a file left out because something was wrong with them, not merely because no Google ad was involved. */
 export function leftOutCount(file: OfflineFile): number {
   return file.leftOut.badClickId + file.leftOut.clickTooOld;
+}
+
+/**
+ * Why sales are missing from a file, in a few words each, with how many: only
+ * the reasons that apply. For the download button's title, so "1 left out" can
+ * be looked up without opening the file.
+ *
+ * The first two are the ones `leftOutCount` counts: something was wrong with
+ * the sale's ad click. The others are sales the file was never going to hold.
+ * The third is worded by file. The Google Ads file needs a Google click id.
+ * The Data Manager file also takes a sale by the buyer's email or phone, so
+ * there a sale is only left out when it has none of the three.
+ */
+export function leftOutReasons(file: OfflineFile, format: FileFormat): string[] {
+  const { badClickId, clickTooOld, noClickId, notEligible } = file.leftOut;
+  const reasons: Array<[count: number, words: string]> = [
+    [badClickId, 'broken click id'],
+    [clickTooOld, `ad click over ${MAX_CLICK_AGE_DAYS} days old`],
+    [noClickId, format === 'google-ads' ? 'no Google click id' : 'no click id, email or phone'],
+    [notEligible, 'not a showroom sale to report'],
+  ];
+  return reasons.filter(([count]) => count > 0).map(([count, words]) => `${words} (${count})`);
 }

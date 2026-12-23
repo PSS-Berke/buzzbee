@@ -1,11 +1,12 @@
 import type { APIRequestContext, Page } from '@playwright/test';
 import type { Touch } from '../lib/attribution';
 import { CHANNEL_GROUPS, channelGroup, channelLabel } from '../lib/channels';
+import { eraseOrigins, eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
 import type { TrackingContextInput } from '../lib/marketing-db';
 import { sendStats } from '../lib/health-queries';
 import { JOB_TIMING, dailyJobSteps, type JobTools } from '../lib/marketing-job-steps';
 import { insertContext, selectContext } from '../lib/marketing-queries';
-import { groupLabel } from '../lib/marketing-report-math';
+import { groupLabel, onlineSaleCents } from '../lib/marketing-report-math';
 import {
   DATA_MANAGER_HEADERS,
   DEFAULT_CONVERSION_NAME,
@@ -15,6 +16,7 @@ import {
   exportable,
   googleAdsFile,
   leftOutCount,
+  leftOutReasons,
 } from '../lib/offline-conversions';
 import {
   countBookings,
@@ -33,11 +35,14 @@ import { sampleBookings, sampleSold } from '../lib/outcome-sample';
 import {
   REPORTING_LABELS,
   REPORT_WINDOW_DAYS,
+  RETRY_UNLOGGED_DAYS,
   SWEEP_MAX_BOOKINGS,
   cameFrom,
   chicagoDay,
+  chicagoOffsetStamp,
   chicagoStamp,
   chicagoTime,
+  isEraseMarker,
   isRealDate,
   parseAmount,
   parseOutcomeForm,
@@ -90,6 +95,66 @@ const SHA = {
   dana: '2c9e0a2585dc7406589a3724f0027811506e0f133726303a15d6779d532a2573',
   smith: '6627835f988e2c5e50533d491163072d3f4f41f5c8b04630150debb3722ca2dd',
 };
+
+/**
+ * The rest of what is saved with a booking: where the visitor came from, and
+ * on what. No report is made from these. They are what tells a visitor's own
+ * record from the empty marker left for a person who was erased on request.
+ */
+const WHERE_FROM: Omit<ReportContext, 'opted_out' | 'internal' | 'ga_client_id' | 'fbp' | 'fbc' | 'event_id'> = {
+  ga_session_id: null,
+  click_ids: {},
+  touches: [],
+  channel: 'Google ad',
+  channel_group: 'Paid Search',
+  utm_source: 'google',
+  referrer: null,
+  landing: '/sale-booking',
+  page: '/appointment',
+  device: 'phone',
+  region: 'US-IL',
+};
+
+/** The row scripts/erase-person.mjs leaves on an erased person's booking: "opted out", and nothing else. */
+const ERASE_MARKER: ReportContext = {
+  opted_out: true,
+  internal: false,
+  event_id: null,
+  ga_client_id: null,
+  ga_session_id: null,
+  fbp: null,
+  fbc: null,
+  click_ids: {},
+  touches: [],
+  channel: null,
+  channel_group: null,
+  utm_source: null,
+  referrer: null,
+  landing: null,
+  page: null,
+  device: null,
+  region: null,
+};
+
+/** Rows that differ from that marker in one place each. Every one still holds something, so none is a marker. */
+const NOT_ERASE_MARKERS: Array<Partial<TrackingContextInput>> = [
+  { opted_out: false },
+  { event_id: 'booking-0b0c7d0e-1111-4222-8333-000000000009' },
+  { ga_client_id: '1.2' },
+  { ga_session_id: '1798048000' },
+  { fbp: 'fb.1.1.1' },
+  { fbc: 'fb.1.1.click' },
+  { click_ids: { gclid: 'Cj0' } },
+  { touches: [{ utm_source: 'google', at: '2026-12-01T00:00:00.000Z' }] },
+  { channel: 'Direct visit' },
+  { channel_group: 'Direct' },
+  { utm_source: 'google' },
+  { referrer: 'https://www.google.com/' },
+  { landing: '/dream' },
+  { page: '/appointment' },
+  { device: 'phone' },
+  { region: 'US-IL' },
+];
 
 // ── What staff may type ─────────────────────────────────────────────────────
 
@@ -253,6 +318,36 @@ test.describe('when a sale happened, on the showroom clock', () => {
     expect(chicagoDay(new Date('2026-07-04T04:59:59Z'))).toBe('2026-07-03');
   });
 
+  test('with its distance from UTC written after it, a showroom time is one moment for any reader', () => {
+    // Six hours behind in winter, five in summer.
+    expect(chicagoOffsetStamp(new Date('2026-12-20T20:30:00Z'))).toBe('2026-12-20T14:30:00-06:00');
+    expect(chicagoOffsetStamp(new Date('2026-07-04T19:30:05Z'))).toBe('2026-07-04T14:30:05-05:00');
+    // Midnight is 00, not 24.
+    expect(chicagoOffsetStamp(new Date('2026-12-21T06:00:00Z'))).toBe('2026-12-21T00:00:00-06:00');
+    // The night the clocks go forward: the second before 2 AM, and the second after, which is 3 AM.
+    expect(chicagoOffsetStamp(new Date('2026-03-08T07:59:59Z'))).toBe('2026-03-08T01:59:59-06:00');
+    expect(chicagoOffsetStamp(new Date('2026-03-08T08:00:00Z'))).toBe('2026-03-08T03:00:00-05:00');
+    // The night they go back, 1:30 AM happens twice. Without the offset the two read the same.
+    expect(chicagoOffsetStamp(new Date('2026-11-01T06:30:00Z'))).toBe('2026-11-01T01:30:00-05:00');
+    expect(chicagoOffsetStamp(new Date('2026-11-01T07:30:00Z'))).toBe('2026-11-01T01:30:00-06:00');
+
+    // Every showroom slot of every day of a year: the wall time is the slot,
+    // and read back by a machine that knows nothing of Chicago it is the very same moment.
+    for (let day = '2026-01-01'; day <= '2026-12-31'; day = addDays(day, 1)) {
+      for (const slot of ['09:00', '12:00', '14:30', '18:30']) {
+        const moment = chicagoTime(day, slot);
+        const stamp = chicagoOffsetStamp(moment);
+        expect(stamp, `${day} ${slot}`).toMatch(new RegExp(`^${day}T${slot}:00-0[56]:00$`));
+        expect(new Date(stamp).getTime(), stamp).toBe(moment.getTime());
+      }
+    }
+    // Summer time runs from the second Sunday of March to the first of November.
+    expect(chicagoOffsetStamp(chicagoTime('2026-03-07', '18:30'))).toBe('2026-03-07T18:30:00-06:00');
+    expect(chicagoOffsetStamp(chicagoTime('2026-03-08', '09:00'))).toBe('2026-03-08T09:00:00-05:00');
+    expect(chicagoOffsetStamp(chicagoTime('2026-10-31', '18:30'))).toBe('2026-10-31T18:30:00-05:00');
+    expect(chicagoOffsetStamp(chicagoTime('2026-11-01', '09:00'))).toBe('2026-11-01T09:00:00-06:00');
+  });
+
   test('a sale happened on its date at the time of the visit', () => {
     const bookedAt = new Date('2026-12-15T16:00:00Z');
     const now = new Date('2026-12-23T18:00:00Z');
@@ -292,6 +387,7 @@ test.describe('what is reported to Google and Meta for one booking', () => {
     fbp: 'fb.1.1765000000000.123456789',
     fbc: 'fb.1.1765000000000.AbCdEf',
     event_id: 'booking-3f2a8c1e-5b7d-4e9a-8c1f-0a2b4c6d8e0f',
+    ...WHERE_FROM,
   };
   const soldInShowroom: ReportOutcome = {
     outcome: 'sold',
@@ -460,6 +556,41 @@ test.describe('what is reported to Google and Meta for one booking', () => {
     expect(planReport(facts({ outcome: showed, context: { ...context, opted_out: true } })).skips).toEqual([
       { platform: 'ga4', event: 'qualify_lead', reason: 'opted_out' },
     ]);
+  });
+
+  test('a person who was erased on request is never reported, and not one line is written about them', () => {
+    // The marker stops every report, like any "opted out". Unlike any other, it leaves nothing to write down.
+    expect(planReport(facts({ context: ERASE_MARKER }))).toEqual({ stopped: 'opted_out', sends: [], skips: [] });
+    expect(planReport(facts({ outcome: showed, context: ERASE_MARKER }))).toEqual({ stopped: 'opted_out', sends: [], skips: [] });
+    // With one platform set up only, or after a sale of theirs was reported before the erase: the same.
+    expect(planReport(facts({ gaReady: false, context: ERASE_MARKER }))).toEqual({ stopped: 'opted_out', sends: [], skips: [] });
+    expect(planReport(facts({ outcome: { ...soldInShowroom, reported_cents: 214900 }, reportInLog: true, context: ERASE_MARKER }))).toEqual({
+      stopped: 'opted_out',
+      sends: [],
+      skips: [],
+    });
+
+    // A visitor who opted out by themselves has ids taken away, but the page
+    // and the channel are still on their record. Theirs is written down as skipped, as before.
+    const optedOut: ReportContext = { ...context, opted_out: true, ga_client_id: null, fbp: null, fbc: null, click_ids: {}, touches: [] };
+    expect(isEraseMarker(optedOut)).toBe(false);
+    expect(planReport(facts({ context: optedOut })).skips.map((skip) => skip.reason)).toEqual(['opted_out', 'opted_out', 'opted_out']);
+
+    // The marker is exactly this row. Change any one part of it, and it is a record again.
+    expect(isEraseMarker(ERASE_MARKER)).toBe(true);
+    for (const over of NOT_ERASE_MARKERS) {
+      const row = { ...ERASE_MARKER, ...over } as ReportContext;
+      expect(isEraseMarker(row), JSON.stringify(over)).toBe(false);
+      // Whatever it is then, it is never sent on the strength of looking nearly empty.
+      if (row.opted_out) expect(planReport(facts({ context: row })).skips, JSON.stringify(over)).toHaveLength(3);
+    }
+    // A part that is missing altogether is not "empty": such a row is no marker either.
+    for (const key of Object.keys(ERASE_MARKER)) {
+      const rest = Object.fromEntries(Object.entries(ERASE_MARKER).filter(([name]) => name !== key));
+      expect(isEraseMarker(rest as unknown as ReportContext), key).toBe(key === 'internal');
+    }
+    // Staff or not is no part of the test, here as in the other places that read the marker.
+    expect(isEraseMarker({ ...ERASE_MARKER, internal: true })).toBe(true);
   });
 
   test('a staff booking is never reported', () => {
@@ -779,7 +910,7 @@ test.describe('what the screen says, from plain values', () => {
       gaReady: true,
       metaReady: true,
       booking: { id: 7, name: 'Dana Smith', email: 'dana@example.com', phone: null, visit_date: '2026-12-19', time_slot: '14:30', created_at: new Date('2026-12-15T16:00:00Z') },
-      context: { opted_out: false, internal: false, ga_client_id: '1234567890.1765000000', fbp: null, fbc: null, event_id: null },
+      context: { opted_out: false, internal: false, ga_client_id: '1234567890.1765000000', fbp: null, fbc: null, event_id: null, ...WHERE_FROM },
       outcome: { outcome: 'sold', sale_cents: 214900, sold_on: '2026-12-19', paid_via: 'showroom', reported_cents: null, outcome_at: new Date('2026-12-19T22:00:00Z') },
       now: new Date('2026-12-20T18:00:00Z'),
     };
@@ -995,11 +1126,12 @@ test.describe('the upload files for Google Ads', () => {
     expect(file.csv).toBe(
       [
         'Conversion Name,Conversion Time,Conversion Value,Conversion Currency,Order ID,GCLID,GBRAID,WBRAID,Email,Phone',
-        `Showroom sale,2026-12-19 14:30:00,2149.00,USD,sale-501,${GCLID},,,${SHA.googleEmail},${SHA.googlePhone}`,
-        `Showroom sale,2026-12-20 12:00:00,999.50,USD,sale-502,,GB.raid_1,,${SHA.plainEmail},`,
+        // Each time carries how far the showroom's clock is from UTC: this file has no line that names the zone.
+        `Showroom sale,2026-12-19T14:30:00-06:00,2149.00,USD,sale-501,${GCLID},,,${SHA.googleEmail},${SHA.googlePhone}`,
+        `Showroom sale,2026-12-20T12:00:00-06:00,999.50,USD,sale-502,,GB.raid_1,,${SHA.plainEmail},`,
         // The old click id is left blank; the sale is still matched by email and phone.
-        `Showroom sale,2026-12-18 10:00:00,1500.00,USD,sale-504,,,,${SHA.googleEmail},${SHA.googlePhone}`,
-        `Showroom sale,2026-12-17 16:30:00,3200.00,USD,sale-505,,,,${SHA.googleEmail},${SHA.googlePhone}`,
+        `Showroom sale,2026-12-18T10:00:00-06:00,1500.00,USD,sale-504,,,,${SHA.googleEmail},${SHA.googlePhone}`,
+        `Showroom sale,2026-12-17T16:30:00-06:00,3200.00,USD,sale-505,,,,${SHA.googleEmail},${SHA.googlePhone}`,
         '',
       ].join('\r\n')
     );
@@ -1047,7 +1179,10 @@ test.describe('the upload files for Google Ads', () => {
 
   test('a click id that is not a click id keeps the whole sale out, and is counted', () => {
     const spoiled = ['=SUM(A1:A9)', '+1', '-1+1', '@x', 'abc def', 'abc,def', 'abc"def', 'abc\r\ndef', "abc'def", 'a|b!c', '<script>', 'é', 'a'.repeat(501)];
-    for (const id of spoiled) {
+    // Made of nothing but the letters a click id may hold, yet starting with a
+    // dash or a dot: a spreadsheet would read each of these as a sum.
+    const sums = ['-A1', '--5', '.5', '-A1-B2', '-1.5', '-SUM', '-', '.', '.A1', '-_a'];
+    for (const id of [...spoiled, ...sums]) {
       for (const key of ['gclid', 'gbraid', 'wbraid']) {
         const row = sale({ click_ids: { [key]: id }, touches: [] });
         const dm = dataManagerFile([row], { now });
@@ -1063,6 +1198,22 @@ test.describe('the upload files for Google Ads', () => {
     const mixed = dataManagerFile([sale({ click_ids: { gclid: GCLID, wbraid: '=1+1' } })], { now });
     expect(mixed.rows).toBe(0);
     expect(mixed.leftOut.badClickId).toBe(1);
+    expect(dataManagerFile([sale({ click_ids: { gclid: GCLID, gbraid: '-A1' } })], { now }).leftOut.badClickId).toBe(1);
+
+    // A dash, a dot or an underscore anywhere after the first letter is an
+    // ordinary part of a click id, and so is an underscore or a digit in front.
+    for (const id of ['A-1', 'a.b', 'Cj0_a-B.c', '_abc', '0abc', '9', 'EAIaIQobChMI_abc-123.x']) {
+      const ads = googleAdsFile([sale({ click_ids: { gclid: id }, touches: [] })], { now });
+      expect(ads.rows, id).toBe(1);
+      expect(ads.csv.split('\r\n')[2].split(',')[0], id).toBe(id);
+      expect(dataManagerFile([sale({ click_ids: { wbraid: id }, touches: [] })], { now }).rows, id).toBe(1);
+    }
+    // No row of either file ever starts a cell with something a spreadsheet would work out.
+    const every = [...spoiled, ...sums].map((id, i) => sale({ reservation_id: 600 + i, click_ids: { gclid: id }, touches: [] }));
+    for (const file of [googleAdsFile(every, { now }), dataManagerFile(every, { now })]) {
+      expect(file.rows).toBe(0);
+      expect(file.leftOut.badClickId).toBe(every.length);
+    }
   });
 
   test('a click counts for 90 days: to the sale, and to the day the file is made', () => {
@@ -1115,7 +1266,7 @@ test.describe('the upload files for Google Ads', () => {
   test('all three of Google\'s click ids have their own column', () => {
     const row = sale({ click_ids: { gclid: GCLID, gbraid: 'gb-1', wbraid: 'wb_2', fbclid: 'not-googles' }, touches: [] });
     const line = dataManagerFile([row], { now }).csv.split('\r\n')[1];
-    expect(line).toBe(`Showroom sale,2026-12-19 14:30:00,2149.00,USD,sale-501,${GCLID},gb-1,wb_2,${SHA.googleEmail},${SHA.googlePhone}`);
+    expect(line).toBe(`Showroom sale,2026-12-19T14:30:00-06:00,2149.00,USD,sale-501,${GCLID},gb-1,wb_2,${SHA.googleEmail},${SHA.googlePhone}`);
   });
 
   test('sale times follow the showroom clock through the year, and the cap and floor', () => {
@@ -1131,6 +1282,70 @@ test.describe('the upload files for Google Ads', () => {
     expect(time({ sold_on: '2026-12-23', time_slot: '18:30' }, now)).toBe('2026-12-23 12:00:00');
     // Dated the day of the booking, before the booking was made (10 AM): written as 10 AM.
     expect(time({ sold_on: '2026-12-15', time_slot: '09:00' }, now)).toBe('2026-12-15 10:00:00');
+  });
+
+  test('the Data Manager file writes each time with its own offset, right on both sides of both clock changes', () => {
+    const at = (over: Partial<SoldRow>, made: Date) => dataManagerFile([sale({ touches: [], ...over })], { now: made }).csv.split('\r\n')[1].split(',')[1];
+    const spring = new Date('2026-03-20T18:00:00Z');
+    const march = { booked_at: new Date('2026-03-01T16:00:00Z') };
+    // The evening before the clocks go forward is still six hours behind; the morning after, five.
+    expect(at({ ...march, sold_on: '2026-03-07', time_slot: '18:30' }, spring)).toBe('2026-03-07T18:30:00-06:00');
+    expect(at({ ...march, sold_on: '2026-03-08', time_slot: '09:00' }, spring)).toBe('2026-03-08T09:00:00-05:00');
+    const fall = new Date('2026-11-10T18:00:00Z');
+    const autumn = { booked_at: new Date('2026-10-20T16:00:00Z') };
+    expect(at({ ...autumn, sold_on: '2026-10-31', time_slot: '18:30' }, fall)).toBe('2026-10-31T18:30:00-05:00');
+    expect(at({ ...autumn, sold_on: '2026-11-01', time_slot: '09:00' }, fall)).toBe('2026-11-01T09:00:00-06:00');
+    // A summer sale and a winter sale in one file: each row says its own.
+    const both = dataManagerFile(
+      [
+        sale({ reservation_id: 601, sold_on: '2026-10-30', time_slot: '14:30', booked_at: autumn.booked_at, touches: [] }),
+        sale({ reservation_id: 602, sold_on: '2026-11-02', time_slot: '14:30', booked_at: autumn.booked_at, touches: [] }),
+      ],
+      { now: fall }
+    );
+    expect(both.csv.split('\r\n').slice(1, 3).map((line) => line.split(',')[1])).toEqual(['2026-10-30T14:30:00-05:00', '2026-11-02T14:30:00-06:00']);
+    // The cap and the floor hold here too: sold "today at 6:30 PM" at noon is noon, and never before the booking.
+    expect(at({ sold_on: '2026-12-23', time_slot: '18:30' }, now)).toBe('2026-12-23T12:00:00-06:00');
+    expect(at({ sold_on: '2026-12-15', time_slot: '09:00' }, now)).toBe('2026-12-15T10:00:00-06:00');
+
+    // Read by a machine that is told nothing about time zones, every time in
+    // the file is the moment of the sale. The Google Ads file's time for the
+    // same sale is the same wall clock, with the zone named once in its first line.
+    for (const [sold_on, time_slot] of [['2026-03-07', '18:30'], ['2026-03-08', '09:00'], ['2026-07-04', '14:30'], ['2026-10-31', '18:30'], ['2026-11-01', '09:00'], ['2026-12-19', '14:30']]) {
+      const made = new Date('2026-12-23T18:00:00Z');
+      const row = sale({ sold_on, time_slot, booked_at: new Date('2026-03-01T16:00:00Z'), click_ids: {}, touches: [] });
+      const written = dataManagerFile([row], { now: made }).csv.split('\r\n')[1].split(',')[1];
+      expect(new Date(written).getTime(), written).toBe(chicagoTime(sold_on, time_slot).getTime());
+      const ads = googleAdsFile([{ ...row, click_ids: { gclid: GCLID }, touches: [{ gclid: GCLID, at: '2026-12-10T03:00:00.000Z' }] }], { now: made });
+      expect(ads.csv.split('\r\n')[0]).toBe('Parameters:TimeZone=America/Chicago');
+      expect(ads.csv.split('\r\n')[2].split(',')[2]).toBe(`${sold_on} ${time_slot}:00`);
+      expect(written.slice(0, 19)).toBe(`${sold_on}T${time_slot}:00`);
+    }
+  });
+
+  test('the reasons sales are not in a file are put in words, each with its count', () => {
+    // The two files of the test above: every reason at once.
+    expect(leftOutReasons(googleAdsFile(sales, { now }), 'google-ads')).toEqual([
+      'broken click id (1)',
+      'ad click over 90 days old (1)',
+      'no Google click id (2)',
+      'not a showroom sale to report (1)',
+    ]);
+    // The Data Manager file takes a sale by email or phone as well, so its word for "no way to match" says so.
+    expect(leftOutReasons(dataManagerFile(sales, { now }), 'data-manager')).toEqual(['broken click id (1)', 'not a showroom sale to report (1)']);
+    const nothingToMatch = dataManagerFile([sale({ email: '', phone: null, click_ids: {}, touches: [] }), sale({ email: '', phone: null, click_ids: {}, touches: [] })], { now });
+    expect(leftOutReasons(nothingToMatch, 'data-manager')).toEqual(['no click id, email or phone (2)']);
+    // A reason that does not apply is not mentioned, and a file that holds every sale has none.
+    expect(leftOutReasons(googleAdsFile([sale({ touches: [{ gclid: GCLID, at: '2026-08-01T00:00:00.000Z' }] })], { now }), 'google-ads')).toEqual(['ad click over 90 days old (1)']);
+    expect(leftOutReasons(googleAdsFile([sale()], { now }), 'google-ads')).toEqual([]);
+    expect(leftOutReasons(dataManagerFile([], { now }), 'data-manager')).toEqual([]);
+    // The count on the button is of the first two reasons, the ones that mean something was wrong with a click.
+    const file = googleAdsFile(sales, { now });
+    expect(leftOutCount(file)).toBe(file.leftOut.badClickId + file.leftOut.clickTooOld);
+    // The sample screen's two buttons.
+    const sample = sampleSold(now);
+    expect(leftOutReasons(googleAdsFile(sample, { now }), 'google-ads')).toEqual(['broken click id (1)', 'no Google click id (1)']);
+    expect(leftOutReasons(dataManagerFile(sample, { now }), 'data-manager')).toEqual(['broken click id (1)']);
   });
 
   test('the conversion name comes from the setting, and can never break the file', () => {
@@ -1216,13 +1431,16 @@ test.describe('the bookings in the database', () => {
     return Number(rows[0].id);
   }
 
-  async function addOrder(o: { number: string; email: string | null; paidAt: string; subtotal: number; discount?: number }): Promise<void> {
+  /** A paid online order. Shipping is $99 and tax $10 unless given, and the total is what they add up to. */
+  async function addOrder(o: { number: string; email: string | null; paidAt: string; subtotal: number; discount?: number; shipping?: number; tax?: number }): Promise<void> {
     const discount = o.discount ?? 0;
+    const shipping = o.shipping ?? 9900;
+    const tax = o.tax ?? 1000;
     await db.q`
       insert into web_orders (stripe_session_id, order_number, paid_at, fulfillment, email, currency,
                               subtotal_cents, discount_cents, shipping_cents, tax_cents, total_cents)
       values (${`cs_${o.number}`}, ${o.number}, ${o.paidAt}, 'ship', ${o.email}, 'USD',
-              ${o.subtotal}, ${discount}, 9900, 1000, ${o.subtotal - discount + 10900})
+              ${o.subtotal}, ${discount}, ${shipping}, ${tax}, ${o.subtotal - discount + shipping + tax})
     `;
   }
 
@@ -1525,7 +1743,7 @@ test.describe('the bookings in the database', () => {
     expect(await soldForExport(db.q, { from: '2027-01-01', to: '2027-01-31' })).toEqual([]);
   });
 
-  test('an online order that was refunded in full does not count as bought online', async () => {
+  test('an online order that was refunded in full does not count as bought online, and a part refund takes off only the goods\' share', async () => {
     const id = await addBooking({ name: 'Rae Refund', email: 'rae@example.com', date: '2026-10-05', slot: '09:00', created: '2026-10-01T12:00:00Z' });
     // Goods $900 (total $1,009 with shipping and tax), then goods $500 (total $609).
     await addOrder({ number: 'BB-BACK', email: 'rae@example.com', paidAt: '2026-10-02T12:00:00Z', subtotal: 100000, discount: 10000 });
@@ -1541,12 +1759,17 @@ test.describe('the bookings in the database', () => {
     await refund('re_failed', 'BB-BACK', 90000, 'failed');
     await refund('re_canceled', 'BB-BACK', 90000, 'canceled');
     expect(await linked()).toMatchObject({ order_number: 'BB-BACK', goods_cents: 90000 });
-    // Part of the money back: still bought online, for what was kept.
+    // Part of the money back: still bought online, for what was kept. $300 of
+    // the $1,009 paid went back, so the same share of the $900 of goods did:
+    // $267.59. The rest of the $300 was tax and shipping, never counted as sales.
     await refund('re_part', 'BB-BACK', 30000, 'succeeded');
-    expect(await linked()).toEqual({ order_number: 'BB-BACK', paid_at: new Date('2026-10-02T12:00:00Z'), goods_cents: 60000 });
-    // The rest back as well, one refund still on its way: not a purchase any more. The next order takes its place.
-    await refund('re_more', 'BB-BACK', 50000, 'succeeded');
-    await refund('re_rest', 'BB-BACK', 20900, 'pending');
+    expect(await linked()).toEqual({ order_number: 'BB-BACK', paid_at: new Date('2026-10-02T12:00:00Z'), goods_cents: 63241 });
+    // More back than the goods cost, though not all that was paid ($1,000 of
+    // $1,009): still an online purchase, and a little of the goods is still kept.
+    await refund('re_more', 'BB-BACK', 70000, 'succeeded');
+    expect(await linked()).toEqual({ order_number: 'BB-BACK', paid_at: new Date('2026-10-02T12:00:00Z'), goods_cents: 803 });
+    // The rest back as well, that refund still on its way: not a purchase any more. The next order takes its place.
+    await refund('re_rest', 'BB-BACK', 900, 'pending');
     expect(await linked()).toEqual({ order_number: 'BB-KEPT', paid_at: new Date('2026-10-03T12:00:00Z'), goods_cents: 50000 });
     // That one refunded in full too: nothing was bought online, and the list says the same.
     await refund('re_all', 'BB-KEPT', 60900, 'succeeded');
@@ -1554,6 +1777,98 @@ test.describe('the bookings in the database', () => {
     expect((await listBookings(db.q, { limit: 50, offset: 0 })).find((r) => r.id === id)).toMatchObject({ name: 'Rae Refund', linked_order: null });
     // Somebody else's order is untouched by all this.
     expect((await linkedOrders(db.q, [ana])).get(ana)).toMatchObject({ order_number: 'BB-AFTER', goods_cents: 139900 });
+  });
+
+  test('the bookings screen and the overview keep the same goods after a refund, for the same order', async () => {
+    // Each guest books, then orders online, then gets some money back.
+    const cases = [
+      // Goods $1,000 and tax $80, half of it all refunded: half the goods are kept.
+      { name: 'Half Back', subtotal: 100000, shipping: 0, tax: 8000, refunded: 54000, kept: 50000 },
+      // Goods $100, shipping $50, tax $10, and $105 back. That is more than the
+      // goods cost, yet not everything: $34.37 of goods is kept, and the order
+      // still counts as bought online.
+      { name: 'Most Back', subtotal: 10000, shipping: 5000, tax: 1000, refunded: 10500, kept: 3437 },
+      // To the cent short of everything: still an order, with next to nothing kept.
+      { name: 'All But A Cent', subtotal: 10000, shipping: 5000, tax: 1000, refunded: 15999, kept: 1 },
+      // Nothing back.
+      { name: 'None Back', subtotal: 10000, shipping: 5000, tax: 1000, refunded: 0, kept: 10000 },
+    ];
+    for (const [i, c] of cases.entries()) {
+      const email = `${c.name.toLowerCase().replace(/\W+/g, '.')}@example.com`;
+      const id = await addBooking({ name: c.name, email, date: addDays('2026-08-01', i), slot: '09:00', created: '2026-07-20T12:00:00Z' });
+      const number = `BB-SHARE-${i}`;
+      await addOrder({ number, email, paidAt: '2026-07-25T12:00:00Z', subtotal: c.subtotal, shipping: c.shipping, tax: c.tax });
+      if (c.refunded) {
+        await db.q`
+          insert into web_order_refunds (stripe_refund_id, stripe_session_id, amount_cents, status, refunded_at)
+          values (${`re_share_${i}`}, ${`cs_${number}`}, ${c.refunded}, 'succeeded', '2026-07-28T12:00:00Z')
+        `;
+      }
+      const order = (await linkedOrders(db.q, [id])).get(id);
+      // The order is there: it is what starts the "Paid" control on "On the website".
+      expect(order, c.name).toMatchObject({ order_number: number, goods_cents: c.kept });
+      // The overview's own rule, given the same order, says the same amount.
+      const total = c.subtotal + c.shipping + c.tax;
+      expect(onlineSaleCents({ subtotal_cents: c.subtotal, discount_cents: 0, refunded_cents: c.refunded, total_cents: total }), c.name).toBe(order!.goods_cents);
+      expect((await listBookings(db.q, { limit: 100, offset: 0 })).find((r) => r.id === id)?.linked_order, c.name).toEqual(order);
+    }
+
+    // Refunded in full, to the cent: passed over, and only then.
+    const email = 'all.back@example.com';
+    const id = await addBooking({ name: 'All Back', email, date: '2026-08-20', slot: '09:00', created: '2026-07-20T12:00:00Z' });
+    await addOrder({ number: 'BB-SHARE-ALL', email, paidAt: '2026-07-25T12:00:00Z', subtotal: 10000, shipping: 5000, tax: 1000 });
+    await db.q`
+      insert into web_order_refunds (stripe_refund_id, stripe_session_id, amount_cents, status, refunded_at)
+      values ('re_share_all', 'cs_BB-SHARE-ALL', 16000, 'succeeded', '2026-07-28T12:00:00Z')
+    `;
+    expect((await linkedOrders(db.q, [id])).get(id)).toBeUndefined();
+    // An order a promo code made free was never paid for, so it cannot be "refunded in full": it stays an order.
+    const free = await addBooking({ name: 'Free Order', email: 'free@example.com', date: '2026-08-21', slot: '09:00', created: '2026-07-20T12:00:00Z' });
+    await addOrder({ number: 'BB-SHARE-FREE', email: 'free@example.com', paidAt: '2026-07-25T12:00:00Z', subtotal: 10000, discount: 10000, shipping: 0, tax: 0 });
+    expect((await linkedOrders(db.q, [free])).get(free)).toMatchObject({ order_number: 'BB-SHARE-FREE', goods_cents: 0 });
+  });
+
+  test('an erased person\'s booking does not come back on "Needs an outcome"', async () => {
+    const waiting = { waiting: true, today: '2026-12-31' };
+    const names = async () => (await listBookings(db.q, { limit: 200, offset: 0, ...waiting })).map((r) => r.name);
+    const before = await names();
+    const countBefore = await countBookings(db.q, waiting);
+    expect(countBefore).toBe(before.length);
+
+    // Three guests came on the 28th. Staff recorded each visit.
+    const erased = await addBooking({ name: 'Erin Erased', email: 'Erin@Example.com', date: '2026-12-28', slot: '10:00', created: '2026-12-20T15:00:00Z' });
+    const optedOut = await addBooking({ name: 'Otto Optout', email: 'otto@example.com', date: '2026-12-28', slot: '11:00', created: '2026-12-20T15:00:00Z' });
+    const plainGuest = await addBooking({ name: 'Paula Plain', email: 'paula@example.com', date: '2026-12-28', slot: '12:00', created: '2026-12-20T15:00:00Z' });
+    await insertContext(db.q, contextFor(erased, { channel_group: 'Paid Search', channel: 'Google ad', click_ids: { gclid: 'g-click-erin' } }));
+    // Otto opted out by himself: no ids, but the page and the channel are on his record.
+    await insertContext(db.q, contextFor(optedOut, { opted_out: true, event_id: null, ga_client_id: null, fbp: null }));
+    for (const id of [erased, optedOut, plainGuest]) await setOutcome(db.q, { reservationId: id, outcome: 'showed', ...plain });
+    expect(await names()).toEqual(before);
+
+    // Erin asks to be forgotten. The script takes her saved origin and what
+    // staff recorded, and leaves its marker.
+    const found = await findPerson(db.q, 'erin@example.com');
+    expect(found.bookingRefs).toEqual([String(erased)]);
+    expect(await eraseTracking(db.q, found)).toMatchObject({ contexts: 1, outcomes: 1, markers: 1 });
+    // The other two lose their outcome some other way (say it was recorded on the wrong guest).
+    await db.q`delete from booking_outcomes where reservation_id = any(${[optedOut, plainGuest]}::bigint[])`;
+
+    // Those two need an outcome again. Erin does not: nobody is asked to
+    // write down a second time what she asked us to forget.
+    expect(await names()).toEqual(['Paula Plain', 'Otto Optout', ...before]);
+    expect(await countBookings(db.q, waiting)).toBe(countBefore + 2);
+    // The page links are counted from the very rows the list shows.
+    expect((await listBookings(db.q, { limit: 200, offset: 0, ...waiting })).length).toBe(await countBookings(db.q, waiting));
+
+    // On the full list she is still there, like any booking, with nothing said of where she came from.
+    const all = await listBookings(db.q, { limit: 200, offset: 0 });
+    expect(all.find((r) => r.id === erased)).toMatchObject({
+      name: 'Erin Erased', has_context: true, opted_out: true, channel_group: null, channel: null, utm_campaign: null, page: null, touches: [], outcome: null,
+    });
+    expect(await countBookings(db.q)).toBe(all.length);
+    // If staff record an outcome for her after all, it is saved like any other.
+    await setOutcome(db.q, { reservationId: erased, outcome: 'no_show', ...plain });
+    expect((await listBookings(db.q, { limit: 200, offset: 0 })).find((r) => r.id === erased)).toMatchObject({ outcome: 'no_show' });
   });
 });
 
@@ -1571,6 +1886,75 @@ test('before the first online order there is no orders table, and the list still
     // Any other failure is still a failure: a missing bookings table is not "no bookings".
     await db.exec('drop table booking_outcomes;');
     await expect(listBookings(db.q, { limit: 50, offset: 0 })).rejects.toMatchObject({ code: '42P01' });
+  } finally {
+    await db.close();
+  }
+});
+
+test('every place that asks "was this person erased?" answers the same, row for row', async () => {
+  // Its own database: one booking per kind of saved record, and nothing else.
+  const db = await makeTestDb();
+  try {
+    // The marker as the script leaves it, then rows that differ from it in one
+    // place each, then a booking with no saved record at all.
+    const EMPTY: TrackingContextInput = {
+      ...contextFor(0),
+      event_id: null,
+      opted_out: true,
+      ga_client_id: null,
+      fbp: null,
+      channel_group: null,
+      page: null,
+      device: null,
+      region: null,
+    };
+    const kinds = ['the marker', ...NOT_ERASE_MARKERS.map((over) => JSON.stringify(over)), 'no saved record'];
+    const ids: number[] = [];
+    for (const [i] of kinds.entries()) {
+      const rows = await db.q<{ id: string }>`
+        insert into reservations (name, email, preferred_date, time_slot, source, location, created_at)
+        values (${`Guest ${i}`}, 'rows@example.com', '2026-12-01', ${`${String(9 + Math.floor(i / 2)).padStart(2, '0')}:${i % 2 ? '30' : '00'}`},
+                'reserve-elmhurst', 'elmhurst', '2026-11-20T15:00:00Z')
+        returning id
+      `;
+      ids.push(Number(rows[0].id));
+    }
+    const marker = ids[0];
+    const noRecord = ids.at(-1)!;
+    await db.q`insert into tracking_context (kind, ref, opted_out) values ('booking', ${String(marker)}, true)`;
+    for (const [i, over] of NOT_ERASE_MARKERS.entries()) await insertContext(db.q, { ...EMPTY, ref: String(ids[i + 1]), ...over });
+    const others = ids.slice(1);
+
+    // 1. The rule a report is planned by, on the row as the site reads it.
+    for (const [i, id] of ids.entries()) {
+      const row = await selectContext(db.q, 'booking', String(id));
+      expect(row ? isEraseMarker(row) : false, kinds[i]).toBe(id === marker);
+    }
+    // And the row the test above takes for the marker is what the database really holds for one.
+    expect(await selectContext(db.q, 'booking', String(marker))).toMatchObject(ERASE_MARKER);
+
+    // 2. The script: every other row is tracking to remove, and the marker is neither listed nor missing.
+    const found = await findPerson(db.q, 'rows@example.com');
+    expect(found.contexts.map((c: { ref: string }) => Number(c.ref)).sort((a: number, b: number) => a - b)).toEqual(others.slice(0, -1));
+    expect(found.unmarked).toEqual([String(noRecord)]);
+
+    // 3. "Needs an outcome", the list and its count: every visit has happened
+    // and none has an outcome, and only the erased person's is left off.
+    const waiting = { waiting: true, today: '2026-12-31' };
+    const listed = await listBookings(db.q, { limit: 100, offset: 0, ...waiting });
+    expect(listed.map((r) => r.id).sort((a, b) => a - b)).toEqual(others);
+    expect(await countBookings(db.q, waiting)).toBe(others.length);
+    // The full list and its count hold all of them.
+    expect(await countBookings(db.q)).toBe(ids.length);
+    expect(await listBookings(db.q, { limit: 100, offset: 0 })).toHaveLength(ids.length);
+
+    // 4. The nightly job's list of reports with no line: a "showed" is
+    // recorded for every one, nothing is ever run, and again only the erased
+    // person's booking is left off.
+    for (const id of ids) await setOutcome(db.q, { reservationId: id, outcome: 'showed', saleCents: null, soldOn: null, paidVia: null, webOrderNumber: null });
+    const unsent = await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, unloggedDays: RETRY_UNLOGGED_DAYS, limit: 100 });
+    expect(unsent.map((r) => r.reservation_id).sort((a, b) => a - b)).toEqual(others);
+    expect(new Set(unsent.map((r) => `${r.platform} ${r.event} x${r.attempts}`))).toEqual(new Set(['ga4 qualify_lead x0']));
   } finally {
     await db.close();
   }
@@ -2045,6 +2429,55 @@ test.describe('one report to Google and Meta, start to finish', () => {
     }
   });
 
+  test('an outcome recorded for a person who was erased sends nothing and writes nothing about them', async () => {
+    // Every booking of this group is made under one address. This guest gets
+    // her own, so the erase script finds her and nobody else.
+    const EMAIL = 'erin.erased@example.com';
+    const id = await booked();
+    await db.q`update reservations set email = ${EMAIL} where id = ${id}`;
+    await sale(id);
+    const { sent, run } = platforms();
+    expect((await run(id)).result).toEqual({ sends: ONCE, reported: true });
+    expect(await ledger(id)).toHaveLength(3);
+
+    // She asks to be forgotten: her lines leave the log of sends, and the booking is left with the script's marker.
+    const found = await findPerson(db.q, EMAIL);
+    expect([found.bookingRefs, found.sends.length, found.outcomes.length]).toEqual([[String(id)], 3, 1]);
+    await eraseTracking(db.q, found);
+    expect(await ledger(id)).toEqual([]);
+    expect(isEraseMarker((await selectContext(db.q, 'booking', String(id)))!)).toBe(true);
+    sent.length = 0;
+
+    // Later, staff record the sale again (or any other outcome), more than once.
+    for (const press of [() => sale(id), () => sale(id, 189900), () => visit(id, 'showed')]) {
+      await press();
+      const pressed = await run(id);
+      expect(pressed.result).toEqual({ stopped: 'opted_out', sends: {}, reported: false });
+      expect(pressed.errors).toEqual([]);
+    }
+    // Nothing went to Google or Meta, and the log of sends still holds no line about her.
+    expect(sent).toEqual([]);
+    expect(await ledger(id)).toEqual([]);
+    const lines = await db.q<{ n: number }>`select count(*)::int as n from tracking_sends where ref in (${String(id)}, ${`sale-${id}`})`;
+    expect(lines[0].n).toBe(0);
+    // So a second run of the script finds no line of hers to remove, as it promises.
+    const again = await findPerson(db.q, EMAIL);
+    expect([again.sends, again.contexts, again.unmarked]).toEqual([[], [], []]);
+    // The nightly job does not pick her booking up either, though its reports have no line.
+    const listed = await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, unloggedDays: RETRY_UNLOGGED_DAYS, limit: SWEEP_READ_LIMIT });
+    expect(listed.filter((r) => r.reservation_id === id)).toEqual([]);
+
+    // A visitor who opted out by themselves is not such a marker: theirs is still written down as skipped.
+    const optedOut = await booked({ opted_out: true, event_id: null, ga_client_id: null, fbp: null });
+    await sale(optedOut);
+    expect((await run(optedOut)).result).toEqual({ stopped: 'opted_out', sends: {}, reported: false });
+    expect(await ledger(optedOut)).toEqual([
+      'ga4 close_convert_lead skipped opted_out x1',
+      'ga4 qualify_lead skipped opted_out x1',
+      'meta store_purchase skipped opted_out x1',
+    ]);
+  });
+
   test('with the switch off nothing is even read, and when something cannot be read nothing is sent on a guess', async () => {
     const id = await booked();
     await sale(id);
@@ -2111,9 +2544,14 @@ test.describe('one report to Google and Meta, start to finish', () => {
   let closed = 0;
   let changedSince = 0;
 
+  /** The reports the nightly job would look at: refused by a platform, or with no line in the log of sends. */
+  const notArrived = (over: Partial<Parameters<typeof failedReports>[1]> = {}) =>
+    failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, unloggedDays: RETRY_UNLOGGED_DAYS, limit: 50, ...over });
+
   test('the refused reports are read from the log of sends: the three outcome reports only, inside the reporting window', async () => {
-    // The tests above left lines of their own.
+    // The tests above left lines of their own, and outcomes whose reports this test is not about.
     await db.q`delete from tracking_sends`;
+    await db.q`delete from booking_outcomes`;
     const p = platforms();
 
     // Meta's password has run out: it refuses the sale, Google takes it.
@@ -2158,7 +2596,7 @@ test.describe('one report to Google and Meta, start to finish', () => {
              ('meta', 'store_purchase', '999999', 'failed'), ('ga4', 'qualify_lead', 'sale-1', 'failed')
     `;
 
-    const rows = await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, limit: 50 });
+    const rows = await notArrived();
     const line = (r: FailedReport) => `${r.reservation_id} ${r.platform} ${r.event} x${r.attempts} ${r.outcome} ${String(r.paid_via)}`;
     // Tried once before tried twice, and among those the one that has waited longest first.
     expect(rows.map(line)).toEqual([
@@ -2177,9 +2615,12 @@ test.describe('one report to Google and Meta, start to finish', () => {
     expect(Date.now() - rows[1].outcome_at.getTime()).toBeGreaterThan((REPORT_WINDOW_DAYS - 2) * DAY_MS);
 
     // The window and the number of rows are the caller's to set.
-    expect((await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS + 5, limit: 50 })).map((r) => r.reservation_id)).toContain(closed);
-    expect((await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, limit: 2 })).map((r) => r.reservation_id)).toEqual([refusedSale, nearlyClosed]);
-    expect(await failedReports(db.q, { windowDays: 0, limit: 50 })).toEqual([]);
+    expect((await notArrived({ windowDays: REPORT_WINDOW_DAYS + 5 })).map((r) => r.reservation_id)).toContain(closed);
+    expect((await notArrived({ limit: 2 })).map((r) => r.reservation_id)).toEqual([refusedSale, nearlyClosed]);
+    expect(await notArrived({ windowDays: 0 })).toEqual([]);
+    // A platform that is left out of the question is left out of the answer.
+    expect((await notArrived({ platforms: ['ga4'] })).map(line)).toEqual([`${refusedVisit} ga4 qualify_lead x2 showed null`]);
+    expect(await notArrived({ platforms: [] })).toEqual([]);
   });
 
   test('the nightly job sends a refused sale again without anyone pressing, and only what was refused', async () => {
@@ -2399,7 +2840,7 @@ test.describe('one report to Google and Meta, start to finish', () => {
       production: true,
       gaReady: true,
       metaReady: true,
-      failed: await failedReports(db.q, { windowDays: REPORT_WINDOW_DAYS, limit: SWEEP_READ_LIMIT }),
+      failed: await notArrived({ limit: SWEEP_READ_LIMIT }),
       now: new Date(),
     });
     expect(listed).toHaveLength(24);
@@ -2420,6 +2861,196 @@ test.describe('one report to Google and Meta, start to finish', () => {
     p.sent.length = 0;
     expect((await sweep(p)).result).toEqual({ found: 23, tried: 0, delivered: 0, errors: 0, nothingToSend: 23, leftForLater: 0 });
     expect(p.sent).toEqual([]);
+  });
+
+  test('a report that never left a line in the log of sends is found by the nightly job too, for three days', async () => {
+    await db.q`delete from tracking_sends`;
+    await db.q`delete from booking_outcomes`;
+    const p = platforms();
+    const FAILED = { 'ga4 qualify_lead': 'failed', 'ga4 close_convert_lead': 'failed', 'meta store_purchase': 'failed' };
+    /** As if the outcome had last been saved this many days ago. */
+    const savedDaysAgo = (id: number, days: number) =>
+      db.q`update booking_outcomes set outcome_at = now() - make_interval(days => ${days}::int), updated_at = now() - make_interval(days => ${days}::int) where reservation_id = ${id}`;
+
+    // Three ways a report ends without a line. The log of sends could not be
+    // reached when the button was pressed:
+    const noLog = await booked();
+    await sale(noLog);
+    expect((await p.run(noLog, { sendOnce: (key, send) => sendOnceWith(down, key, send) })).result).toEqual({ sends: FAILED, reported: false });
+    // The visitor's record could not be read:
+    const noRecord = await booked();
+    await sale(noRecord);
+    expect((await p.run(noRecord, { context: () => Promise.reject(new Error('fetch failed')) })).result.stopped).toBe('context_unreadable');
+    // The run never began (the function ended first). Two days have passed since.
+    const neverRan = await booked();
+    await visit(neverRan, 'showed');
+    await savedDaysAgo(neverRan, 2);
+    // A sale paid on the website, never run either: only its "showed" is wanted.
+    const website = await booked();
+    await sale(website, 139900, 'website');
+
+    // And outcomes that have no line and must not be picked up.
+    // Saved four days ago, as every outcome is that was recorded while the owner's switch was off:
+    const longAgo = await booked();
+    await sale(longAgo);
+    await savedDaysAgo(longAgo, RETRY_UNLOGGED_DAYS + 1);
+    // Nothing to report: a no-show.
+    const noShow = await booked();
+    await visit(noShow, 'no_show');
+    // A person who was erased on request, with an outcome recorded since.
+    const erased = await booked();
+    await db.q`update reservations set email = ${'forgotten@example.com'} where id = ${erased}`;
+    await eraseTracking(db.q, await findPerson(db.q, 'forgotten@example.com'));
+    await sale(erased);
+    // And outcomes with lines that are not "failed": a visitor who opted out
+    // (written down as skipped), and a sale that went through whole.
+    const optedOut = await booked({ opted_out: true });
+    await sale(optedOut);
+    await p.run(optedOut);
+    expect(await ledger(optedOut)).toHaveLength(3);
+    const whole = await booked();
+    await sale(whole);
+    await p.run(whole);
+    p.sent.length = 0;
+    for (const id of [noLog, noRecord, neverRan, website, longAgo, noShow, erased]) expect(await ledger(id), String(id)).toEqual([]);
+
+    // The list: each report the outcome calls for, never tried (x0), the one saved longest ago first.
+    const line = (r: FailedReport) => `${r.reservation_id} ${r.platform} ${r.event} x${r.attempts} ${r.outcome} ${String(r.paid_via)}`;
+    const rows = await notArrived();
+    expect(rows.map(line)).toEqual([
+      `${neverRan} ga4 qualify_lead x0 showed null`,
+      `${noLog} ga4 close_convert_lead x0 sold showroom`,
+      `${noLog} ga4 qualify_lead x0 sold showroom`,
+      `${noLog} meta store_purchase x0 sold showroom`,
+      `${noRecord} ga4 close_convert_lead x0 sold showroom`,
+      `${noRecord} ga4 qualify_lead x0 sold showroom`,
+      `${noRecord} meta store_purchase x0 sold showroom`,
+      `${website} ga4 qualify_lead x0 sold website`,
+    ]);
+    for (const r of rows) {
+      expect(typeof r.attempts).toBe('number');
+      expect(r.failed_at).toBeInstanceOf(Date);
+    }
+    // "When it was last tried" is, for these, when the outcome was saved.
+    expect(Date.now() - rows[0].failed_at.getTime()).toBeGreaterThan(2 * DAY_MS - 60_000);
+    // The three days are the caller's to set, and a platform with no password is not asked about.
+    expect((await notArrived({ unloggedDays: RETRY_UNLOGGED_DAYS + 2 })).map((r) => r.reservation_id)).toContain(longAgo);
+    expect((await notArrived({ unloggedDays: 1 })).map((r) => r.reservation_id)).not.toContain(neverRan);
+    expect(await notArrived({ unloggedDays: 0 })).toEqual([]);
+    expect((await notArrived({ platforms: ['ga4'] })).some((r) => r.platform === 'meta')).toBe(false);
+    expect(RETRY_UNLOGGED_DAYS).toBe(3);
+
+    // The night: all four bookings are run, and every report they were owed arrives.
+    const night = await sweep(p);
+    expect(night.result).toEqual({ found: 4, tried: 4, delivered: 4, errors: 0, nothingToSend: 0, leftForLater: 0 });
+    expect(night.errors).toEqual([]);
+    expect([...p.sent].sort()).toEqual([
+      'google close_convert_lead 2149',
+      'google close_convert_lead 2149',
+      'google qualify_lead',
+      'google qualify_lead',
+      'google qualify_lead',
+      'google qualify_lead',
+      'meta Purchase 2149',
+      'meta Purchase 2149',
+    ]);
+    for (const id of [noLog, noRecord]) {
+      expect(await ledger(id)).toEqual(['ga4 close_convert_lead ok x1', 'ga4 qualify_lead ok x1', 'meta store_purchase ok x1']);
+      expect(await saved(id)).toMatchObject({ reported_cents: 214900 });
+    }
+    expect(await ledger(neverRan)).toEqual(['ga4 qualify_lead ok x1']);
+    expect(await ledger(website)).toEqual(['ga4 qualify_lead ok x1']);
+    // The others were not touched: nothing sent, nothing written.
+    for (const id of [longAgo, noShow, erased]) expect(await ledger(id), String(id)).toEqual([]);
+
+    // The next night has nothing to do.
+    p.sent.length = 0;
+    expect((await sweep(p)).result).toEqual(NOTHING_FOUND);
+    expect(p.sent).toEqual([]);
+
+    // A report that is still without a line after a night (the log was down
+    // again) is found again the night after, until its three days are up.
+    const stillDown = await booked();
+    await sale(stillDown);
+    const blind: ReportTools['sendOnce'] = (key, send) => sendOnceWith(down, key, send);
+    const dark = await sweep(p, { report: (id) => reportSteps({ ...p.tools, sendOnce: blind }, id) });
+    expect(dark.result).toEqual({ found: 1, tried: 1, delivered: 0, errors: 0, nothingToSend: 0, leftForLater: 0 });
+    expect(await ledger(stillDown)).toEqual([]);
+    expect((await sweep(p)).result).toEqual({ found: 1, tried: 1, delivered: 1, errors: 0, nothingToSend: 0, leftForLater: 0 });
+    expect(await ledger(stillDown)).toHaveLength(3);
+  });
+
+  test('an erase that stops part way, wherever it stops, never has the nightly job report the person a second time', async () => {
+    await db.q`delete from tracking_sends`;
+    await db.q`delete from booking_outcomes`;
+    const p = platforms();
+
+    // The script's two steps, on a connection that drops at the given
+    // statement (the first is 1). Returns that statement, or null when the
+    // script got to its end before it.
+    const eraseUntil = async (email: string, dropsAt: number): Promise<string | null> => {
+      let asked = 0;
+      let droppedAt: string | null = null;
+      const q: Q = <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+        asked += 1;
+        if (asked < dropsAt) return db.q<T>(strings, ...values);
+        droppedAt ??= strings.join('?').replace(/\s+/g, ' ').trim();
+        return Promise.reject(new Error('connection lost'));
+      };
+      const found = await findPerson(db.q, email);
+      try {
+        await eraseTracking(q, found);
+        await eraseOrigins(q, found);
+      } catch (err) {
+        expect(String(err)).toContain('connection lost');
+      }
+      return droppedAt;
+    };
+
+    // One person per place the script can stop at, each with a visit, a
+    // showroom sale and a sale paid on the website, all reported today. The
+    // notes hold a click id and a "came from" line, so no statement is idle.
+    const stops: string[] = [];
+    for (let dropsAt = 1; ; dropsAt++) {
+      const email = `stop-${dropsAt}@example.com`;
+      const ids = [await booked(), await booked(), await booked()];
+      await db.q`
+        update reservations
+           set email = ${email}, notes = ${'firm please [gclid: Cj0OLDNOTE] [came from: Google ad]'}
+         where id = any(${ids}::bigint[])
+      `;
+      await visit(ids[0], 'showed');
+      await sale(ids[1]);
+      await sale(ids[2], 139900, 'website');
+      for (const id of ids) await p.run(id);
+      expect([...p.sent].sort()).toEqual([ALL_THREE[0], ALL_THREE[1], ALL_THREE[1], ALL_THREE[1], ALL_THREE[2]]);
+      p.sent.length = 0;
+
+      const droppedAt = await eraseUntil(email, dropsAt);
+      const lines = await Promise.all(ids.map(ledger));
+
+      // The night comes before anybody runs the script again. Google and Meta
+      // hear nothing, and no line about the person is written.
+      const night = (await sweep(p)).result;
+      expect(p.sent, `stopped at: ${droppedAt}`).toEqual([]);
+      expect(night, `stopped at: ${droppedAt}`).toEqual(NOTHING_FOUND);
+      expect(await Promise.all(ids.map(ledger))).toEqual(lines);
+
+      // The next run finds what is left, the lines of the visits included, and finishes.
+      expect(await eraseUntil(email, Infinity)).toBeNull();
+      expect(await Promise.all(ids.map(ledger))).toEqual([[], [], []]);
+      const left = await findPerson(db.q, email);
+      expect([left.contexts, left.outcomes, left.sends, left.noteRefs, left.cameFromRefs, left.unmarked]).toEqual([[], [], [], [], [], []]);
+      expect((await sweep(p)).result).toEqual(NOTHING_FOUND);
+      expect(p.sent).toEqual([]);
+
+      if (droppedAt === null) break;
+      stops.push(droppedAt);
+    }
+    // It did stop at each table the script changes for a booking.
+    for (const change of ['delete from tracking_sends', 'delete from booking_outcomes', 'update reservations', 'delete from tracking_context', 'insert into tracking_context']) {
+      expect(stops.some((s) => s.includes(change)), change).toBe(true);
+    }
   });
 
   // ── The whole night ───────────────────────────────────────────────────────
@@ -2452,7 +3083,7 @@ test.describe('one report to Google and Meta, start to finish', () => {
     return { log, run: () => quietly(() => dailyJobSteps(tools)) };
   }
   const CLEAN_UP = /^sql (with done as \( update tracking_context|with gone as \( delete from tracking_sends|with gone as \(delete from rate_limits|with done as \( update reservations)/;
-  const RETRY_READ = 'join booking_outcomes o on o.reservation_id::text = s.ref';
+  const RETRY_READ = 'left join tracking_sends s on s.platform = w.platform and s.event = w.event and s.ref = o.reservation_id::text';
   const CLEAN = { contextIdsCleared: 0, sendsDeleted: 0, rateLimitsDeleted: 0, notesCleaned: 0 };
 
   let stillRefused = 0;
@@ -2784,6 +3415,11 @@ test.describe('the bookings screen', () => {
     const dataManager = page.getByRole('link', { name: /Data Manager file/ });
     await expect(dataManager).toHaveAttribute('href', `${FILES}?format=data-manager&days=90&demo=1`);
     await expect(dataManager).toContainText('2 sales, 1 left out');
+    // Each button says, in its title, why sales are not in its file: the one
+    // "left out" has a click id that is not one, and the Google Ads file also
+    // lacks the sale that did not start with a Google ad.
+    await expect(ads).toHaveAttribute('title', 'Not in the file: broken click id (1), no Google click id (1)');
+    await expect(dataManager).toHaveAttribute('title', 'Not in the file: broken click id (1)');
   });
 
   test('the path of a booking opens to list each arrival with its date', async ({ page }) => {
@@ -2974,6 +3610,8 @@ test.describe('downloading the files', () => {
   test.skip(!ADMIN.username || !ADMIN.password, 'this server has no admin password (PW_NO_ADMIN)');
 
   const STAMP = String.raw`\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}`;
+  // The Data Manager file names no time zone, so each of its times carries the showroom's distance from UTC.
+  const OFFSET_STAMP = String.raw`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}-0[56]:00`;
 
   test('the Google Ads file comes as a CSV download that is never cached', async ({ request }) => {
     const res = await request.get(`${LOCAL}${FILES}?format=google-ads&days=30&demo=1`, { maxRedirects: 0 });
@@ -2995,8 +3633,15 @@ test.describe('downloading the files', () => {
     const body = await res.text();
     const lines = body.split('\r\n');
     expect(lines[0]).toBe(DATA_MANAGER_HEADERS.join(','));
-    expect(lines[1]).toMatch(new RegExp(`^Showroom sale,${STAMP},3200\\.00,USD,sale-404,,,,[0-9a-f]{64},[0-9a-f]{64}$`));
-    expect(lines[2]).toMatch(new RegExp(`^Showroom sale,${STAMP},2149\\.00,USD,sale-409,SAMPLE-gclid-1,,,[0-9a-f]{64},[0-9a-f]{64}$`));
+    expect(lines[1]).toMatch(new RegExp(`^Showroom sale,${OFFSET_STAMP},3200\\.00,USD,sale-404,,,,[0-9a-f]{64},[0-9a-f]{64}$`));
+    expect(lines[2]).toMatch(new RegExp(`^Showroom sale,${OFFSET_STAMP},2149\\.00,USD,sale-409,SAMPLE-gclid-1,,,[0-9a-f]{64},[0-9a-f]{64}$`));
+    // Read with no knowledge of Chicago, the first sale happened at 5:30 PM
+    // there, seven days before the file was made (eight, if midnight fell
+    // between the download and this line).
+    const soldAt = new Date(lines[1].split(',')[1]);
+    expect(chicagoStamp(soldAt)).toMatch(/ 17:30:00$/);
+    const today = chicagoDay(new Date());
+    expect([addDays(today, -7), addDays(today, -8)]).toContain(chicagoDay(soldAt));
     expect(lines.slice(3)).toEqual(['']);
     for (const typed of ['@', 'example.com', '6305550', '=SUM']) expect(body, typed).not.toContain(typed);
   });

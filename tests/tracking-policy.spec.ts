@@ -22,9 +22,9 @@ import {
   renderUserStartingSoonEmail,
 } from '../lib/email-templates';
 import { adsConversion, adsSendTo, parseBookingValue } from '../lib/booking-shapes';
-import { eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
 import type { TrackedOrder } from '../lib/event-shapes';
 import * as siteEvents from '../lib/events';
+import { eraseOrigins, eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
 import { ordersMarkedDoNotReport } from '../lib/order-queries';
 import { refundRef } from '../lib/order-shapes';
 import {
@@ -70,6 +70,7 @@ import {
   type SendRef,
 } from '../lib/marketing-queries';
 import { DEFAULT_CONVERSION_NAME, conversionName } from '../lib/offline-conversions';
+import { conversionRows, type OriginColumns } from '../lib/marketing-report-queries';
 import { sampleMode } from '../lib/sample-mode';
 import { SKIP_DETAILS } from '../lib/send-shapes';
 import * as shopEvents from '../lib/track';
@@ -1951,6 +1952,9 @@ test.describe('erasing one person’s tracking', () => {
 
   const eid = (n: number) => `booking-0b0c7d0e-1111-4222-8333-${String(n).padStart(12, '0')}`;
 
+  /** What the second step answers when the records say nothing (more) about where the person came from. */
+  const NO_WORDS = { cameFrom: 0, signupTags: 0, orderSources: 0, stepSources: 0 };
+
   test('finds everything under an address and removes only the tracking, only for that person', async () => {
     await clear();
 
@@ -2049,7 +2053,8 @@ test.describe('erasing one person’s tracking', () => {
     // Pat's four saved origins are gone; each of Pat's two bookings and Pat's order has its empty marker.
     expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 6, booking_outcomes: 1, tracking_sends: 12 });
 
-    // The click id is out of Pat's notes. What Pat wrote, and where the booking came from, stay.
+    // The click id is out of Pat's notes. What Pat wrote stays. The "came from"
+    // line is the second step's to take (`eraseOrigins`, tested further down).
     expect(await notesOf(first)).toBe('firm please [came from: Google ad]');
     expect(await notesOf(second)).toBeNull();
 
@@ -2289,6 +2294,195 @@ test.describe('erasing one person’s tracking', () => {
     expect(await Promise.all(nightly.map(notesOf))).toEqual(erased);
   });
 
+  test('after an erase nothing says where the person came from: not the notes, the signup, the order or its checkout step', async () => {
+    await clear();
+    await db.exec('truncate shop_events');
+    // The campaign's name has square brackets in it, and so has the keyword.
+    const CAMPAIGN = 'spring [sale] 2026';
+
+    /** The ad tags of a signup, the source of an order and the source of a shopping step, as the tables hold them. */
+    const signupTags = async (id: string) =>
+      (await db.q<Record<string, unknown>>`select email, source, utm_source, utm_medium, utm_campaign from subscribes where id::text = ${id}`)[0];
+    const orderSource = async (number: string) =>
+      (
+        await db.q<Record<string, unknown>>`
+          select total_cents, channel, utm_source, utm_medium, utm_campaign, utm_content, came_from from web_orders where order_number = ${number}
+        `
+      )[0];
+    const stepSource = async (id: string) =>
+      (
+        await db.q<Record<string, unknown>>`
+          select event, value_cents, order_number, channel, utm_source, utm_medium, utm_campaign, utm_content, utm_term, referrer, landing
+            from shop_events where event_id = ${id}
+        `
+      )[0];
+    async function tagOrder(number: string): Promise<void> {
+      await db.q`
+        update web_orders
+           set channel = ${'Google ad'}, utm_source = ${'google'}, utm_medium = ${'cpc'}, utm_campaign = ${CAMPAIGN}, utm_content = ${'video-a'},
+               came_from = ${`Google ad (campaign "${CAMPAIGN}", landed on /senior-booking, Dec 3)`}
+         where order_number = ${number}
+      `;
+    }
+    async function step(id: string, event: string, orderNumber: string | null): Promise<void> {
+      await db.q`
+        insert into shop_events (event_id, event, items, value_cents, order_number, channel, utm_source, utm_medium, utm_campaign,
+                                 utm_content, utm_term, referrer, landing)
+        values (${id}, ${event}, '[]'::jsonb, 100000, ${orderNumber}, ${'Google ad'}, ${'google'}, ${'cpc'}, ${CAMPAIGN},
+                ${'video-a'}, ${'firm [queen] mattress'}, ${'https://www.google.com/'}, ${'/senior-booking'})
+      `;
+    }
+    async function signup(email: string): Promise<string> {
+      const rows = await db.q<{ id: string }>`
+        insert into subscribes (email, source, utm_source, utm_medium, utm_campaign)
+        values (${email}, ${'sleep-guide-lp'}, ${'facebook'}, ${'paid_social'}, ${CAMPAIGN})
+        returning id::text as id
+      `;
+      return rows[0].id;
+    }
+
+    // Pat's bookings. The "came from" line as the site writes it: last, after
+    // a blank line. In notes from before this release the click id stands in
+    // front of it.
+    const cameFrom =
+      `[came from: Latest visit: Google ad (campaign "${CAMPAIGN}", keyword "firm [queen] mattress", landed on /senior-booking, Dec 3); ` +
+      'First visit: Instagram ad (campaign "a]b", Nov 30)]';
+    const written = [
+      `Prefers: mornings\n\nBad back, wants firm\n\n[gclid: Cj0OLD]\n\n${cameFrom}`,
+      // Nothing but the line: the notes become empty.
+      cameFrom,
+      // A campaign name can hold anything, a line break and the tag itself included.
+      'soft\n\n[came from: Google ad (campaign "two\nlines [came from: x] y")]',
+      // No line: left as it is, to the letter.
+      'no tag here ]',
+      null,
+    ];
+    const pats: string[] = [];
+    for (const notes of written) {
+      pats.push(await booking('pat@example.com'));
+      await note(pats.at(-1)!, notes);
+    }
+    const patsSignup = await signup('Pat@Example.com');
+    // A second signup of Pat's, on a form that sent no tags.
+    const plainSignup = (await db.q<{ id: string }>`insert into subscribes (email, source) values (${'pat@example.com'}, ${'footer-newsletter'}) returning id::text as id`)[0].id;
+    await order('pat@example.com', 'BB-261220-PAT001');
+    await tagOrder('BB-261220-PAT001');
+    // A second order, which never had a source saved.
+    await order('pat@example.com', 'BB-261220-PAT002');
+    await step('checkout-pat', 'checkout', 'BB-261220-PAT001');
+    await insertContext(db.q, contextRow({ ref: pats[0], event_id: eid(1), ga_client_id: '1.2', click_ids: { gclid: 'Cj0' } }));
+    await insertContext(db.q, contextRow({ kind: 'signup', ref: patsSignup }));
+    await insertContext(db.q, contextRow({ kind: 'checkout', ref: 'BB-261220-PAT001' }));
+
+    // Sam: the same kinds of rows, from the same campaign. All must survive.
+    const sams = await booking('sam@example.com');
+    await note(sams, `soft\n\n${cameFrom}`);
+    const samsSignup = await signup('sam@example.com');
+    await order('sam@example.com', 'BB-261221-SAM001');
+    await tagOrder('BB-261221-SAM001');
+    await step('checkout-sam', 'checkout', 'BB-261221-SAM001');
+    // A product view carries no order number: nothing says whose it was, so it is nobody's to erase.
+    await step('view-anyone', 'view', null);
+    const samBefore = [await notesOf(sams), await signupTags(samsSignup), await orderSource('BB-261221-SAM001'), await stepSource('checkout-sam'), await stepSource('view-anyone')];
+
+    // Found, and listed for the person who runs the script.
+    const found = await findPerson(db.q, 'pat@example.com');
+    expect(found.noteRefs).toEqual([pats[0]]);
+    expect(found.cameFromRefs).toEqual(pats.slice(0, 3));
+    expect(found.taggedSignups).toEqual([patsSignup]);
+    expect(found.sourcedOrders).toEqual(['cs_BB-261220-PAT001']);
+    expect(found.sourcedSteps).toEqual(['checkout-pat']);
+    // Looking changes nothing.
+    expect(await Promise.all(pats.map(notesOf))).toEqual(written);
+
+    // The script's two steps, in its order.
+    expect(await eraseTracking(db.q, found)).toMatchObject({ contexts: 3, notes: 1, markers: 5, orderMarkers: 2 });
+    expect(await eraseOrigins(db.q, found)).toEqual({ cameFrom: 3, signupTags: 1, orderSources: 1, stepSources: 1 });
+
+    // The notes: what Pat wrote, and not a word after it. No bracket of the campaign's is left behind.
+    expect(await Promise.all(pats.map(notesOf))).toEqual(['Prefers: mornings\n\nBad back, wants firm', null, 'soft', 'no tag here ]', null]);
+    // The signups, the orders and the checkout step are all still there, and say nothing of where Pat came from.
+    expect(await signupTags(patsSignup)).toEqual({ email: 'Pat@Example.com', source: 'sleep-guide-lp', utm_source: null, utm_medium: null, utm_campaign: null });
+    expect(await signupTags(plainSignup)).toEqual({ email: 'pat@example.com', source: 'footer-newsletter', utm_source: null, utm_medium: null, utm_campaign: null });
+    const noSource = { channel: null, utm_source: null, utm_medium: null, utm_campaign: null, utm_content: null };
+    expect(await orderSource('BB-261220-PAT001')).toEqual({ total_cents: 110000, ...noSource, came_from: null });
+    expect(await orderSource('BB-261220-PAT002')).toEqual({ total_cents: 110000, ...noSource, came_from: null });
+    expect(await stepSource('checkout-pat')).toEqual({
+      event: 'checkout', value_cents: 100000, order_number: 'BB-261220-PAT001', ...noSource, utm_term: null, referrer: null, landing: null,
+    });
+    expect(await counts()).toMatchObject({ reservations: 6, subscribes: 3, web_orders: 3 });
+
+    // Nowhere in the tables the script knows of is the campaign still named next to Pat.
+    const named = await db.q<{ n: number }>`
+      select (select count(*) from reservations where lower(email) = 'pat@example.com' and notes like '%came from%')::int
+           + (select count(*) from subscribes where lower(email) = 'pat@example.com' and utm_campaign is not null)::int
+           + (select count(*) from web_orders where lower(email) = 'pat@example.com' and (utm_campaign is not null or came_from is not null))::int
+           + (select count(*) from shop_events where order_number like '%PAT%' and utm_campaign is not null)::int
+           + (select count(*) from tracking_context where utm_campaign is not null and ref = any(${[...pats, patsSignup, 'BB-261220-PAT001']}::text[]))::int as n
+    `;
+    expect(named[0].n).toBe(0);
+
+    // The overview reads a booking, an order and a signup through the same
+    // set of columns (lib/marketing-report-queries.ts). For Pat every one of
+    // them comes back empty, and the three kinds of record alike: nothing is
+    // left to sort one of them under the ad while the others read "unknown".
+    const day = (offset: number) => new Date(Date.now() + offset * 24 * 60 * 60 * 1000).toISOString().slice(0, 10);
+    const read = await conversionRows(db.q, day(-30), day(1));
+    const origin = (r: OriginColumns) => [
+      r.channel_group, r.channel, r.utm_source, r.utm_medium, r.utm_campaign, r.utm_content, r.utm_term, r.utm_id,
+      r.campaign_id, r.ad_id, r.referrer, r.landing, r.page, r.device, r.region, ...r.touches,
+    ];
+    const patsRows = [
+      ...read.bookings.filter((b) => pats.includes(String(b.id))),
+      ...read.orders.filter((o) => o.order_number.includes('PAT')),
+      ...read.signups.filter((signup) => [patsSignup, plainSignup].includes(String(signup.id))),
+    ];
+    expect(patsRows).toHaveLength(5 + 2 + 2);
+    for (const row of patsRows) expect(origin(row).filter((value) => value !== null), JSON.stringify(row)).toEqual([]);
+    // Sam's order and signup still say where Sam came from.
+    expect(read.orders.find((o) => o.order_number === 'BB-261221-SAM001')).toMatchObject({ channel: 'Google ad', utm_campaign: CAMPAIGN });
+    expect(read.signups.find((signup) => String(signup.id) === samsSignup)).toMatchObject({ utm_source: 'facebook', utm_campaign: CAMPAIGN });
+
+    // Sam is untouched, and so is the view that is nobody's.
+    expect([await notesOf(sams), await signupTags(samsSignup), await orderSource('BB-261221-SAM001'), await stepSource('checkout-sam'), await stepSource('view-anyone')]).toEqual(samBefore);
+    expect(samBefore[0]).toContain(CAMPAIGN);
+
+    // A second run finds nothing to do, and does nothing.
+    const again = await findPerson(db.q, 'pat@example.com');
+    expect([again.contexts, again.noteRefs, again.cameFromRefs, again.taggedSignups, again.sourcedOrders, again.sourcedSteps, again.unmarked, again.unmarkedOrders]).toEqual([[], [], [], [], [], [], [], []]);
+    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0, orderMarkers: 0 });
+    expect(await eraseOrigins(db.q, again)).toEqual(NO_WORDS);
+    expect(await Promise.all(pats.map(notesOf))).toEqual(['Prefers: mornings\n\nBad back, wants firm', null, 'soft', 'no tag here ]', null]);
+  });
+
+  test('the second step alone, or stopped half way, is finished by the next run', async () => {
+    await clear();
+    await db.exec('truncate shop_events');
+    const id = await booking('kim@example.com');
+    await note(id, 'firm\n\n[came from: Google ad (campaign "a]b")]');
+    await db.q`insert into subscribes (email, source, utm_source) values (${'kim@example.com'}, ${'sleep-guide-lp'}, ${'google'})`;
+    await order('kim@example.com', 'BB-261225-KIM001');
+    await db.q`update web_orders set channel = ${'Google ad'} where order_number = ${'BB-261225-KIM001'}`;
+    await db.q`
+      insert into shop_events (event_id, event, items, value_cents, order_number, landing)
+      values (${'checkout-kim'}, ${'checkout'}, '[]'::jsonb, 100000, ${'BB-261225-KIM001'}, ${'/dream'})
+    `;
+
+    // The connection drops just as the order's source is about to go.
+    const dropsAtOrders: typeof db.q = (strings, ...values) =>
+      strings.join('?').includes('update web_orders') ? Promise.reject(new Error('connection lost')) : db.q(strings, ...values);
+    const found = await findPerson(db.q, 'kim@example.com');
+    await expect(eraseOrigins(dropsAtOrders, found)).rejects.toThrow('connection lost');
+    expect(await notesOf(id)).toBe('firm');
+
+    // The next run lists only what is left, and takes it.
+    const again = await findPerson(db.q, 'kim@example.com');
+    expect([again.cameFromRefs, again.taggedSignups, again.sourcedOrders, again.sourcedSteps]).toEqual([[], [], ['cs_BB-261225-KIM001'], ['checkout-kim']]);
+    expect(await eraseOrigins(db.q, again)).toEqual({ cameFrom: 0, signupTags: 0, orderSources: 1, stepSources: 1 });
+    const last = await findPerson(db.q, 'kim@example.com');
+    expect([last.cameFromRefs, last.taggedSignups, last.sourcedOrders, last.sourcedSteps]).toEqual([[], [], [], []]);
+  });
+
   test('a booking from before origins were saved still gets its marker', async () => {
     const old = await booking('lee@example.com', '300 days');
     const found = await findPerson(db.q, 'lee@example.com');
@@ -2304,7 +2498,9 @@ test.describe('erasing one person’s tracking', () => {
     const before = await counts();
     const found = await findPerson(db.q, 'nobody@example.com');
     expect([found.reservations, found.subscribes, found.orders, found.contexts, found.outcomes, found.sends, found.noteRefs, found.unmarked, found.unmarkedOrders]).toEqual([[], [], [], [], [], [], [], [], []]);
+    expect([found.cameFromRefs, found.taggedSignups, found.sourcedOrders, found.sourcedSteps]).toEqual([[], [], [], []]);
     expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0, orderMarkers: 0 });
+    expect(await eraseOrigins(db.q, found)).toEqual(NO_WORDS);
     expect(await counts()).toEqual(before);
     // An address is matched whole: a piece of one, or a pattern, matches nobody.
     expect((await findPerson(db.q, 'sam@example.com')).reservations).toHaveLength(1);
@@ -2323,8 +2519,8 @@ test.describe('erasing one person’s tracking', () => {
         values (${'Sam Example'}, ${'sam@example.com'}, ${'elmhurst'}, ${'soft [gclid: Cj0SAM]'})
         returning id::text as id
       `;
-      await old.q`insert into subscribes (email, source) values (${'sam@example.com'}, ${'footer-newsletter'})`;
-      await old.exec('drop table tracking_context, booking_outcomes, tracking_sends, web_order_refunds, web_order_items, web_orders');
+      await old.q`insert into subscribes (email, source, utm_source) values (${'sam@example.com'}, ${'footer-newsletter'}, ${'google'})`;
+      await old.exec('drop table tracking_context, booking_outcomes, tracking_sends, web_order_refunds, web_order_items, web_orders, shop_events');
 
       const found = await findPerson(old.q, 'sam@example.com');
       expect(found.reservations).toHaveLength(1);
@@ -2334,6 +2530,11 @@ test.describe('erasing one person’s tracking', () => {
       expect(found.noteRefs).toEqual([id]);
       expect(await eraseTracking(old.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 1, markers: 0, orderMarkers: 0 });
       expect(await old.q`select notes from reservations`).toEqual([{ notes: 'soft' }]);
+      // The second step works without the orders and the shopping record too:
+      // the signup's ad tag is all there is, and it goes.
+      expect([found.taggedSignups.length, found.sourcedOrders, found.sourcedSteps]).toEqual([1, [], []]);
+      expect(await eraseOrigins(old.q, found)).toEqual({ ...NO_WORDS, signupTags: 1 });
+      expect(await old.q`select email, source, utm_source from subscribes`).toEqual([{ email: 'sam@example.com', source: 'footer-newsletter', utm_source: null }]);
     } finally {
       await old.close();
     }
@@ -2348,11 +2549,21 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
   // given no database at all, so nothing a test types can reach a real one.
   const STAND_IN = pathToFileURL(path.join(__dirname, 'erase-person-db.mjs')).href;
 
-  /** Run the script, typing `typed` at it and then closing the input. */
-  function run(args: string[], opts: { typed?: string; database?: boolean } = {}) {
+  /**
+   * Run the script, typing `typed` at it and then closing the input. `erased`
+   * starts it on a customer who was erased once already, and `show` has the
+   * stand-in print what the records still say when the script is done (see
+   * the file).
+   */
+  function run(args: string[], opts: { typed?: string; database?: boolean; erased?: boolean; show?: boolean } = {}) {
     return new Promise<{ code: number | null; out: string; err: string }>((resolve, reject) => {
       const child = spawn(process.execPath, [...(opts.database ? ['--import', STAND_IN] : []), SCRIPT, ...args], {
-        env: { ...process.env, DATABASE_URL: opts.database ? 'postgresql://test@erase-person.invalid/busby' : '' },
+        env: {
+          ...process.env,
+          DATABASE_URL: opts.database ? 'postgresql://test@erase-person.invalid/busby' : '',
+          ERASE_PERSON_DB_STATE: opts.erased ? 'erased' : '',
+          ERASE_PERSON_DB_SHOW: opts.show ? '1' : '',
+        },
       });
       let out = '';
       let err = '';
@@ -2405,6 +2616,12 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     // refund on a payment whose id begins like Pat's.
     expect(out).toContain('  8 lines in the log of sends to Google and Meta (1 of them for a refund)');
     expect(out).toContain('  1 Google click id written in booking notes (the rest of the notes stays)');
+    // What the records themselves say of where Pat came from is listed as well, piece by piece.
+    expect(out).toContain('Where they came from, written on the records themselves, which this script removes too:');
+    expect(out).toContain('  1 "came from" line at the end of booking notes (what the customer wrote stays)');
+    expect(out).toContain('  1 email signup with ad tags (source, medium, campaign)');
+    expect(out).toContain('  1 web order with a source (channel, ad tags, "came from")');
+    expect(out).toContain('  1 checkout step in the shopping record with a source (channel, ad tags, referring site, landing page)');
     // The markers it would leave are said here too.
     expect(out).toContain('Each booking is also left marked "do not report"');
     expect(out).toContain(ORDER_MARKER);
@@ -2422,6 +2639,12 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     const marker = out.indexOf('Each booking is also left marked "do not report"');
     const orderMarker = out.indexOf(ORDER_MARKER);
     const question = out.indexOf(QUESTION);
+    // So are the changes to the bookings, signups and orders themselves: every one is named before the question.
+    const words = ['"came from" line at the end of booking notes', 'email signup with ad tags', 'web order with a source', 'checkout step in the shopping record with a source'];
+    for (const line of words) {
+      expect(out.indexOf(`  1 ${line}`), line).toBeGreaterThan(-1);
+      expect(out.indexOf(`  1 ${line}`), line).toBeLessThan(question);
+    }
     expect(marker).toBeGreaterThan(-1);
     expect(orderMarker).toBeGreaterThan(marker);
     expect(question).toBeGreaterThan(orderMarker);
@@ -2434,8 +2657,8 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     expect(said.out).not.toContain('→');
   });
 
-  test('a yes removes it and says what was removed and what is left to do', async () => {
-    const { code, out, err } = await run(['pat@example.com'], { database: true, typed: 'Y\n' });
+  test('a yes removes it and says what was removed, what is left and what is still to do', async () => {
+    const { code, out, err } = await run(['pat@example.com'], { database: true, typed: 'Y\n', show: true });
     expect(err).toBe('');
     expect(code).toBe(0);
     const done = out.slice(out.indexOf(QUESTION));
@@ -2443,11 +2666,68 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     expect(done).toContain('→ 1 showroom outcome deleted');
     expect(done).toContain('→ 8 lines deleted from the log of sends');
     expect(done).toContain('→ 1 Google click id removed from booking notes');
+    expect(done).toContain('→ 1 "came from" line removed from booking notes');
+    expect(done).toContain('→ 1 email signup cleared of ad tags');
+    expect(done).toContain('→ 1 web order cleared of its source');
+    expect(done).toContain('→ 1 checkout step in the shopping record cleared of its source');
     expect(done).toContain('→ 2 bookings marked "do not report"');
     expect(done).toContain('→ 1 web order marked "do not report", so no refund on it is sent to Google from now on');
-    expect(done).toContain('2 bookings, 1 email signup and 1 web order. They are the business records.');
+    // "Left in place" names what is left, and only that: where Pat came from is not among it any more.
+    const left = done.slice(done.indexOf('Left in place, on purpose:'), done.indexOf('Still to do by hand:'));
+    expect(left).toContain(
+      '2 bookings, 1 email signup and 1 web order: names and contact details, dates, which of our forms each was made on, the mattresses picked, what the customer wrote and what was ordered.'
+    );
+    expect(left).toContain('The checkout steps of those orders in the shopping record: what was in the cart, and when.');
+    expect(left).toContain('Where the person came from is no longer on any of them.');
+    expect(left).not.toContain('business records');
     expect(done).toContain('Stripe keeps its own copy of each order');
     expect(done).toContain('BB-261220-PAT001  pi_BB-261220-PAT001');
+    // The one other place the source is still written, which no script of ours can reach.
+    expect(done.slice(done.indexOf('Still to do by hand:'))).toContain('The emails the team got about each booking and order have a "Came from" line.');
     expect(done).toContain('What was already sent to Google and Meta is not recalled by this script.');
+
+    // What the database holds once the script is done. The campaign that
+    // brought Pat has square brackets in its name. The "came from" line is gone
+    // to the last letter all the same, and what Pat wrote is still there.
+    const records = JSON.parse(out.slice(out.lastIndexOf('LEFT ') + 5)) as {
+      notes: Array<string | null>;
+      signups: Array<Record<string, string | null>>;
+      orders: Array<Record<string, string | null>>;
+      steps: Array<Record<string, string | null>>;
+    };
+    expect(records.notes).toEqual(['firm please', null]);
+    const nothing = (row: Record<string, string | null>) => Object.values(row).every((value) => value === null);
+    expect(records.signups.map(nothing)).toEqual([true]);
+    expect(records.orders.map(nothing)).toEqual([true]);
+    const byId = Object.fromEntries(records.steps.map(({ event_id, ...source }) => [event_id, source]));
+    expect(nothing(byId['checkout-pat'])).toBe(true);
+    // Another customer's checkout, and a product view that is nobody's, keep theirs.
+    expect(byId['checkout-sam']).toMatchObject({ channel: 'Email', utm_source: 'newsletter', landing: '/' });
+    expect(byId['view-anyone']).toMatchObject({ channel: 'Google ad', utm_campaign: 'spring [sale] 2026', landing: '/senior-booking' });
+  });
+
+  test('a second run finds nothing left to do, and asks nothing', async () => {
+    const { code, out, err } = await run(['pat@example.com'], { database: true, erased: true, typed: 'y\n' });
+    expect(err).toBe('');
+    expect(code).toBe(0);
+    // The records are still listed, and every count of what there is to remove is nought.
+    expect(out).toContain('  2 bookings');
+    expect(out).toContain('  1 email signup');
+    expect(out).toContain('  1 web order');
+    for (const line of [
+      '0 saved origins',
+      '0 showroom outcomes',
+      '0 lines in the log of sends',
+      '0 Google click ids written in booking notes',
+      '0 "came from" lines at the end of booking notes',
+      '0 email signups with ad tags',
+      '0 web orders with a source',
+      '0 checkout steps in the shopping record with a source',
+    ]) {
+      expect(out, line).toContain(`  ${line}`);
+    }
+    expect(out).not.toContain(QUESTION);
+    expect(out).not.toContain('→');
+    expect(out.trimEnd().endsWith('Nothing left to remove: this tracking was erased before.')).toBe(true);
   });
 });

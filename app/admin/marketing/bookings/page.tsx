@@ -2,7 +2,14 @@ import { Check, ChevronDown, CircleAlert, Download, Send, ShoppingBag } from 'lu
 import Link from 'next/link';
 import type { Touch } from '@/lib/attribution';
 import { channelLabel } from '@/lib/channels';
-import { dataManagerFile, googleAdsFile, leftOutCount, type OfflineFile } from '@/lib/offline-conversions';
+import {
+  dataManagerFile,
+  googleAdsFile,
+  leftOutCount,
+  leftOutReasons,
+  type FileFormat,
+  type OfflineFile,
+} from '@/lib/offline-conversions';
 import type { BookingListRow, SoldRow } from '@/lib/outcome-queries';
 import { sampleBookings, sampleSold } from '@/lib/outcome-sample';
 import {
@@ -383,11 +390,15 @@ function BookingRow({
   );
 }
 
-function FileLink({ format, label, file, demo }: { format: string; label: string; file: OfflineFile | null; demo: boolean }) {
+function FileLink({ format, label, file, demo }: { format: FileFormat; label: string; file: OfflineFile | null; demo: boolean }) {
   const leftOut = file ? leftOutCount(file) : 0;
+  // Why sales are not in the file, each reason with its count: what "1 left
+  // out" stands for, and why a file can hold fewer sales than were made.
+  const reasons = file ? leftOutReasons(file, format) : [];
   return (
     <a
       href={`/api/admin/marketing/offline-conversions?format=${format}&days=${FILE_DAYS}${demo ? '&demo=1' : ''}`}
+      title={reasons.length ? `Not in the file: ${reasons.join(', ')}` : undefined}
       className={`${LINK_PILL} inline-flex items-center gap-2 bg-white border-gray-200 text-navy hover:bg-gray-50`}
     >
       <Download aria-hidden="true" className="w-4 h-4" />
