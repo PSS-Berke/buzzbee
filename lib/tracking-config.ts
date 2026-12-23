@@ -354,8 +354,15 @@ export const GA_RESERVED_EVENTS = [
  * link built here always lands in the channel the builder showed.
  */
 export const UTM_VOCAB = {
-  /** Links in our own emails and printed pieces carry this source. They never take credit from the ad that came first. */
+  /**
+   * Links in the emails and texts we send to people already on our list carry
+   * this source. They never take credit from the ad that came first.
+   */
   ownedSource: 'busby',
+  // Advertising we pay for off the internet (a mailer to a zip code, a flyer,
+  // a billboard, a TV or radio spot) is `print_ad`, not `busby`: it brings in
+  // people who did not know us, so it is counted with "QR codes, mailers, TV"
+  // by its medium and takes the credit like any other ad.
   sources: [
     { value: 'google', label: 'Google' },
     { value: 'facebook', label: 'Facebook' },
@@ -368,7 +375,8 @@ export const UTM_VOCAB = {
     { value: 'yelp', label: 'Yelp' },
     { value: 'partner', label: 'Partner or referral' },
     { value: 'showroom', label: 'In the showroom' },
-    { value: 'busby', label: 'Busby (our own emails and materials)' },
+    { value: 'print_ad', label: 'Paid print, mail, TV or radio' },
+    { value: 'busby', label: 'Busby: emails and texts to our list' },
   ],
   mediums: [
     { value: 'cpc', label: 'Search ad' },

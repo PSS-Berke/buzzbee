@@ -98,8 +98,13 @@ export function shortUrl(slug: string): string {
 
 export const DESTINATION_MAX = 300;
 
-/** Parts of the site a short link never points at: staff pages, data routes, and other short links (a loop). */
-const CLOSED_PREFIXES = ['/admin', '/api', '/go'];
+/**
+ * Parts of the site a short link never points at: staff pages, data routes,
+ * other short links (a loop), and the showroom tablet's screen. That screen
+ * (/showroom/videos, and /tv, which leads there) is for staff and its visits
+ * are never counted, so a QR code printed for customers must not open it.
+ */
+const CLOSED_PREFIXES = ['/admin', '/api', '/go', '/tv', '/showroom/videos'];
 
 export type DestinationProblem = 'empty' | 'too_long' | 'not_a_path' | 'characters' | 'off_site' | 'closed';
 
@@ -119,7 +124,7 @@ export type DestinationCheck = { ok: true; path: string } | { ok: false; problem
  * - spaces, line breaks and other invisible characters (browsers drop some of
  *   them silently, which can turn a harmless-looking path into "//other.site")
  * - more than 300 characters
- * - staff pages, data routes and other short links
+ * - staff pages, data routes, other short links and the showroom tablet's screen
  * and, last, anything a browser would still resolve to another site.
  */
 export function validateDestination(value: unknown): DestinationCheck {
@@ -144,7 +149,9 @@ export function validateDestination(value: unknown): DestinationCheck {
   }
   if (url.origin !== origin) return { ok: false, problem: 'off_site' };
   if (pathname.startsWith('//') || pathname.includes('\\')) return { ok: false, problem: 'off_site' };
-  if (CLOSED_PREFIXES.some((p) => pathname === p || pathname.startsWith(`${p}/`))) {
+  // The site answers "/showroom//videos" as "/showroom/videos", so it is held against the list as that.
+  const asServed = pathname.replace(/\/{2,}/g, '/');
+  if (CLOSED_PREFIXES.some((p) => asServed === p || asServed.startsWith(`${p}/`))) {
     return { ok: false, problem: 'closed' };
   }
   return { ok: true, path: value };

@@ -1,6 +1,7 @@
 import 'server-only';
 import {
   archiveShortLink,
+  changeShortLinkPage,
   countClick,
   createShortLink,
   getShortLink,
@@ -8,7 +9,7 @@ import {
   restoreShortLink,
   type ShortLinkWithClicks,
 } from './link-queries';
-import { isSlug, randomSlug, reportDay, type NewShortLink } from './link-shapes';
+import { isSlug, randomSlug, reportDay, validateDestination, type NewShortLink } from './link-shapes';
 import { mqSafe, mqWrite, type ShortLinkRow } from './marketing-db';
 import type { Q } from './sql-types';
 
@@ -105,6 +106,21 @@ export async function setLinkArchived(slug: string, archived: boolean): Promise<
     archived ? archiveShortLink(writeDb, slug) : restoreShortLink(writeDb, slug)
   );
   return outcome.status;
+}
+
+/**
+ * Point a saved link at another page. Its name, tags and clicks stay.
+ * "failed" also when there is no such link, or when the page is not one a
+ * short link may point at: the admin page checks that first and says so in its
+ * own words, and it is checked again here so that nothing else can save one.
+ */
+export async function setLinkPage(slug: string, path: string): Promise<WriteStatus> {
+  if (!isSlug(slug)) return 'failed';
+  const checked = validateDestination(path);
+  if (!checked.ok) return 'failed';
+  const outcome = await saving(`link ${slug}`, () => changeShortLinkPage(writeDb, slug, checked.path));
+  if (outcome.status !== 'saved') return outcome.status;
+  return outcome.result ? 'saved' : 'failed';
 }
 
 // ── For a followed link ─────────────────────────────────────────────────────

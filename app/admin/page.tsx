@@ -202,15 +202,8 @@ export default async function AdminPage() {
         <section className="mb-12">
           {/* The heading says it outright: five views by one shopper are five here. */}
           <h2 className="text-xl font-serif text-navy mb-1">Step counts (events, not visitors)</h2>
-          <p className="text-sm text-gray-600 mb-1">
-            Last {SUMMARY_DAYS} days, by where the visitor came from. Sales are after refunds, tax included.
-          </p>
-          {/* The two halves of a row are not counted alike: a step is only saved for a shopper who
-              may be counted, and an order is always saved. Said here, or a row with three orders
-              and one checkout reads like a fault. */}
           <p className="text-sm text-gray-600 mb-3">
-            Steps leave out staff and shoppers who opted out. Orders count every order, so a row can show more orders
-            than checkouts.
+            Last {SUMMARY_DAYS} days, by where the visitor came from. Sales are after refunds, tax included.
           </p>
           <div
             tabIndex={0}
@@ -225,7 +218,16 @@ export default async function AdminPage() {
                   <th className="px-4 py-3 font-semibold text-navy text-right">Product views</th>
                   <th className="px-4 py-3 font-semibold text-navy text-right">Added to cart</th>
                   <th className="px-4 py-3 font-semibold text-navy text-right">Checkouts started</th>
-                  <th className="px-4 py-3 font-semibold text-navy text-right">Orders</th>
+                  {/* The two halves of a row are not counted alike: a step is only saved for a
+                      shopper who may be counted, and an order is always saved. So a row can show
+                      more orders than checkouts. Said on the heading itself, where the pointer
+                      rests when the number looks wrong; the dotted line shows there is more to read. */}
+                  <th
+                    title="Every order, staff and opted-out shoppers included"
+                    className="px-4 py-3 font-semibold text-navy text-right"
+                  >
+                    <span className="underline decoration-dotted underline-offset-4 cursor-help">Orders</span>
+                  </th>
                   <th className="px-4 py-3 font-semibold text-navy text-right">Sales</th>
                 </tr>
               </thead>

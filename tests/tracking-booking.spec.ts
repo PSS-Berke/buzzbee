@@ -519,7 +519,7 @@ test.describe('beds compared before booking', () => {
     await page.goto('/shop-by-feel');
     await hydrated(page);
     for (const card of FOUR_PICKS) await page.getByRole('button', { name: new RegExp(`^${card}`) }).click();
-    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.getByRole('button', { name: 'Compare your top 4' }).click();
     await page.waitForURL(`${LOCAL}/compare`);
     // The beds Compare shows, left to right, by the names the booking form lists them under.
     const columns = page.locator('thead [data-track="compare_product_name"]');
@@ -603,7 +603,7 @@ test.describe('beds compared before booking', () => {
     await page.goto('/shop-by-feel');
     await hydrated(page);
     for (const card of FOUR_PICKS) await page.getByRole('button', { name: new RegExp(`^${card}`) }).click();
-    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.getByRole('button', { name: 'Compare your top 4' }).click();
     await page.waitForURL(`${LOCAL}/compare`);
     const columns = page.locator('thead [data-track="compare_product_name"]');
     await expect(columns).toHaveCount(4);
@@ -660,7 +660,7 @@ test.describe('beds compared before booking', () => {
     await page.goto('/shop-by-feel');
     await hydrated(page);
     for (const card of FOUR_PICKS) await page.getByRole('button', { name: new RegExp(`^${card}`) }).click();
-    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.getByRole('button', { name: 'Compare your top 4' }).click();
     await page.waitForURL(`${LOCAL}/compare`);
     await page.goto('/appointment');
     await hydrated(page);
