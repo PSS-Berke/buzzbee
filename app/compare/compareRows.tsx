@@ -170,6 +170,7 @@ export const ROWS: CompareRow[] = [
         <button
           type="button"
           onClick={() => onWatch(p)}
+          data-track="compare_watch_video"
           className="inline-flex min-h-11 items-center gap-2 rounded-full border-2 border-navy/20 px-4 text-sm font-medium text-navy hover:border-navy"
         >
           <Play className="h-4 w-4" aria-hidden="true" />

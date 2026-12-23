@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from 'react';
 import { X, CalendarCheck, Check } from 'lucide-react';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
 import ReserveForm from '@/components/locations/ReserveForm';
+import { reportStep } from '@/lib/booking-client';
+import { bookedRecently } from '@/lib/booking-shapes';
 
 // Once dismissed, don't show again for this many days
 const SUPPRESS_DAYS = 7;
@@ -51,16 +53,24 @@ export default function AppointmentModal() {
     } catch {
       // localStorage unavailable (private mode / SSR) — show anyway
     }
-    if (suppressed) return;
+    // Someone who booked in the last 30 days (noted by the confirmation page)
+    // already has a visit coming. Asking them to book again only gets in the way.
+    if (suppressed || bookedRecently()) return;
 
     const timer = window.setTimeout(() => {
-      if (!visitorIsBusy()) setIsOpen(true);
+      if (visitorIsBusy()) return;
+      setIsOpen(true);
+      // Counted here, where it opens, so it is counted once per time it is shown.
+      reportStep('popup_shown', { surface: 'home_popup' });
     }, OPEN_DELAY_MS);
     return () => window.clearTimeout(timer);
   }, []);
 
+  // Closing it is always "no thanks": a booking leaves for the confirmation
+  // page and never comes through here.
   const close = () => {
     setIsOpen(false);
+    reportStep('popup_dismissed', { surface: 'home_popup' });
     try {
       localStorage.setItem(STORAGE_KEY, String(Date.now()));
     } catch {
@@ -183,7 +193,7 @@ export default function AppointmentModal() {
             <p className="text-sm text-gray-600 mb-5">
               We&rsquo;ll have a guide waiting and email you a confirmation.
             </p>
-            <ReserveForm />
+            <ReserveForm inPopup />
           </div>
         </div>
       </div>

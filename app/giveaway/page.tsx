@@ -95,8 +95,10 @@ function LiveGiveaway({ giveaway }: { giveaway: Giveaway }) {
 export default function GiveawayPage() {
   const status = getGiveawayStatus();
 
+  // The Instagram links need no name of their own: the site-wide listener
+  // counts every link to our social pages, and the zone says it was this page.
   return (
-    <div className="min-h-screen bg-[#faf8f5] px-4 py-12 sm:py-16">
+    <div data-track-zone="giveaway" className="min-h-screen bg-[#faf8f5] px-4 py-12 sm:py-16">
       <div className="mx-auto max-w-2xl">
         {status.state === 'live' ? (
           <LiveGiveaway giveaway={status.giveaway} />
@@ -132,6 +134,7 @@ export default function GiveawayPage() {
           <p className="mt-1 text-gray-600">Book a free private visit to our Elmhurst showroom and try our mattresses.</p>
           <Link
             href="/appointment"
+            data-track="giveaway_book"
             className="mt-4 inline-flex min-h-11 items-center gap-2 rounded-full bg-navy px-6 py-3 font-semibold text-white hover:bg-navy-dark"
           >
             <CalendarCheck className="h-5 w-5" aria-hidden="true" />

@@ -1,6 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { SITE_URL } from "@/lib/site";
-import { Lato, Josefin_Sans, Playfair_Display } from "next/font/google";
+import localFont from "next/font/local";
 import "./globals.css";
 import Header from "@/components/layout/Header";
 import Footer from "@/components/layout/Footer";
@@ -9,27 +9,56 @@ import { CartProvider } from "@/contexts/CartContext";
 import CartDrawer from "@/components/cart/CartDrawer";
 import ScrollToTop from "@/components/layout/ScrollToTop";
 import { Analytics } from "@vercel/analytics/next";
-import AttributionCapture from "@/components/analytics/AttributionCapture";
+import SiteTracker from "@/components/analytics/SiteTracker";
+import { headSnippet } from "@/lib/head-snippet";
 
-// Meta Pixel for the "Busby Website" dataset (My Busby business in Events Manager).
-const META_PIXEL_ID = "1824635118812873";
-
-const lato = Lato({
+// The three typefaces, served from this repository (app/fonts) and not fetched
+// from Google Fonts while the site is being built. Google now and then answers
+// with font addresses this version of Next cannot read, and the whole build
+// failed whenever it did. These are the same files Google served, Latin letters
+// only, which covers everything the site says.
+const lato = localFont({
   variable: "--font-lato",
-  subsets: ["latin"],
-  weight: ["300", "400", "700", "900"],
+  src: [
+    { path: "./fonts/lato-300.woff2", weight: "300", style: "normal" },
+    { path: "./fonts/lato-400.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/lato-700.woff2", weight: "700", style: "normal" },
+    { path: "./fonts/lato-900.woff2", weight: "900", style: "normal" },
+  ],
+  display: "swap",
+  adjustFontFallback: "Arial",
 });
 
-const josefinSans = Josefin_Sans({
+// One file holds every weight of these two. Each weight the site uses is
+// listed on its own, as before, so the weights in between still round to the
+// same one.
+const josefinSans = localFont({
   variable: "--font-josefin",
-  subsets: ["latin"],
-  weight: ["300", "400", "600", "700"],
+  src: [
+    { path: "./fonts/josefin-sans.woff2", weight: "300", style: "normal" },
+    { path: "./fonts/josefin-sans.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/josefin-sans.woff2", weight: "600", style: "normal" },
+    { path: "./fonts/josefin-sans.woff2", weight: "700", style: "normal" },
+  ],
+  display: "swap",
+  // The stand-in shown for the instant before this font arrives is sized in
+  // app/globals.css ("Josefin Sans Fallback"). Left to itself Next would size
+  // it from the file's thinnest weight and the text would jump when the real
+  // font swaps in.
+  adjustFontFallback: false,
+  fallback: ["Josefin Sans Fallback"],
 });
 
-const playfairDisplay = Playfair_Display({
+const playfairDisplay = localFont({
   variable: "--font-playfair",
-  subsets: ["latin"],
-  weight: ["400", "500", "600", "700"],
+  src: [
+    { path: "./fonts/playfair-display.woff2", weight: "400", style: "normal" },
+    { path: "./fonts/playfair-display.woff2", weight: "500", style: "normal" },
+    { path: "./fonts/playfair-display.woff2", weight: "600", style: "normal" },
+    { path: "./fonts/playfair-display.woff2", weight: "700", style: "normal" },
+  ],
+  display: "swap",
+  adjustFontFallback: "Times New Roman",
 });
 
 export const viewport: Viewport = {
@@ -99,49 +128,11 @@ export default function RootLayout({
   return (
     <html lang="en">
       <head>
-        {/* Google tag (gtag.js) */}
-        <script async src="https://www.googletagmanager.com/gtag/js?id=G-QTPQJDTM2Z"></script>
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `
-              window.dataLayer = window.dataLayer || [];
-              function gtag(){dataLayer.push(arguments);}
-              gtag('js', new Date());
-              // Back from Stripe's payment page: keep the original source, not "stripe.com".
-              gtag('config', 'G-QTPQJDTM2Z', /^https:\\/\\/([a-z0-9-]+\\.)*stripe\\.com(\\/|$)/.test(document.referrer) ? { ignore_referrer: 'true' } : {});
-              gtag('config', 'AW-18309122302');
-            `,
-          }}
-        />
-        {/* Meta Pixel: "Busby Website" dataset in Meta Events Manager */}
-        <script
-          dangerouslySetInnerHTML={{
-            __html: `
-              !function(f,b,e,v,n,t,s)
-              {if(f.fbq)return;n=f.fbq=function(){n.callMethod?
-              n.callMethod.apply(n,arguments):n.queue.push(arguments)};
-              if(!f._fbq)f._fbq=n;n.push=n;n.loaded=!0;n.version='2.0';
-              n.queue=[];t=b.createElement(e);t.async=!0;
-              t.src=v;s=b.getElementsByTagName(e)[0];
-              s.parentNode.insertBefore(t,s)}(window, document,'script',
-              'https://connect.facebook.net/en_US/fbevents.js');
-              fbq('init', '${META_PIXEL_ID}');
-              fbq('track', 'PageView');
-            `,
-          }}
-        />
+        {/* Works out who may be tracked, then loads the Google and Meta tags
+            only for them. Plain script text, so every page stays static. */}
+        <script dangerouslySetInnerHTML={{ __html: headSnippet() }} />
       </head>
       <body className={`${lato.variable} ${josefinSans.variable} ${playfairDisplay.variable} antialiased`}>
-        <noscript>
-          {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img
-            height="1"
-            width="1"
-            style={{ display: 'none' }}
-            alt=""
-            src={`https://www.facebook.com/tr?id=${META_PIXEL_ID}&ev=PageView&noscript=1`}
-          />
-        </noscript>
         <a
           href="#main"
           className="sr-only focus:not-sr-only focus:fixed focus:left-4 focus:top-4 focus:z-[100] focus:rounded-full focus:bg-navy focus:px-5 focus:py-3 focus:font-semibold focus:text-white focus:shadow-lg"
@@ -154,6 +145,9 @@ export default function RootLayout({
         />
         {/* Quilted wave pattern overlay */}
         <div className="quilted-wave-overlay" aria-hidden="true" />
+        {/* Before the pages: it records where the visitor came from, and a page's
+            own first event must find that already done. */}
+        <SiteTracker />
         <CartProvider>
           <ScrollToTop />
           <Header />
@@ -163,7 +157,6 @@ export default function RootLayout({
           <CartDrawer />
         </CartProvider>
         <Analytics />
-        <AttributionCapture />
       </body>
     </html>
   );

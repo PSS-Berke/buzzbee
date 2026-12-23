@@ -1,5 +1,58 @@
 import Link from "next/link";
 import { Phone, Mail, MapPin, ArrowRight } from "lucide-react";
+import {
+  COOKIES,
+  INTERNAL_MAX_AGE_SEC,
+  MAX_PATH_TOUCHES,
+  OPT_OUT_MAX_AGE_SEC,
+  RETENTION,
+  TOUCH_MAX_AGE_DAYS,
+} from "@/lib/tracking-config";
+
+// FOR A LAWYER TO CONFIRM
+//
+// The "Advertising and Analytics Partners" section, and the two sentences about
+// cookies and "do not track" under "Automated Online Information Collection",
+// were rewritten to say what the site's code does. They are a description, not
+// legal advice. The sentences below are legal statements, so they were left
+// word for word as they were, and each needs a lawyer's eye now that the
+// description beside them is exact:
+//
+// 1. "Sleep6, LLC does not sell, rent or trade your personal information to
+//    third parties." (How We Share.) The site sends booking and order records
+//    to Google and Meta to measure and target ads. Whether that counts as a
+//    "sale" or as "sharing" under the state laws that apply is a legal question.
+// 2. The names: "Sleep6, LLC", "the Sleep6, LLC Companies", and "This Policy
+//    applies to Sleep6.com or any of its affiliates." The site is mybusby.com.
+// 3. "If we make material changes, we will notify you by email ... or by means
+//    of a notice on this website prior to the change becoming effective."
+//    (Privacy Policy Updates.) This rewrite may be such a change, and the site
+//    shows no notice of it.
+//
+// The other old sections (accounts, mobile applications, forums, the Like
+// button, driver's licence and Social Security numbers) describe things this
+// site does not have. They were not touched here.
+
+// The numbers in the text come from the code that enforces them, so the two
+// cannot drift apart. tests/tracking-policy.spec.ts checks they are on the page.
+const DAY_SEC = 86_400;
+/** How long the "do not share" cookie lasts. */
+const OPT_OUT_DAYS = Math.round(OPT_OUT_MAX_AGE_SEC / DAY_SEC);
+const OPT_OUT_MONTHS = Math.round(OPT_OUT_DAYS / 30.4);
+/** How long a staff browser stays marked. */
+const STAFF_DAYS = Math.round(INTERNAL_MAX_AGE_SEC / DAY_SEC);
+
+const LINK = "text-navy underline hover:text-gold-dark";
+
+/** One line of a bulleted list, drawn like the lists in the older sections. */
+function Item({ children }: { children: React.ReactNode }) {
+  return (
+    <li className="flex items-start gap-3 text-gray-600">
+      <span className="flex-shrink-0 w-1.5 h-1.5 bg-gold rounded-full mt-2" />
+      <span>{children}</span>
+    </li>
+  );
+}
 
 export const metadata = {
   title: "Privacy Policy | Busby",
@@ -72,47 +125,276 @@ const sections = [
     title: "Advertising and Analytics Partners",
     content: (
       <>
+        <h3 className="text-lg font-semibold text-navy mb-3">
+          The tools on this site
+        </h3>
         <p className="text-gray-600 mb-4">
-          We use tools from Google and Meta (Facebook and Instagram) to measure
-          visits, bookings and orders, and to show our ads to people who may be
-          interested in our products. These companies may use cookies, web
-          beacons and similar technologies to collect or receive information
-          from our website and elsewhere on the internet, and use it to provide
-          measurement services and to target ads.
+          We use Google Analytics, Google Ads and the Meta Pixel (Meta is the
+          company behind Facebook and Instagram) to measure visits, bookings
+          and orders, and to show our ads to people who may be interested in
+          our products. They load only on mybusby.com itself, and only in a
+          browser that has not opted out as described under &ldquo;Your
+          choices&rdquo; below. When they load, Google and Meta set their own
+          cookies and receive the pages you view, your IP address and details
+          of your browser, along with steps you take on the site such as
+          starting a booking or adding a product to your cart. They may use
+          this to provide measurement services and to target ads.
         </p>
         <p className="text-gray-600 mb-4">
-          When you book a visit or place an order, we also send them a record of
-          it, such as the products, the order amount, and your browser and IP
-          address. That record may include your contact details in hashed form,
-          which means they are scrambled before they leave our website. Google
-          and Meta use them to match your booking or order to an ad. We never
-          send them your payment card details.
+          Vercel Analytics counts page views without cookies. It runs for every
+          visitor, and the choices below do not change it.
         </p>
-        <p className="text-gray-600">
-          You can choose how your information is used for ads in your{" "}
-          <a
-            href="https://adssettings.google.com"
-            className="text-navy underline hover:text-gold-dark"
-          >
+        <p className="text-gray-600 mb-6">
+          Pages that show our showroom on a map load that map from Google Maps,
+          so Google receives your IP address and details of your browser when
+          the map loads. The choices below do not change this either.
+        </p>
+
+        <h3 className="text-lg font-semibold text-navy mb-3">
+          Records we send from our server
+        </h3>
+        <p className="text-gray-600 mb-3">
+          Where we have set this up with Google or Meta, our server also sends
+          them a record of the following, so that it is counted even when a
+          browser blocks the tools above:
+        </p>
+        <ul className="space-y-2 mb-4">
+          <Item>
+            A booking. Google Analytics receives the fact that a booking was
+            made, which booking page it came from and whether it is a showroom
+            visit or a video call, under the Google Analytics id from your
+            browser&apos;s cookie when there is one. Meta receives the same,
+            with your IP
+            address, your browser type, Meta&apos;s cookie ids from your
+            browser, the id of the Meta ad click that brought you if there was
+            one, and your name, email address and phone number in hashed form.
+          </Item>
+          <Item>
+            Shopping steps. When you view a product, add it to your cart or
+            start checkout, Meta receives the product and its price, your IP
+            address, your browser type, Meta&apos;s cookie ids and the id of
+            the Meta ad click that brought you, if there was one. If you typed
+            your email address on our checkout page, the checkout record
+            includes it in hashed form.
+          </Item>
+          <Item>
+            An order. When you pay, Google Analytics receives the order number,
+            the products and the amounts, under the Google Analytics id from
+            your browser&apos;s cookie when there is one. Meta receives the
+            same, with your IP address, browser type and cookie ids as they
+            were at checkout, the id of the Meta ad click that brought you if
+            there was one, and your name, email address, phone number, city,
+            state, ZIP code and country in hashed form. If the order is
+            refunded, Google Analytics is told so.
+          </Item>
+          <Item>
+            An email signup. Meta may receive the fact that you signed up and
+            which form you used, with the same browser details as for a
+            booking and your email address in hashed form.
+          </Item>
+          <Item>
+            A showroom visit or purchase after a booking. Google Analytics may
+            receive the fact that you visited and, if you bought, that you
+            bought and the amount, under the Google Analytics id saved with
+            your booking. If you bought, Meta may receive the amount and date
+            of the sale with your name, email address and phone number in
+            hashed form and the Meta cookie ids and Meta ad click id saved with
+            your booking. The sale may also be given to Google Ads in a file
+            that holds the ad click id saved with your booking, the amount and
+            date, and your email address and phone number in hashed form.
+          </Item>
+        </ul>
+        <p className="text-gray-600 mb-4">
+          On the confirmation page after a booking or an order, the tools in
+          your browser may be given contact details too: the Meta Pixel after a
+          booking (name, email address and phone number, hashed), and the
+          Google Ads tag after a booking (email address and phone number,
+          hashed) or an order (name, email address, phone number and street
+          address hashed; city, state, ZIP code and country as they are, which
+          is the form Google asks for).
+        </p>
+        <p className="text-gray-600 mb-6">
+          Hashed means the detail is scrambled before it leaves our website.
+          Google and Meta use it to match your booking or order to an ad.
+        </p>
+
+        <h3 className="text-lg font-semibold text-navy mb-3">
+          What we remember about how you found us
+        </h3>
+        <p className="text-gray-600 mb-4">
+          When you arrive from an ad, a search or a link, your browser
+          remembers how: the campaign tags on the link, the click id the ad
+          platform added to it, the site you came from and the page you landed
+          on. It keeps up to {MAX_PATH_TOUCHES} such arrivals. An arrival older
+          than {TOUCH_MAX_AGE_DAYS} days is no longer used, and is deleted the
+          next time you open the site.
+        </p>
+        <p className="text-gray-600 mb-6">
+          When you book, check out or sign up for our emails, those arrivals
+          are sent to us with it and stored next to that booking, checkout or
+          signup in our database, together with the Google and Meta ids of your
+          browser,
+          the page you were on, whether you used a phone, tablet or computer,
+          and your country and state. After {RETENTION.contextIdsDays} days we
+          remove the ad click ids and the Google and Meta ids from that record.
+          What is left says which campaign or site brought you, not which
+          click. Unless you have opted out, those arrivals are also sent to us
+          when you view a product or add one to your cart. Then we keep the
+          product, which campaign or site brought you and the page you landed
+          on, but not the click id or any id of your browser. Our record of
+          what was sent to Google and Meta is cleared after{" "}
+          {RETENTION.sendsDays} days.
+        </p>
+
+        <h3 className="text-lg font-semibold text-navy mb-3">Your choices</h3>
+        <p className="text-gray-600 mb-3">
+          You can stop this site from sharing your activity with Google and
+          Meta. Any one of these does it:
+        </p>
+        <ul className="space-y-2 mb-4">
+          <Item>
+            The switch on{" "}
+            <Link href="/privacy-choices" className={LINK}>
+              Your privacy choices
+            </Link>
+            , which is also linked at the bottom of our pages.
+          </Item>
+          <Item>
+            Global Privacy Control, a setting in some browsers and browser
+            extensions. We treat its signal as the same choice.
+          </Item>
+          <Item>
+            Being in Europe. We do not ask visitors in Europe for permission
+            first, so we treat them as having said no. Your browser goes by the
+            time zone your device is set to. Our server goes by the country you
+            connect from, and by what your browser decided whenever a booking,
+            checkout or signup is sent from it.
+          </Item>
+          {/* The page head tries the cookie jar and counts a browser that
+              hands nothing back as opted out (lib/head-snippet.ts). Without
+              this the switch looked as if it worked there and was forgotten
+              on the next page. */}
+          <Item>
+            A browser that keeps no cookies. The switch is remembered with a
+            cookie, so such a browser could not hold it. We treat it as having
+            said no.
+          </Item>
+        </ul>
+        <p className="text-gray-600 mb-3">
+          In your browser, while one of these applies:
+        </p>
+        {/* The second and third lines hold only while EVERY opted-out page
+            load clears the stored ad click ids and the Google and Meta
+            cookies stored under mybusby.com: under Global Privacy Control and
+            a European time zone too, not only at the moment the switch is
+            pressed. The check is "an opted-out page load cleans up after
+            earlier visits" in tests/tracking-policy.spec.ts. If the site stops
+            doing that, these two lines must change with it.
+
+            The third line stops at what a website can do. It can end the
+            cookies kept under its own name. The ones Google and Meta keep
+            under their own addresses (doubleclick.net, facebook.com) are out
+            of its reach, so the line must never grow back into "the Google
+            and Meta cookies are deleted". The ad settings links further down
+            do not clear them either, and the line does not say they do. */}
+        <ul className="space-y-2 mb-4">
+          <Item>
+            Google Analytics, Google Ads and the Meta Pixel do not load.
+          </Item>
+          <Item>
+            No new ad click id is stored, and the ones stored before are
+            deleted.
+          </Item>
+          <Item>
+            The Google and Meta cookies stored under mybusby.com on earlier
+            visits are deleted the next time a page loads. Cookies that Google
+            and Meta keep under their own addresses are not ours to delete: you
+            can clear them in your browser.
+          </Item>
+        </ul>
+        <p className="text-gray-600 mb-3">
+          On our server, while one of these applies:
+        </p>
+        {/* An order is held to the choice that stood when its payment page was
+            opened, not when it was paid. The choice is written onto the
+            checkout at that moment (lib/order-shapes.ts `checkoutMetadata`),
+            because payment happens on Stripe's page and the order can be
+            finished with no browser there to ask. So this line and "The choice
+            counts from" further down speak of opening the payment page. */}
+        <ul className="space-y-2 mb-4">
+          <Item>
+            Google and Meta are sent none of the records described above for
+            a booking, signup or shopping step you make, or for an order whose
+            payment page you open.
+          </Item>
+          <Item>
+            The record we keep of that booking, checkout or signup holds no ad
+            click id and no Google or Meta id.
+          </Item>
+        </ul>
+        <p className="text-gray-600 mb-4">
+          The switch is remembered with a cookie named {COOKIES.optOut} that
+          lasts about {OPT_OUT_MONTHS} months ({OPT_OUT_DAYS} days) and is
+          renewed as you keep visiting. Global Privacy Control and a European
+          time zone are read again on every page. The choice belongs to the
+          browser it was made in: another browser or device needs its own, and
+          clearing your cookies removes the switch.
+        </p>
+        <p className="text-gray-600 mb-4">
+          The choice counts from the moment it is made. A booking you made
+          before then, or an order whose payment page you had already opened,
+          may still be reported as described above. So may a visit to our
+          showroom or a purchase there that follows such a booking.
+        </p>
+        <p className="text-gray-600 mb-6">
+          You can also choose how your information is used for ads in your{" "}
+          <a href="https://adssettings.google.com" className={LINK}>
             Google ad settings
           </a>
           , in your{" "}
-          <a
-            href="https://www.facebook.com/adpreferences"
-            className="text-navy underline hover:text-gold-dark"
-          >
+          <a href="https://www.facebook.com/adpreferences" className={LINK}>
             Meta ad preferences
           </a>{" "}
           and at{" "}
-          <a
-            href="https://www.aboutads.info/choices"
-            className="text-navy underline hover:text-gold-dark"
-          >
+          <a href="https://www.aboutads.info/choices" className={LINK}>
             aboutads.info/choices
           </a>
-          . If your browser sends a Global Privacy Control signal, we leave your
-          contact details out of the booking and order records we send them.
+          .
         </p>
+
+        <h3 className="text-lg font-semibold text-navy mb-3">
+          Companies that run the site for us
+        </h3>
+        <ul className="space-y-2">
+          <Item>
+            Stripe processes payments. You enter your card details on
+            Stripe&apos;s own page, and they do not pass through our website.
+            With each checkout, paid or not, Stripe also keeps the technical
+            details we attach to it, which can include how you found us, your
+            ad click id, the Google and Meta ids of your browser, your IP
+            address and your browser type. The {RETENTION.contextIdsDays}-day
+            removal described above does not reach Stripe&apos;s copy.
+          </Item>
+          <Item>
+            Resend sends our emails: booking confirmations and reminders, the
+            sleep guide, quiz results, and the notices our own team gets about
+            each booking and order.
+          </Item>
+          <Item>
+            Vercel hosts this website, so every request to it passes through
+            Vercel&apos;s servers.
+          </Item>
+          <Item>
+            Neon stores our database of bookings, orders, shopping steps and
+            email signups.
+          </Item>
+          <Item>
+            Microsoft provides the video call. For a video booking we may
+            create a Microsoft Teams meeting, and the calendar entry for it
+            holds your name, email address, phone number and what you wrote on
+            the booking form.
+          </Item>
+        </ul>
       </>
     ),
   },
@@ -170,13 +452,28 @@ const sections = [
           and apps to create a superior, personalized shopping experience. This
           includes your IP address, browsing behavior while on our website,
           browser and device characteristics, and referring URLs. This
-          information is collected using a variety of common technologies,
-          including various types of cookies, Flash cookies, web beacons, and
-          tags.
+          information is collected with cookies, your browser&apos;s own
+          storage, and the tools named under{" "}
+          <a href="#advertising-partners" className={LINK}>
+            Advertising and Analytics Partners
+          </a>{" "}
+          above. Our own code sets three cookies: {COOKIES.optOut}, which
+          remembers a choice not to share your activity for about{" "}
+          {OPT_OUT_MONTHS} months; {COOKIES.internal}, which marks a browser
+          used by our staff for {STAFF_DAYS} days so that its visits are not
+          counted; and {COOKIES.jarTest}, which is written and deleted again
+          in the same moment to find out whether your browser keeps cookies at
+          all, and holds nothing about you. Google&apos;s and Meta&apos;s
+          tools set their own cookies when they load.
         </p>
         <p className="text-gray-600 mb-6">
-          Our websites and mobile applications are not designed to respond to
-          &ldquo;do not track&rdquo; requests from browsers.
+          This website does not act on the older &ldquo;do not track&rdquo;
+          browser setting. It does act on Global Privacy Control, as described
+          under{" "}
+          <a href="#advertising-partners" className={LINK}>
+            Advertising and Analytics Partners
+          </a>{" "}
+          above.
         </p>
 
         <h3 className="text-lg font-semibold text-navy mb-3">
@@ -506,7 +803,7 @@ export default function PrivacyPolicyPage() {
             </div>
 
             <p className="text-sm text-gray-600 mt-10">
-              Last Updated: July 7, 2015
+              Last Updated: December 23, 2026
             </p>
           </div>
         </section>

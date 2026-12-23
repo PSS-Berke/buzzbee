@@ -1,8 +1,9 @@
 import 'server-only';
 import type Stripe from 'stripe';
 import type { ResolvedLineItem } from '@/data/products';
-import { channelLabel, creditedTouch, type Attribution } from './attribution';
 import { insertRefund, insertShopEvent, insertWebOrder } from './db';
+import { saveListedRefunds, stepIsRecorded } from './order-shapes';
+import type { RequestContext } from './request-context';
 import { stripeClient } from './stripe';
 
 // Keeps Busby's own copy of orders, refunds and the shopping steps before them
@@ -12,6 +13,18 @@ import { stripeClient } from './stripe';
 // is logged and given up on. The nightly order check saves whatever was missed.
 //
 // Only the live site writes. Previews may share its database.
+//
+// Who is in the shopping steps (product views, cart adds, checkouts started):
+// shoppers on the live site who are not staff and have not opted out of sharing
+// with Google and Meta. Staff trying the checkout are not shoppers. Opted-out
+// visitors (the site's switch, Global Privacy Control, Europe) are left out of
+// all three steps alike. Their browsers never post a product view or a cart
+// add, so counting only their checkouts would show checkouts that nothing led
+// up to. The rule is lib/order-shapes.ts `stepIsRecorded`.
+//
+// A paid order is always saved, whoever placed it. So the orders can include
+// buyers the steps before them do not: read the steps as how shoppers who can
+// be counted move from one step to the next, not as a count of everyone.
 
 const GIVE_UP_MS = 4000;
 
@@ -93,39 +106,45 @@ export async function saveOrder(session: Stripe.Checkout.Session, paidAt: Date):
 /**
  * Save the refunds Stripe lists for `which`, or update their status. Refunds of
  * payments that are not in our orders table are left out. Never throws.
+ *
+ * Returns whether our record is now whole for `which`: Stripe's list was read
+ * to its end and every refund on it was saved (lib/order-shapes.ts
+ * `saveListedRefunds`). False when a part is missing, and off the live site,
+ * where nothing is saved. The nightly check that reports missed refunds only
+ * works from a whole record.
  */
-export async function saveRefunds(which: Pick<Stripe.RefundListParams, 'payment_intent' | 'created'>): Promise<void> {
-  if (process.env.VERCEL_ENV !== 'production') return;
+export async function saveRefunds(which: Pick<Stripe.RefundListParams, 'payment_intent' | 'created'>): Promise<boolean> {
+  if (process.env.VERCEL_ENV !== 'production') return false;
+  let listed: AsyncIterable<Stripe.Refund>;
   try {
-    for await (const refund of stripeClient().refunds.list({ ...which, limit: 100 })) {
-      const paymentIntentId =
-        typeof refund.payment_intent === 'string' ? refund.payment_intent : refund.payment_intent?.id;
-      if (!paymentIntentId) continue;
-      await save(`refund ${refund.id}`, () =>
-        insertRefund({
-          stripe_refund_id: refund.id,
-          stripe_payment_intent_id: paymentIntentId,
-          amount_cents: refund.amount,
-          status: refund.status ?? 'pending',
-          reason: refund.reason ?? null,
-          refunded_at: new Date(refund.created * 1000).toISOString(),
-        })
-      );
-    }
+    listed = stripeClient().refunds.list({ ...which, limit: 100 });
   } catch (err) {
+    // No Stripe key, say. Nothing was read, so the record is not known to be whole.
     console.error('[shop-record] could not list refunds', err);
+    return false;
   }
+  return saveListedRefunds(listed, (row) => save(`refund ${row.stripe_refund_id}`, () => insertRefund(row)));
 }
 
-/** Save a product view, a cart add or a checkout started. */
+/**
+ * Save a product view, a cart add or a checkout started, with where the visitor
+ * behind `ctx` came from (lib/request-context.ts). The arrival credited and its
+ * plain name are the ones the order itself will carry, so the steps and the
+ * orders line up source by source. No id of the visitor is kept. Nothing is
+ * saved for a staff browser or a visitor who opted out.
+ */
 export async function saveShopStep(step: {
   eventId: string;
   event: 'view' | 'add_to_cart' | 'checkout';
   items: ResolvedLineItem[];
   orderNumber?: string;
-  attribution: Attribution | undefined;
+  ctx: RequestContext;
 }): Promise<void> {
-  const from = creditedTouch(step.attribution);
+  const { ctx } = step;
+  // The live site under its real name only, never a staff browser, and not a
+  // visitor who opted out (see the top of this file).
+  if (!stepIsRecorded(ctx)) return;
+  const from = ctx.credited;
   await save(step.event, () =>
     insertShopEvent({
       event_id: step.eventId,
@@ -139,7 +158,7 @@ export async function saveShopStep(step: {
       })),
       value_cents: step.items.reduce((sum, i) => sum + Math.round(i.price * 100) * i.quantity, 0),
       order_number: step.orderNumber ?? null,
-      channel: from ? channelLabel(from) : null,
+      channel: ctx.channel ?? null,
       utm_source: from?.utm_source ?? null,
       utm_medium: from?.utm_medium ?? null,
       utm_campaign: from?.utm_campaign ?? null,

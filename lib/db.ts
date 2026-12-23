@@ -2,13 +2,32 @@ import 'server-only';
 import { neon, type NeonQueryFunction } from '@neondatabase/serverless';
 import { env } from './env';
 import { SHOP_TABLES } from './shop-tables.mjs';
+import {
+  claimWelcome as claimWelcomeIn,
+  insertSubscribe as insertSubscribeIn,
+  type SubscribeInput,
+} from './signup-queries';
+import type { Q } from './sql-types';
 
 let _sql: NeonQueryFunction<false, false> | null = null;
 
-function sql(): NeonQueryFunction<false, false> {
+/**
+ * The one database connection, made the first time it is needed. Exported so the
+ * marketing tables (lib/marketing-db.ts) share it instead of opening their own.
+ */
+export function sql(): NeonQueryFunction<false, false> {
   if (!_sql) _sql = neon(env.DATABASE_URL);
   return _sql;
 }
+
+/**
+ * The same connection in the shape a file of statements is written against
+ * (lib/sql-types.ts). For statements kept in a file of their own, apart from
+ * this server-only one, so that a test can run the very statement that ships
+ * (lib/signup-queries.ts).
+ */
+const q: Q = async <T>(strings: TemplateStringsArray, ...values: unknown[]) =>
+  (await sql()(strings, ...values)) as T[];
 
 export interface SubscribeRow {
   id: number;
@@ -41,14 +60,6 @@ export interface NotificationRecipient {
   created_at: string;
 }
 
-export interface SubscribeInput {
-  email: string;
-  source: string;
-  utm_source: string | null;
-  utm_medium: string | null;
-  utm_campaign: string | null;
-}
-
 export interface ReservationInput {
   name: string;
   email: string;
@@ -62,40 +73,21 @@ export interface ReservationInput {
 }
 
 /**
- * Record a subscribe row for attribution. Idempotent on (email, source);
- * `inserted` is false when that exact pair already existed. This is just the
- * log — whether to actually send the welcome email is decided by `claimWelcome`.
+ * Record a subscribe row for attribution. `inserted` is false when this address
+ * already signed up through this form. The statement is in
+ * lib/signup-queries.ts, where tests run it; this hands it the live connection.
  */
-export async function insertSubscribe(
-  input: SubscribeInput
-): Promise<{ inserted: boolean }> {
-  const rows = (await sql()`
-    insert into subscribes (email, source, utm_source, utm_medium, utm_campaign)
-    values (${input.email}, ${input.source}, ${input.utm_source}, ${input.utm_medium}, ${input.utm_campaign})
-    on conflict (email, source) do nothing
-    returning id
-  `) as Array<{ id: number }>;
-  return { inserted: rows.length > 0 };
+export function insertSubscribe(input: SubscribeInput): Promise<{ inserted: boolean; id: number | null }> {
+  return insertSubscribeIn(q, input);
 }
 
 /**
- * Atomically claim the one-and-only welcome email for a canonical address.
- * Returns true exactly once per address, for the first caller — every later
- * call (any source, any alias mapping to the same canonical form) returns false.
- *
- * The send-once guarantee lives in the unique constraint, so it is race-proof:
- * concurrent requests for a brand-new victim all hit the same INSERT and only
- * one wins the row. This is what actually closes the mail-bomb vector; a prior
- * SELECT-then-INSERT in the app layer is not atomic on the Neon HTTP driver.
+ * Claim the one-and-only welcome email for a canonical address: true exactly
+ * once per address, false every time after. The statement is in
+ * lib/signup-queries.ts, where tests run it; this hands it the live connection.
  */
-export async function claimWelcome(emailCanonical: string): Promise<boolean> {
-  const rows = (await sql()`
-    insert into welcomed_emails (email_canonical)
-    values (${emailCanonical})
-    on conflict (email_canonical) do nothing
-    returning email_canonical
-  `) as Array<{ email_canonical: string }>;
-  return rows.length > 0;
+export function claimWelcome(emailCanonical: string): Promise<boolean> {
+  return claimWelcomeIn(q, emailCanonical);
 }
 
 export class SlotTakenError extends Error {

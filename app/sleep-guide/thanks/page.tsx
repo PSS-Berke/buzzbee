@@ -2,6 +2,7 @@ import type { Metadata } from 'next';
 import Link from 'next/link';
 import Image from 'next/image';
 import { CheckCircle, ArrowRight } from 'lucide-react';
+import PrivacyChoices from '@/components/privacy/PrivacyChoices';
 
 export const metadata: Metadata = {
   title: 'Thanks — your Sleep Guide is on the way | Busby',
@@ -102,6 +103,9 @@ export default async function ThanksPage({ searchParams }: SearchParams) {
       <footer className="bg-navy text-gray-300 py-8">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 text-center text-sm">
           <p>© {new Date().getFullYear()} Busby. All rights reserved.</p>
+          <p className="mt-2 hover:text-gold transition-colors">
+            <PrivacyChoices variant="link" />
+          </p>
         </div>
       </footer>
     </div>

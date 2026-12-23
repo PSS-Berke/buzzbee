@@ -1,5 +1,6 @@
 import Link from 'next/link';
 import { notFound } from 'next/navigation';
+import { requireAdminPage } from '@/lib/admin-auth';
 import { EMAIL_TEMPLATES } from '../registry';
 
 export const dynamic = 'force-dynamic';
@@ -10,6 +11,7 @@ interface PageProps {
 }
 
 export async function generateMetadata({ params }: PageProps) {
+  await requireAdminPage();
   const { template } = await params;
   const meta = EMAIL_TEMPLATES[template];
   return {
@@ -19,6 +21,7 @@ export async function generateMetadata({ params }: PageProps) {
 }
 
 export default async function EmailPreviewDetailPage({ params }: PageProps) {
+  await requireAdminPage();
   const { template } = await params;
   const meta = EMAIL_TEMPLATES[template];
   if (!meta) notFound();

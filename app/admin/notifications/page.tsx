@@ -5,6 +5,8 @@ import {
   listNotificationRecipients,
   removeNotificationRecipient,
 } from '@/lib/db';
+import { requireAdmin, requireAdminPage } from '@/lib/admin-auth';
+import { RECIPIENT_LABEL_MAX, recipientLabel } from '@/lib/recipient-label';
 import { isValidEmail } from '@/lib/submissions';
 import { env } from '@/lib/env';
 
@@ -18,10 +20,18 @@ export const metadata = {
 
 const PATH = '/admin/notifications';
 
+// Whoever is on this list gets every booking alert, with the customer's name,
+// email, phone and notes in it. So both buttons check for themselves that the
+// request carries the admin password and came from our own admin page
+// (lib/admin-auth.ts), before they read a word of the form. The sign-in box
+// alone is not enough: a signed-in staff browser can be tricked into sending
+// this form from somebody else's site.
+
 async function addRecipient(formData: FormData) {
   'use server';
+  await requireAdmin();
   const email = formData.get('email')?.toString().trim().toLowerCase() ?? '';
-  const label = formData.get('label')?.toString().trim() || null;
+  const label = recipientLabel(formData.get('label'));
   if (!email || !isValidEmail(email)) {
     redirect(`${PATH}?error=email`);
   }
@@ -32,6 +42,7 @@ async function addRecipient(formData: FormData) {
 
 async function removeRecipient(formData: FormData) {
   'use server';
+  await requireAdmin();
   const id = Number(formData.get('id'));
   if (Number.isInteger(id) && id > 0) {
     await removeNotificationRecipient(id);
@@ -59,6 +70,7 @@ export default async function NotificationsPage({
 }: {
   searchParams: Promise<{ error?: string; ok?: string }>;
 }) {
+  await requireAdminPage();
   const { error, ok } = await searchParams;
   const recipients = await listNotificationRecipients();
   const fallback = envFallbackRecipients();
@@ -132,6 +144,7 @@ export default async function NotificationsPage({
             <input
               name="label"
               type="text"
+              maxLength={RECIPIENT_LABEL_MAX}
               placeholder="e.g. Front desk"
               className="w-full px-4 py-2.5 border-2 border-gray-200 rounded-lg focus:border-gold"
             />

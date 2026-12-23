@@ -1,11 +1,14 @@
 'use client';
 
-import { FormEvent, useEffect, useRef, useState } from 'react';
-import { readAttribution } from '@/lib/attribution';
+import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Check, Store, Video } from 'lucide-react';
+import { useHeldComparison } from '@/app/compare/heldComparison';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
 import { openSlotsForDate } from '@/lib/availability';
-import { track } from '@vercel/analytics';
+import { useBookingFunnel } from '@/hooks/useBookingFunnel';
+import { offerSurface } from '@/lib/booking-shapes';
+import { comparableProducts } from '@/lib/compare';
+import { tidyEmail } from '@/lib/plain-email';
 import {
   BOOKING_OFFERS,
   type BookingOffer,
@@ -13,12 +16,6 @@ import {
   SOURCE_IN_PERSON,
   SOURCE_VIRTUAL,
 } from '@/lib/consult';
-
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
 
 const mattressOptions = [
   'Dream',
@@ -31,6 +28,34 @@ const mattressOptions = [
   'Studio Hybrid Firm',
   'Not sure yet',
 ];
+
+/** The address does not change under a form that is on screen, so there is nothing to listen for. */
+const neverChanges = () => () => {};
+const tryInAddress = () => new URLSearchParams(window.location.search).get('try') ?? '';
+
+/**
+ * The beds the address asks this form to tick: "?try=Dream,Studio%20Hybrid",
+ * which is how Compare hands over a comparison that was built there. None
+ * while the server draws the page, and none when the address names none.
+ */
+function useBedsInAddress(): string[] {
+  const asked = useSyncExternalStore(neverChanges, tryInAddress, () => '');
+  return asked.split(',').filter((m) => mattressOptions.includes(m));
+}
+
+/**
+ * The beds of a comparison that began on Shop by Feel, under the names this
+ * form lists them by ("Busby Dream" is "Dream" here). That list is kept in the
+ * page's memory and never put in an address (app/compare/heldComparison.ts),
+ * so it is read from there. A bed the form does not list (the crib mattress,
+ * Studio Go) is left out.
+ */
+function bedsHeld(held: string[] | null): string[] {
+  if (!held) return [];
+  return held
+    .map((slug) => comparableProducts.find((p) => p.slug === slug)?.name.replace(/^Busby /, ''))
+    .filter((name): name is string => name !== undefined && mattressOptions.includes(name));
+}
 
 const MODES: {
   value: ConsultMode;
@@ -70,13 +95,24 @@ const OFFER_SUBMIT_LABEL: Record<BookingOffer, string> = {
  * (e.g. `variant="senior"` on /senior-booking): showroom visits only, saved
  * with that page's source, and the confirmation page is told (`?offer=`) so it
  * tags the conversion as that page's booking. See BOOKING_OFFERS.
+ *
+ * `inPopup` is the same standard form inside the home page pop-up. It books
+ * exactly the same way; the steps are only reported under the pop-up's own
+ * name, so its bookings can be told from those made on /appointment.
  */
 export default function ReserveForm({
   variant = 'standard',
-}: { variant?: 'standard' | BookingOffer } = {}) {
+  inPopup = false,
+}: { variant?: 'standard' | BookingOffer; inPopup?: boolean } = {}) {
   const offer = variant === 'standard' ? undefined : variant;
   const isOffer = offer !== undefined;
   const offerSource = offer ? BOOKING_OFFERS[offer].source : undefined;
+  // Each step of the form is reported (hooks/useBookingFunnel.ts). The pop-up
+  // reports being shown itself, so its form does not report a view as well.
+  const funnel = useBookingFunnel(offer ? offerSurface(offer) : inPopup ? 'home_popup' : 'appointment', {
+    offer,
+    countView: !inPopup,
+  });
   // In-person is the default: the showroom is the thing we actually have, and
   // walking in is what has produced sales. Video is the lower-friction fallback
   // for someone who won't commit to a drive.
@@ -92,52 +128,31 @@ export default function ReserveForm({
   const [slot, setSlot] = useState('');
   const [bookedSlots, setBookedSlots] = useState<string[]>([]);
   const [availabilityState, setAvailabilityState] = useState<'idle' | 'loading' | 'error'>('idle');
-  // Mattresses to try. ?try=Dream,Studio%20Hybrid (from /compare) pre-checks them.
-  const [toTry, setToTry] = useState<string[]>([]);
-  // Held in a ref, not state: it is never rendered, only read at submit time.
-  const gclidRef = useRef('');
-
-  useEffect(() => {
-    const requested = new URLSearchParams(window.location.search).get('try');
-    if (!requested) return;
-    const picks = requested.split(',').filter((m) => mattressOptions.includes(m));
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    if (picks.length) setToTry(picks);
-  }, []);
-
-  // Capture the Google Ads click id so every booking can be traced back to the
-  // exact campaign / keyword that produced it. Persisted for the session so it
-  // survives navigation away from the ad landing URL.
-  useEffect(() => {
-    const KEY = 'bb_gclid';
-    try {
-      const fromUrl = new URLSearchParams(window.location.search).get('gclid');
-      if (fromUrl) {
-        sessionStorage.setItem(KEY, fromUrl);
-        gclidRef.current = fromUrl;
-        return;
-      }
-      const stored = sessionStorage.getItem(KEY);
-      if (stored) gclidRef.current = stored;
-    } catch {
-      /* sessionStorage unavailable — attribution is best effort */
-    }
-  }, []);
-
-  // Count the first time someone starts filling in the form, once per page
-  // load, so each landing page shows how many visitors begin a booking as well
-  // as how many finish one.
-  const startedRef = useRef(false);
-  const onFormStart = () => {
-    if (startedRef.current) return;
-    startedRef.current = true;
-    const page = offer ?? 'standard';
-    window.gtag?.('event', 'booking_form_start', { booking_page: page });
-    if (offer) {
-      window.fbq?.('trackCustom', 'BookingFormStart', { booking_page: page });
-      track('Booking Form Start', { page: BOOKING_OFFERS[offer].name });
-    }
-  };
+  // Mattresses to try. The visitor who comes from Compare finds its beds ticked
+  // already: the ones named in the address (?try=Dream,Studio%20Hybrid), or,
+  // when the address names none, the ones of a comparison that began on Shop
+  // by Feel, which is only ever in the page's memory.
+  //
+  // That second list follows from what the visitor said about their body. It
+  // is used for the ticks on screen and nothing else: it is not copied into an
+  // address, an event or the browser's storage. The booking itself carries
+  // whatever is ticked when the visitor sends the form, as it always has.
+  //
+  // Only the form on /appointment reads it, which is where Compare's "Try
+  // these in the showroom" leads. The list stays in memory for as long as the
+  // visitor moves about the site without a full page load, and the home page's
+  // pop-up or a landing page's form, opened later, must not come up with beds
+  // ticked that nobody asked that form to tick. A visitor who reaches
+  // /appointment another way while the list is held (the header's link, say)
+  // does find them ticked: it is the page they would have been sent to, the
+  // beds are the ones they were just comparing, and every tick is in plain sight.
+  const inAddress = useBedsInAddress();
+  const held = useHeldComparison();
+  const fromShopByFeel = variant === 'standard' && !inPopup ? bedsHeld(held) : [];
+  const arrivedWith = inAddress.length ? inAddress : fromShopByFeel;
+  // The visitor's own ticks, from the first box they touch. Null until then.
+  const [ownTicks, setOwnTicks] = useState<string[] | null>(null);
+  const toTry = ownTicks ?? arrivedWith;
 
   const fetchAvailability = async (forDate: string) => {
     if (!forDate) {
@@ -184,7 +199,7 @@ export default function ReserveForm({
     const data = new FormData(form);
 
     const name = data.get('name')?.toString().trim() || '';
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
     const phone = data.get('phone')?.toString().trim() || '';
     const errors: { name?: string; email?: string; phone?: string } = {};
     if (!name) errors.name = 'Please enter your name.';
@@ -202,6 +217,7 @@ export default function ReserveForm({
     }
     setFieldErrors(errors);
     if (errors.name || errors.email || errors.phone) {
+      funnel.failed('validation', mode);
       (errors.name ? nameInputRef : errors.email ? emailInputRef : phoneInputRef).current?.focus();
       return;
     }
@@ -213,8 +229,6 @@ export default function ReserveForm({
       name,
       email,
       phone,
-      gclid: gclidRef.current,
-      attribution: readAttribution(),
       date,
       timeSlot: slot,
       mattresses: toTry,
@@ -223,62 +237,33 @@ export default function ReserveForm({
       source: offerSource ?? (isVirtual ? SOURCE_VIRTUAL : SOURCE_IN_PERSON),
     };
 
-    try {
-      const res = await fetch('/api/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const json = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        code?: string;
-        leadSent?: boolean;
-        eventId?: string;
-      };
-      if (!json.ok) {
-        if (res.status === 409 || json.code === 'slot_taken') {
-          // Someone grabbed the slot between page-load and submit. Refresh
-          // availability so the picker greys it out, and prompt user to retry.
-          await fetchAvailability(date);
-          setSlot('');
-        }
-        setStatus('error');
-        setErrorMsg(
-          res.status === 409 || json.code === 'slot_taken'
-            ? 'That time was just taken by someone else — your selection was cleared, please pick another slot.'
-            : json.error ||
-                'Something went wrong on our end. Try once more, or email showroom@mybusby.com.'
-        );
-        return;
-      }
-      window.gtag?.(
-        'event',
-        offer
-          ? `${BOOKING_OFFERS[offer].gaEvent}_submit`
-          : isVirtual
-            ? 'virtual_consult_submit'
-            : 'store_reserve_submit'
-      );
-      // Full page load (not router.push) so gtag.js re-runs and fires a page_view
-      // for /appointment/confirmed. The tag only configures on initial document
-      // load, so a client-side navigation would leave the Google Ads URL-based
-      // conversion trigger unfired. Date and slot ride along to personalise the
-      // page; email deliberately does not — it is PII and would land in GA.
-      const params = new URLSearchParams({
-        date: payload.date,
-        slot: payload.timeSlot,
-        mode,
-      });
-      if (offer) params.set('offer', offer);
-      // The server already sent the GA4 conversion; the page must not repeat it.
-      if (json.leadSent) params.set('lead', 'server');
-      if (json.eventId) params.set('eid', json.eventId);
-      window.location.assign(`/appointment/confirmed?${params}`);
-    } catch {
+    // Where the visitor came from and the form's own key are added on the way
+    // out (lib/booking-client.ts).
+    const result = await funnel.send(payload, mode);
+    if (result.kind === 'unreachable') {
       setStatus('error');
       setErrorMsg('We couldn’t reach the server. Try once more, or email showroom@mybusby.com.');
+      return;
     }
+    if (result.kind === 'refused') {
+      const taken = result.code === 'slot_taken';
+      if (taken) {
+        // Someone grabbed the slot between page-load and submit. Refresh
+        // availability so the picker greys it out, and prompt user to retry.
+        await fetchAvailability(date);
+        setSlot('');
+      }
+      setStatus('error');
+      setErrorMsg(
+        taken
+          ? 'That time was just taken by someone else — your selection was cleared, please pick another slot.'
+          : result.error ||
+              'Something went wrong on our end. Try once more, or email showroom@mybusby.com.'
+      );
+      return;
+    }
+    // Saved. The confirmation page takes it from here, and does the counting.
+    funnel.confirm(result.reply, { date: payload.date, slot: payload.timeSlot, mode });
   };
 
   const canSubmit =
@@ -296,8 +281,8 @@ export default function ReserveForm({
       className="bg-white rounded-2xl p-6 md:p-8 border-2 border-gold/15 shadow-sm space-y-5"
       aria-live="polite"
       noValidate
-      onFocusCapture={onFormStart}
-      onChangeCapture={onFormStart}
+      onFocusCapture={funnel.start}
+      onChangeCapture={funnel.start}
     >
       <input
         type="hidden"
@@ -325,7 +310,10 @@ export default function ReserveForm({
                 key={m.value}
                 type="button"
                 aria-pressed={selected}
-                onClick={() => setMode(m.value)}
+                onClick={() => {
+                  if (m.value !== mode) funnel.modeToggled(m.value);
+                  setMode(m.value);
+                }}
                 className={[
                   'min-h-11 text-left rounded-xl border-2 px-4 py-3 transition-colors',
                   selected
@@ -422,7 +410,11 @@ export default function ReserveForm({
             min={earliestBookingDate()}
             max={latestBookingDate()}
             value={dateInput}
-            onChange={(e) => setDateInput(e.target.value)}
+            onChange={(e) => {
+              const picked = e.target.value;
+              setDateInput(picked);
+              if (picked && !bookingDateError(picked)) funnel.datePicked(picked);
+            }}
             aria-invalid={dateError ? true : undefined}
             aria-describedby={dateError ? 'reserve-date-error' : undefined}
             className="date-input w-full px-4 py-3 border-2 border-gray-200 rounded-xl focus:border-gold transition-colors"
@@ -464,7 +456,10 @@ export default function ReserveForm({
                   type="button"
                   disabled={taken}
                   aria-pressed={selected}
-                  onClick={() => setSlot(s)}
+                  onClick={() => {
+                    funnel.slotPicked(date, s);
+                    setSlot(s);
+                  }}
                   className={[
                     'min-h-11 px-3 py-2.5 rounded-full border-2 text-sm transition-colors',
                     taken
@@ -497,9 +492,13 @@ export default function ReserveForm({
                 name="mattresses"
                 value={m}
                 checked={toTry.includes(m)}
-                onChange={(e) =>
-                  setToTry((t) => (e.target.checked ? [...t, m] : t.filter((x) => x !== m)))
-                }
+                onChange={(e) => {
+                  const { checked } = e.target;
+                  setOwnTicks((own) => {
+                    const ticked = own ?? arrivedWith;
+                    return checked ? [...ticked, m] : ticked.filter((x) => x !== m);
+                  });
+                }}
                 className="peer sr-only"
               />
               <Check className="hidden w-4 h-4 peer-checked:inline-block" aria-hidden="true" />

@@ -17,7 +17,7 @@ const beds = ['nod', 'dream', 'studio-12', 'studio-hybrid'].map((slug) => {
 // they're the ones checkout charges.
 export default function SaleSlide() {
   return (
-    <div data-slide="sale" className="relative w-full overflow-hidden bg-coral text-white">
+    <div data-slide="sale" data-track-zone="hero_sale" className="relative w-full overflow-hidden bg-coral text-white">
       {/* Decorative light behind the headline. */}
       <div
         aria-hidden="true"
@@ -39,6 +39,7 @@ export default function SaleSlide() {
           <div className="mt-7 flex flex-col gap-3 sm:flex-row">
             <Link
               href="/products"
+              data-track="hero_sale_shop"
               className="group/go inline-flex min-h-11 items-center justify-center gap-2 rounded-full bg-white px-7 py-3 text-lg font-bold text-coral transition-colors hover:bg-paper"
             >
               Shop the sale
@@ -49,6 +50,7 @@ export default function SaleSlide() {
             </Link>
             <a
               href="#quick-book"
+              data-track="hero_try_in_elmhurst"
               className="inline-flex min-h-11 items-center justify-center rounded-full border-2 border-white px-7 py-3 font-semibold text-white transition-colors hover:bg-white/10"
             >
               Try them in Elmhurst
@@ -61,6 +63,7 @@ export default function SaleSlide() {
             <li key={product.slug}>
               <Link
                 href={`/products/${product.slug}`}
+                data-track="hero_sale_bed"
                 className="group/bed flex h-full flex-col overflow-hidden rounded-sm bg-white text-navy shadow-lg transition-transform hover:-translate-y-1 motion-reduce:transition-none"
               >
                 <div className="relative aspect-[4/3] bg-white">

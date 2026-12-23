@@ -1,16 +1,12 @@
 'use client';
 
-import { FormEvent, useEffect, useRef, useState } from 'react';
-import { readAttribution } from '@/lib/attribution';
+import { FormEvent, useRef, useState } from 'react';
 import { Loader2 } from 'lucide-react';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
 import { useAvailability } from '@/hooks/useAvailability';
-
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
+import { useBookingFunnel } from '@/hooks/useBookingFunnel';
+import { SOURCE_FITTING } from '@/lib/consult';
+import { tidyEmail } from '@/lib/plain-email';
 
 type Status = 'idle' | 'submitting' | 'error';
 
@@ -21,6 +17,8 @@ interface FieldErrors {
 }
 
 export default function FittingForm() {
+  // Each step of the form is reported (hooks/useBookingFunnel.ts).
+  const funnel = useBookingFunnel('book_a_fitting');
   const [status, setStatus] = useState<Status>('idle');
   const [errorMsg, setErrorMsg] = useState('');
   // The raw value of the date input. `date` is that value only once it's a
@@ -30,31 +28,11 @@ export default function FittingForm() {
   const date = dateError ? '' : dateInput;
   const [slot, setSlot] = useState('');
   const { openSlots, booked, state: availability, refresh } = useAvailability(date);
-  // Held in a ref, not state: it is never rendered, only read at submit time.
-  const gclidRef = useRef('');
   const [fieldErrors, setFieldErrors] = useState<FieldErrors>({});
 
   const nameRef = useRef<HTMLInputElement>(null);
   const phoneRef = useRef<HTMLInputElement>(null);
   const emailRef = useRef<HTMLInputElement>(null);
-
-  // Persist the Google Ads click id for the session so the lead can be traced
-  // back to the exact campaign and search term that produced it.
-  useEffect(() => {
-    const KEY = 'bb_gclid';
-    try {
-      const fromUrl = new URLSearchParams(globalThis.location.search).get('gclid');
-      if (fromUrl) {
-        sessionStorage.setItem(KEY, fromUrl);
-        gclidRef.current = fromUrl;
-        return;
-      }
-      const stored = sessionStorage.getItem(KEY);
-      if (stored) gclidRef.current = stored;
-    } catch {
-      /* best effort */
-    }
-  }, []);
 
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
@@ -62,7 +40,7 @@ export default function FittingForm() {
 
     const name = data.get('name')?.toString().trim() || '';
     const phone = data.get('phone')?.toString().trim() || '';
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
 
     const errors: FieldErrors = {};
     if (!name) errors.name = 'Please enter your name.';
@@ -74,6 +52,7 @@ export default function FittingForm() {
     }
     setFieldErrors(errors);
     if (errors.name || errors.phone || errors.email) {
+      funnel.failed('validation', 'in-person');
       (errors.name ? nameRef : errors.phone ? phoneRef : emailRef).current?.focus();
       return;
     }
@@ -81,58 +60,44 @@ export default function FittingForm() {
     setStatus('submitting');
     setErrorMsg('');
 
-    const payload = {
-      name,
-      email,
-      phone,
-      date,
-      timeSlot: slot,
-      notes: data.get('notes')?.toString() || '',
-      bb_check: data.get('bb_check')?.toString() || '',
-      source: 'book-a-fitting',
-      gclid: gclidRef.current,
-      attribution: readAttribution(),
-    };
-
-    try {
-      const res = await fetch('/api/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const json = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        code?: string;
-        leadSent?: boolean;
-        eventId?: string;
-      };
-      if (!json.ok) {
-        if (res.status === 409 || json.code === 'slot_taken') {
-          // Someone booked it between page load and submit. Refresh so the
-          // picker greys it out, and make the visitor choose again.
-          await refresh(date);
-          setSlot('');
-        }
-        setStatus('error');
-        setErrorMsg(
-          res.status === 409 || json.code === 'slot_taken'
-            ? 'That time was just taken. Your selection was cleared, please pick another.'
-            : json.error || 'Something went wrong on our end. Try once more, or call (844) 886-1640.'
-        );
-        return;
-      }
-      window.gtag?.('event', 'fitting_request_submit');
-      // Full page load, not a client-side push, so gtag.js re-runs and the
-      // URL-based Google Ads conversion on /appointment/confirmed actually fires.
-      const params = new URLSearchParams({ date, slot });
-      if (json.leadSent) params.set('lead', 'server');
-      if (json.eventId) params.set('eid', json.eventId);
-      globalThis.location.assign(`/appointment/confirmed?${params}`);
-    } catch {
+    // Where the visitor came from and the form's own key are added on the way
+    // out (lib/booking-client.ts).
+    const result = await funnel.send(
+      {
+        name,
+        email,
+        phone,
+        date,
+        timeSlot: slot,
+        notes: data.get('notes')?.toString() || '',
+        bb_check: data.get('bb_check')?.toString() || '',
+        source: SOURCE_FITTING,
+      },
+      'in-person'
+    );
+    if (result.kind === 'unreachable') {
       setStatus('error');
       setErrorMsg('We couldn’t reach the server. Try once more, or call (844) 886-1640.');
+      return;
     }
+    if (result.kind === 'refused') {
+      const taken = result.code === 'slot_taken';
+      if (taken) {
+        // Someone booked it between page load and submit. Refresh so the
+        // picker greys it out, and make the visitor choose again.
+        await refresh(date);
+        setSlot('');
+      }
+      setStatus('error');
+      setErrorMsg(
+        taken
+          ? 'That time was just taken. Your selection was cleared, please pick another.'
+          : result.error || 'Something went wrong on our end. Try once more, or call (844) 886-1640.'
+      );
+      return;
+    }
+    // Saved. The confirmation page takes it from here, and does the counting.
+    funnel.confirm(result.reply, { date, slot, mode: 'in-person' });
   };
 
   const inputClass =
@@ -144,6 +109,8 @@ export default function FittingForm() {
       className="bg-white rounded-2xl p-6 md:p-8 border-2 border-gold/15 shadow-lg space-y-5"
       aria-live="polite"
       noValidate
+      onFocusCapture={funnel.start}
+      onChangeCapture={funnel.start}
     >
       <input
         type="checkbox"
@@ -238,7 +205,11 @@ export default function FittingForm() {
           min={earliestBookingDate()}
           max={latestBookingDate()}
           value={dateInput}
-          onChange={(e) => setDateInput(e.target.value)}
+          onChange={(e) => {
+            const picked = e.target.value;
+            setDateInput(picked);
+            if (picked && !bookingDateError(picked)) funnel.datePicked(picked);
+          }}
           aria-invalid={dateError ? true : undefined}
           aria-describedby={dateError ? 'fit-date-error' : undefined}
           className={`date-input ${inputClass}`}
@@ -280,7 +251,10 @@ export default function FittingForm() {
                   type="button"
                   disabled={taken}
                   aria-pressed={selected}
-                  onClick={() => setSlot(s)}
+                  onClick={() => {
+                    funnel.slotPicked(date, s);
+                    setSlot(s);
+                  }}
                   className={[
                     'min-h-11 px-3 py-2.5 rounded-full border-2 text-sm transition-colors',
                     taken

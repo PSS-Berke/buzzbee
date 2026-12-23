@@ -2,21 +2,28 @@
 
 import { FormEvent, useRef, useState } from 'react';
 import { Check, Loader2, Mail } from 'lucide-react';
-
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
+import { readAttribution } from '@/lib/attribution';
+import { optOutNote } from '@/lib/privacy';
+import { trackSignup } from '@/lib/events';
+import { tidyEmail } from '@/lib/plain-email';
+import type { SignupSource } from '@/lib/signup-shapes';
 
 type Status = 'idle' | 'submitting' | 'done' | 'error';
 
 interface QuizEmailCaptureProps {
   productSlug: string;
-  productName: string;
   firmness: string;
-  headline: string;
+  /**
+   * No longer used or sent. The server looks the bed's name up itself, so the
+   * email can only ever say what our own product list says. Still accepted so
+   * the result screen that passes them keeps working.
+   */
+  productName?: string;
+  headline?: string;
 }
+
+/** The name this form saves a signup under (lib/signup-shapes.ts). */
+const SOURCE: SignupSource = 'quiz-result';
 
 /**
  * Email capture at the END of the quiz, not in front of it.
@@ -27,12 +34,7 @@ interface QuizEmailCaptureProps {
  * than a PDF. That also gives the ad account a retargetable audience with real
  * intent, which is the whole point of the post-Labor-Day pivot.
  */
-export default function QuizEmailCapture({
-  productSlug,
-  productName,
-  firmness,
-  headline,
-}: QuizEmailCaptureProps) {
+export default function QuizEmailCapture({ productSlug, firmness }: QuizEmailCaptureProps) {
   const [status, setStatus] = useState<Status>('idle');
   const [errorMsg, setErrorMsg] = useState('');
   const inputRef = useRef<HTMLInputElement>(null);
@@ -40,7 +42,7 @@ export default function QuizEmailCapture({
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
 
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       setStatus('error');
@@ -58,20 +60,28 @@ export default function QuizEmailCapture({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           email,
-          source: 'quiz-result',
+          source: SOURCE,
           bb_check: data.get('bb_check')?.toString() || '',
-          quiz: { productSlug, productName, firmness, headline },
+          // Only which bed and which firmness, for the email itself. The answers
+          // that led there never leave the page, and the server saves neither.
+          quiz: { productSlug, firmness },
+          // Where this visitor came from (the ad or link), saved next to the signup.
+          attribution: readAttribution(),
+          ...optOutNote(),
         }),
       });
-      const json = (await res.json()) as { ok: boolean; error?: string };
+      const json = (await res.json()) as { ok: boolean; inserted?: boolean; error?: string };
       if (!json.ok) {
         setStatus('error');
         setErrorMsg(json.error || 'Something went wrong. Try once more.');
         return;
       }
-      // Secondary conversion only. Never make this a primary bidding target —
+      // Secondary conversion only. Never make this a primary bidding target:
       // Google would go and find people who like filling in forms.
-      window.gtag?.('event', 'quiz_email_capture');
+      // Counted only when the server says this address is new here. Asking for
+      // the result a second time sends the email again and counts nothing.
+      // The event says which form, never which bed.
+      if (json.inserted === true) trackSignup({ method: 'quiz_result' });
       setStatus('done');
     } catch {
       setStatus('error');

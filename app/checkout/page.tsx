@@ -7,6 +7,7 @@ import { ArrowLeft, ArrowRight, ShoppingBag, Lock } from 'lucide-react';
 import { toTrackItem, useCart } from '@/contexts/CartContext';
 import WasPrice from '@/components/product/WasPrice';
 import { regularPriceFor } from '@/data/products';
+import { tidyEmail } from '@/lib/plain-email';
 import { trackBeginCheckout } from '@/lib/track';
 
 export default function CheckoutPage() {
@@ -127,7 +128,16 @@ export default function CheckoutPage() {
                     name="email"
                     autoComplete="email"
                     value={email}
-                    onChange={(e) => setEmail(e.target.value)}
+                    onChange={(e) => {
+                      // The browser itself refuses an address pasted with an
+                      // unseen mark at an end, and names a symbol the buyer
+                      // cannot see. So the tidied address goes into the box.
+                      // Capitals alone are left as typed: changing the text
+                      // moves the cursor to the end, in the middle of a word.
+                      const typed = e.target.value;
+                      const tidied = tidyEmail(typed);
+                      setEmail(tidied === typed.toLowerCase() ? typed : tidied);
+                    }}
                     required
                     className="w-full px-4 py-3 rounded-2xl border-2 border-gray-300 focus:border-gold transition-colors text-navy placeholder-gray-600"
                     placeholder="you@example.com"

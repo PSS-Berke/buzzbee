@@ -1,6 +1,11 @@
 // The build-your-own comparison is addressed by URL: /compare?m=dream,studio-hybrid.
-// Anything that hands a selection to /compare (Shop by Feel, product pages)
-// should build the link with compareHref so the format lives in one place.
+// Anything that puts a selection in that address builds the link with
+// compareHref, so the format lives in one place.
+//
+// Shop by Feel does not put its selection there. The beds it matches follow
+// from what the visitor said about their body, and a page's address is sent to
+// Google and Meta. So it leaves the list in page memory for Compare
+// (app/compare/heldComparison.ts) and opens plain /compare.
 
 import { getProductsByLine, type Product } from '@/data/products';
 

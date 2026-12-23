@@ -1,7 +1,8 @@
 'use client';
 
-import { useState } from 'react';
+import { useRef, useState } from 'react';
 import { ArrowLeft, ArrowRight } from 'lucide-react';
+import { trackQuiz } from '@/lib/events';
 import QuizProgress from '@/components/quiz/QuizProgress';
 import QuizQuestion from '@/components/quiz/QuizQuestion';
 import QuizResult from '@/components/quiz/QuizResult';
@@ -14,6 +15,9 @@ export default function QuizPage() {
   const [currentQuestionIndex, setCurrentQuestionIndex] = useState(0);
   const [answers, setAnswers] = useState<QuizAnswers>({});
   const [result, setResult] = useState<QuizResultType | null>(null);
+  // What this run of the quiz has already reported, so going back and forward
+  // again does not count a start or a question twice. Cleared by a retake.
+  const reported = useRef({ start: false, steps: new Set<number>() });
 
   const currentQuestion = quizQuestions[currentQuestionIndex];
   const isLastQuestion = currentQuestionIndex === quizQuestions.length - 1;
@@ -27,10 +31,20 @@ export default function QuizPage() {
   };
 
   const handleNext = () => {
+    // Reported when the visitor moves on, not on each tap: an answer can be
+    // changed until then. Only the question's number is sent. Which answer was
+    // picked says something about a person's body, and never leaves the page.
+    const step = currentQuestionIndex + 1;
+    if (!reported.current.steps.has(step)) {
+      reported.current.steps.add(step);
+      trackQuiz('step', { step_number: step });
+    }
     if (isLastQuestion) {
       const quizResult = calculateResult(answers);
       setResult(quizResult);
       setState('result');
+      // That a result was shown, not which mattress it was.
+      trackQuiz('complete');
     } else {
       setCurrentQuestionIndex((prev) => prev + 1);
     }
@@ -49,10 +63,17 @@ export default function QuizPage() {
     setCurrentQuestionIndex(0);
     setResult(null);
     setState('intro');
+    trackQuiz('retake');
+    reported.current = { start: false, steps: new Set() };
   };
 
   const handleStart = () => {
     setState('questions');
+    // Back to this screen and Start again is still the same run.
+    if (!reported.current.start) {
+      reported.current.start = true;
+      trackQuiz('start');
+    }
   };
 
   return (

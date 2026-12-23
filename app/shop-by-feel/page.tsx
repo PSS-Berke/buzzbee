@@ -1,8 +1,9 @@
 'use client';
 
-import { useState } from 'react';
+import { useState, type MouseEvent } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
+import { useRouter } from 'next/navigation';
 import {
   ArrowRight,
   Moon,
@@ -16,7 +17,8 @@ import {
   Plus,
   X,
 } from 'lucide-react';
-import { comparableProducts, compareHref, MAX_COMPARE } from '@/lib/compare';
+import { comparableProducts, MAX_COMPARE } from '@/lib/compare';
+import { dropComparison, holdComparison } from '@/app/compare/heldComparison';
 import LineTag from '@/components/product/LineTag';
 import StudioGoNudge from '@/components/studio-go/StudioGoNudge';
 import type { Product } from '@/data/products';
@@ -185,6 +187,7 @@ function CategoryCard({
 }
 
 export default function ShopByFeelPage() {
+  const router = useRouter();
   const [position, setPosition] = useState<string | null>(null);
   const [concerns, setConcerns] = useState<string[]>([]);
   const [compare, setCompare] = useState<string[]>([]);
@@ -203,8 +206,27 @@ export default function ShopByFeelPage() {
       c.includes(slug) ? c.filter((s) => s !== slug) : c.length >= MAX_COMPARE ? c : [...c, slug],
     );
 
+  // Clicks on this page are counted by a fixed name per link and nothing else.
+  // What someone picked ("My back bothers me") and which beds it matched say
+  // something about their body, so neither is ever part of a name.
+  //
+  // For the same reason the beds are never put in an address. The two controls
+  // that carry a list to Compare leave it in this page's memory
+  // (app/compare/heldComparison.ts) and open plain /compare: "/compare?m=..."
+  // would be sent to Google and Meta as the address of the page that opens.
+  //
+  // They are buttons, not links, because that memory belongs to this tab. A
+  // link can be opened in a new tab (middle click, long press), and the new tab
+  // would show Compare's usual two beds under a label that promised the
+  // visitor's own. A button can only open Compare here, where the list is.
+  const openCompare = (slugs: string[]) => (event: MouseEvent<HTMLButtonElement>) => {
+    holdComparison(slugs);
+    // A press something else has already called off moves nowhere, as with a link.
+    if (!event.defaultPrevented) router.push('/compare');
+  };
+
   return (
-    <div className="min-h-screen bg-[#faf8f5] linen-texture relative">
+    <div data-track-zone="shop_by_feel" className="min-h-screen bg-[#faf8f5] linen-texture relative">
       {/* Warm ambient glow - like soft lamplight */}
       <div
         className="fixed inset-0 pointer-events-none z-0"
@@ -326,6 +348,7 @@ export default function ShopByFeelPage() {
                         <div className="mt-auto flex gap-2 pt-5">
                           <Link
                             href={`/products/${p.slug}`}
+                            data-track="shop_by_feel_view"
                             className="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-navy px-4 text-sm font-medium text-white hover:bg-navy-light"
                           >
                             View<span className="sr-only"> {p.name}</span>
@@ -353,17 +376,24 @@ export default function ShopByFeelPage() {
               {matches.length > RESULTS_SHOWN && (
                 <p className="mt-4 text-sm text-gray-600">
                   {matches.length - RESULTS_SHOWN} more also fit.{' '}
-                  <Link href={compareHref(matches.slice(0, MAX_COMPARE).map((m) => m.product.slug))} className="font-semibold text-navy underline">
+                  <button
+                    type="button"
+                    onClick={openCompare(matches.slice(0, MAX_COMPARE).map((m) => m.product.slug))}
+                    data-track="shop_by_feel_compare_top"
+                    className="cursor-pointer font-semibold text-navy underline"
+                  >
                     Compare your top {MAX_COMPARE}
-                  </Link>{' '}
+                  </button>{' '}
                   or{' '}
-                  <Link href="/products" className="font-semibold text-navy underline">
+                  <Link href="/products" data-track="shop_by_feel_browse_all" className="font-semibold text-navy underline">
                     browse them all
                   </Link>
                   .
                 </p>
               )}
-              <StudioGoNudge className="mt-6" />
+              <div data-track="shop_by_feel_studio_go" className="mt-6">
+                <StudioGoNudge />
+              </div>
             </>
           )}
         </section>
@@ -372,8 +402,12 @@ export default function ShopByFeelPage() {
         <div className="text-center pt-4">
           <p className="text-gray-600 mb-6">Not sure yet? That&apos;s okay too.</p>
           <div className="flex flex-col sm:flex-row items-center justify-center gap-6">
+            {/* "Your own" starts from Compare's usual pair, not from a list left
+                for it by an earlier press on this page. */}
             <Link
               href="/compare"
+              onClick={dropComparison}
+              data-track="shop_by_feel_build_comparison"
               className="inline-flex items-center gap-2 px-6 py-3 bg-navy text-white rounded-full font-medium hover:bg-navy-light transition-colors"
             >
               Build your own comparison
@@ -381,6 +415,7 @@ export default function ShopByFeelPage() {
             </Link>
             <Link
               href="/quiz"
+              data-track="shop_by_feel_quiz"
               className="inline-flex items-center gap-2 text-gray-600 hover:text-navy transition-colors"
             >
               Or take our full sleep quiz
@@ -427,13 +462,15 @@ export default function ShopByFeelPage() {
                 Pick 1 more
               </span>
             ) : (
-              <Link
-                href={compareHref(compare)}
-                className="inline-flex min-h-11 items-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-white hover:bg-navy-dark"
+              <button
+                type="button"
+                onClick={openCompare(compare)}
+                data-track="shop_by_feel_compare"
+                className="inline-flex min-h-11 cursor-pointer items-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-white hover:bg-navy-dark"
               >
                 Compare {compared.length}
                 <ArrowRight className="h-4 w-4" aria-hidden="true" />
-              </Link>
+              </button>
             )}
           </div>
         </div>

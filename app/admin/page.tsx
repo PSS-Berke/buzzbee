@@ -1,4 +1,5 @@
 import Link from 'next/link';
+import { requireAdminPage } from '@/lib/admin-auth';
 import { listReservations, listSubscribes, listWebOrders, summarizeShopByChannel } from '@/lib/db';
 import { formatSlot } from '@/lib/slots';
 import { formatPhone } from '@/lib/submissions';
@@ -52,20 +53,25 @@ function fmtMoney(cents: number): string {
 
 const SUMMARY_DAYS = 30;
 
-/** Null when the read failed, so the rest of the page still shows. */
-function orNull<T>(read: Promise<T>): Promise<T | null> {
+/**
+ * Null when the read failed, so the rest of the page still shows. Each of the
+ * four tables is read this way: one that cannot be loaded says so in its own
+ * place and the other three are still there.
+ */
+function orNull<T>(what: string, read: Promise<T>): Promise<T | null> {
   return read.catch((err) => {
-    console.error('[admin] could not load orders', err);
+    console.error(`[admin] could not load ${what}`, err);
     return null;
   });
 }
 
 export default async function AdminPage() {
+  await requireAdminPage();
   const [subs, reservs, orders, channels] = await Promise.all([
-    listSubscribes(200),
-    listReservations(200),
-    orNull(listWebOrders(200)),
-    orNull(summarizeShopByChannel(SUMMARY_DAYS)),
+    orNull('subscribes', listSubscribes(200)),
+    orNull('reservations', listReservations(200)),
+    orNull('orders', listWebOrders(200)),
+    orNull('step counts', summarizeShopByChannel(SUMMARY_DAYS)),
   ]);
 
   return (
@@ -196,14 +202,15 @@ export default async function AdminPage() {
         </section>
 
         <section className="mb-12">
-          <h2 className="text-xl font-serif text-navy mb-1">Shopping by source, last {SUMMARY_DAYS} days</h2>
+          {/* The heading says it outright: five views by one shopper are five here. */}
+          <h2 className="text-xl font-serif text-navy mb-1">Step counts (events, not visitors)</h2>
           <p className="text-sm text-gray-600 mb-3">
-            How many times each step happened, by where the visitor came from. Sales are after refunds, tax included.
+            Last {SUMMARY_DAYS} days, by where the visitor came from. Sales are after refunds, tax included.
           </p>
           <div
             tabIndex={0}
             role="region"
-            aria-label="Shopping by source table"
+            aria-label="Step counts table"
             className="bg-white rounded-xl border border-gray-200 overflow-x-auto"
           >
             <table className="w-full text-sm">
@@ -213,7 +220,16 @@ export default async function AdminPage() {
                   <th className="px-4 py-3 font-semibold text-navy text-right">Product views</th>
                   <th className="px-4 py-3 font-semibold text-navy text-right">Added to cart</th>
                   <th className="px-4 py-3 font-semibold text-navy text-right">Checkouts started</th>
-                  <th className="px-4 py-3 font-semibold text-navy text-right">Orders</th>
+                  {/* The two halves of a row are not counted alike: a step is only saved for a
+                      shopper who may be counted, and an order is always saved. So a row can show
+                      more orders than checkouts. Said on the heading itself, where the pointer
+                      rests when the number looks wrong; the dotted line shows there is more to read. */}
+                  <th
+                    title="Every order, staff and opted-out shoppers included"
+                    className="px-4 py-3 font-semibold text-navy text-right"
+                  >
+                    <span className="underline decoration-dotted underline-offset-4 cursor-help">Orders</span>
+                  </th>
                   <th className="px-4 py-3 font-semibold text-navy text-right">Sales</th>
                 </tr>
               </thead>
@@ -242,7 +258,7 @@ export default async function AdminPage() {
 
         <section className="mb-12">
           <h2 className="text-xl font-serif text-navy mb-3">
-            Subscribes <span className="text-gray-600 text-base">({subs.length})</span>
+            Subscribes <span className="text-gray-600 text-base">({subs?.length ?? '—'})</span>
           </h2>
           <div
             tabIndex={0}
@@ -260,14 +276,14 @@ export default async function AdminPage() {
                 </tr>
               </thead>
               <tbody>
-                {subs.length === 0 && (
+                {!subs?.length && (
                   <tr>
                     <td colSpan={4} className="px-4 py-8 text-center text-gray-600">
-                      No signups yet.
+                      {subs ? 'No signups yet.' : 'Signups could not be loaded. Try again in a minute.'}
                     </td>
                   </tr>
                 )}
-                {subs.map((s) => (
+                {subs?.map((s) => (
                   <tr key={s.id} className="border-b border-gray-100 last:border-0">
                     <td className="px-4 py-2.5 text-gray-600 whitespace-nowrap">
                       {fmtDate(s.created_at)}
@@ -287,7 +303,7 @@ export default async function AdminPage() {
 
         <section>
           <h2 className="text-xl font-serif text-navy mb-3">
-            Reservations <span className="text-gray-600 text-base">({reservs.length})</span>
+            Reservations <span className="text-gray-600 text-base">({reservs?.length ?? '—'})</span>
           </h2>
           <div
             tabIndex={0}
@@ -307,14 +323,14 @@ export default async function AdminPage() {
                 </tr>
               </thead>
               <tbody>
-                {reservs.length === 0 && (
+                {!reservs?.length && (
                   <tr>
                     <td colSpan={6} className="px-4 py-8 text-center text-gray-600">
-                      No reservations yet.
+                      {reservs ? 'No reservations yet.' : 'Reservations could not be loaded. Try again in a minute.'}
                     </td>
                   </tr>
                 )}
-                {reservs.map((r) => (
+                {reservs?.map((r) => (
                   <tr key={r.id} className="border-b border-gray-100 last:border-0 align-top">
                     <td className="px-4 py-2.5 text-navy whitespace-nowrap">
                       <div className="font-medium">{fmtVisitDate(r.preferred_date)}</div>

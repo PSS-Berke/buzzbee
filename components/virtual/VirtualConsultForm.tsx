@@ -1,18 +1,13 @@
 'use client';
 
 import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from 'react';
-import { readAttribution } from '@/lib/attribution';
 import { Loader2 } from 'lucide-react';
+import { useBookingFunnel } from '@/hooks/useBookingFunnel';
 import { SOURCE_VIRTUAL_NATIONAL } from '@/lib/consult';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
 import { openSlotsForDate } from '@/lib/availability';
 import { chicagoWallClockToUtc } from '@/lib/calendar';
-
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
+import { tidyEmail } from '@/lib/plain-email';
 
 type Status = 'idle' | 'submitting' | 'error';
 
@@ -106,6 +101,8 @@ function localDayNote(date: string, slot: string): string | null {
 }
 
 export default function VirtualConsultForm() {
+  // Each step of the form is reported (hooks/useBookingFunnel.ts).
+  const funnel = useBookingFunnel('virtual_consultation');
   const [status, setStatus] = useState<Status>('idle');
   const [errorMsg, setErrorMsg] = useState('');
   // The raw value of the date input. `date` is that value only once it's a
@@ -120,28 +117,10 @@ export default function VirtualConsultForm() {
   // Server renders with no zone and the client fills it in on hydration, so the
   // two first renders agree and React swaps in the real value without a warning.
   const zone = useSyncExternalStore(subscribeToNothing, clientZone, serverZone);
-  // Held in a ref, not state: never rendered, only read at submit time.
-  const gclidRef = useRef('');
 
   const nameRef = useRef<HTMLInputElement>(null);
   const emailRef = useRef<HTMLInputElement>(null);
   const phoneRef = useRef<HTMLInputElement>(null);
-
-  useEffect(() => {
-    const KEY = 'bb_gclid';
-    try {
-      const fromUrl = new URLSearchParams(globalThis.location.search).get('gclid');
-      if (fromUrl) {
-        sessionStorage.setItem(KEY, fromUrl);
-        gclidRef.current = fromUrl;
-        return;
-      }
-      const stored = sessionStorage.getItem(KEY);
-      if (stored) gclidRef.current = stored;
-    } catch {
-      /* best effort */
-    }
-  }, []);
 
   const fetchAvailability = async (forDate: string) => {
     if (!forDate) {
@@ -177,7 +156,7 @@ export default function VirtualConsultForm() {
     const data = new FormData(e.currentTarget);
 
     const name = data.get('name')?.toString().trim() || '';
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
     const phone = data.get('phone')?.toString().trim() || '';
 
     const errors: FieldErrors = {};
@@ -190,6 +169,7 @@ export default function VirtualConsultForm() {
     }
     setFieldErrors(errors);
     if (errors.name || errors.email || errors.phone) {
+      funnel.failed('validation', 'virtual');
       (errors.name ? nameRef : errors.email ? emailRef : phoneRef).current?.focus();
       return;
     }
@@ -197,60 +177,46 @@ export default function VirtualConsultForm() {
     setStatus('submitting');
     setErrorMsg('');
 
-    const payload = {
-      name,
-      email,
-      phone,
-      date,
-      timeSlot: slot,
-      // The zone rides in the notes so whoever runs the call knows which clock
-      // the customer was reading when they picked.
-      notes: [data.get('notes')?.toString() || '', zone.tz ? `Customer timezone: ${zone.tz}` : '']
-        .filter(Boolean)
-        .join('\n\n'),
-      bb_check: data.get('bb_check')?.toString() || '',
-      source: SOURCE_VIRTUAL_NATIONAL,
-      gclid: gclidRef.current,
-      attribution: readAttribution(),
-    };
-
-    try {
-      const res = await fetch('/api/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      const json = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        code?: string;
-        leadSent?: boolean;
-        eventId?: string;
-      };
-      if (!json.ok) {
-        if (res.status === 409 || json.code === 'slot_taken') {
-          await fetchAvailability(date);
-          setSlot('');
-        }
-        setStatus('error');
-        setErrorMsg(
-          res.status === 409 || json.code === 'slot_taken'
-            ? 'That time was just taken. Your selection was cleared, please pick another.'
-            : json.error || 'Something went wrong on our end. Try once more, or call (844) 886-1640.'
-        );
-        return;
-      }
-      window.gtag?.('event', 'virtual_consult_submit');
-      // Full page load, not a client-side push, so gtag.js re-runs and the
-      // URL-based Google Ads conversion on /appointment/confirmed actually fires.
-      const params = new URLSearchParams({ date, slot, mode: 'virtual' });
-      if (json.leadSent) params.set('lead', 'server');
-      if (json.eventId) params.set('eid', json.eventId);
-      globalThis.location.assign(`/appointment/confirmed?${params}`);
-    } catch {
+    // Where the visitor came from and the form's own key are added on the way
+    // out (lib/booking-client.ts).
+    const result = await funnel.send(
+      {
+        name,
+        email,
+        phone,
+        date,
+        timeSlot: slot,
+        // The zone rides in the notes so whoever runs the call knows which clock
+        // the customer was reading when they picked.
+        notes: [data.get('notes')?.toString() || '', zone.tz ? `Customer timezone: ${zone.tz}` : '']
+          .filter(Boolean)
+          .join('\n\n'),
+        bb_check: data.get('bb_check')?.toString() || '',
+        source: SOURCE_VIRTUAL_NATIONAL,
+      },
+      'virtual'
+    );
+    if (result.kind === 'unreachable') {
       setStatus('error');
       setErrorMsg('We couldn’t reach the server. Try once more, or call (844) 886-1640.');
+      return;
     }
+    if (result.kind === 'refused') {
+      const taken = result.code === 'slot_taken';
+      if (taken) {
+        await fetchAvailability(date);
+        setSlot('');
+      }
+      setStatus('error');
+      setErrorMsg(
+        taken
+          ? 'That time was just taken. Your selection was cleared, please pick another.'
+          : result.error || 'Something went wrong on our end. Try once more, or call (844) 886-1640.'
+      );
+      return;
+    }
+    // Saved. The confirmation page takes it from here, and does the counting.
+    funnel.confirm(result.reply, { date, slot, mode: 'virtual' });
   };
 
   const inputClass =
@@ -268,6 +234,8 @@ export default function VirtualConsultForm() {
       className="bg-white rounded-2xl p-6 md:p-8 border-2 border-gold/15 shadow-lg space-y-5"
       aria-live="polite"
       noValidate
+      onFocusCapture={funnel.start}
+      onChangeCapture={funnel.start}
     >
       <input
         type="checkbox"
@@ -364,7 +332,11 @@ export default function VirtualConsultForm() {
           min={earliestBookingDate()}
           max={latestBookingDate()}
           value={dateInput}
-          onChange={(e) => setDateInput(e.target.value)}
+          onChange={(e) => {
+            const picked = e.target.value;
+            setDateInput(picked);
+            if (picked && !bookingDateError(picked)) funnel.datePicked(picked);
+          }}
           aria-invalid={dateError ? true : undefined}
           aria-describedby={dateError ? 'vc-date-error' : undefined}
           className={`date-input ${inputClass}`}
@@ -412,7 +384,10 @@ export default function VirtualConsultForm() {
                   type="button"
                   disabled={taken}
                   aria-pressed={selected}
-                  onClick={() => setSlot(s)}
+                  onClick={() => {
+                    funnel.slotPicked(date, s);
+                    setSlot(s);
+                  }}
                   className={[
                     'min-h-11 px-2.5 py-2.5 rounded-xl border-2 text-sm leading-tight transition-colors',
                     taken

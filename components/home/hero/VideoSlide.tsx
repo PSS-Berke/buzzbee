@@ -121,7 +121,7 @@ export default function VideoSlide({
   };
 
   return (
-    <div data-slide="video" className="relative flex w-full flex-col bg-navy text-white">
+    <div data-slide="video" data-track-zone="hero_video" className="relative flex w-full flex-col bg-navy text-white">
       {/* Takes whatever height the tallest slide sets on desktop. Navy behind it
           blends with the video's end card and fills any leftover space. */}
       <div className="relative aspect-video lg:aspect-auto lg:flex-1">
@@ -183,6 +183,8 @@ export default function VideoSlide({
             <SlideButtons
               href={`/products/${bed.product.slug}`}
               label={bed.button}
+              // One name whichever bed is on screen: the product page it opens says which.
+              track="hero_video_see_bed"
               className="shrink-0 sm:flex-row lg:flex-col"
             />
           </div>

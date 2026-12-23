@@ -12,6 +12,7 @@ import {
 import { elmhurstStore, formatAddress } from '@/data/store';
 import { formatSlot, isValidSlot } from '@/lib/slots';
 import { parseMode, parseOffer } from '@/lib/consult';
+import { BOOKING_EVENT_ID_RE } from '@/lib/tracking-config';
 import { Video } from 'lucide-react';
 import BookingConfirmedTracker from '@/components/booking/BookingConfirmedTracker';
 
@@ -59,11 +60,10 @@ export default async function AppointmentConfirmedPage({
     slot?: string;
     mode?: string;
     offer?: string;
-    lead?: string;
     eid?: string;
   }>;
 }) {
-  const { date, slot, mode, offer: offerParam, lead, eid } = await searchParams;
+  const { date, slot, mode, offer: offerParam, eid } = await searchParams;
 
   const prettyDate = date ? formatBookedDate(date) : null;
   const prettySlot = slot && isValidSlot(slot) ? formatSlot(slot) : null;
@@ -85,13 +85,12 @@ export default async function AppointmentConfirmedPage({
       />
 
       <div className="relative z-10 max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 pt-16 pb-24">
+        {/* Counts the booking, once, and only for the browser that just made it.
+            The address only names the booking; what is counted comes from the
+            note the form left (lib/handoff.ts), so a shared or reloaded link
+            counts nothing. */}
         <BookingConfirmedTracker
-          date={date}
-          slot={slot}
-          mode={isVirtual ? 'virtual' : 'in-person'}
-          offer={offer}
-          serverLead={lead === 'server'}
-          eventId={eid && /^booking-\d+$/.test(eid) ? eid : undefined}
+          eid={typeof eid === 'string' && BOOKING_EVENT_ID_RE.test(eid) ? eid : undefined}
         />
         {/* ── Confirmation ── */}
         <div className="text-center mb-12">

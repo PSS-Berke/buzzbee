@@ -1,6 +1,7 @@
 import 'server-only';
 import type { NextRequest } from 'next/server';
 import { bumpRateLimit, cleanupRateLimits } from './db';
+import { underLimitWith, type LimitAnswer } from './rate-limit-steps';
 
 export interface RateLimitDecision {
   allowed: boolean;
@@ -13,12 +14,20 @@ export interface RateLimitDecision {
 // recipient (not the IP) so a single victim address can't be mail-bombed across
 // many source IPs. Note: fixed-window allows up to ~2x the limit across a window
 // boundary — acceptable here given the headroom.
+//
+// `quizEmail` is keyed on the canonical recipient too, for the same reason.
+// The privacy switch (/api/privacy) has no bucket on purpose: it does no
+// database work, and a limit would add a database write to every call.
 export const LIMITS = {
   subscribe: { limit: 8, windowSec: 600 }, // 8 / 10 min per IP
   reserve: { limit: 6, windowSec: 600 }, // 6 / 10 min per IP
   reserveEmail: { limit: 5, windowSec: 86_400 }, // 5 / day per recipient address
+  quizEmail: { limit: 3, windowSec: 86_400 }, // 3 / day per recipient address (the quiz's "your match" email)
   availability: { limit: 60, windowSec: 60 }, // 60 / min per IP (fires on each date change)
   track: { limit: 60, windowSec: 600 }, // 60 / 10 min per IP (product views and cart adds)
+  checkout: { limit: 20, windowSec: 600 }, // 20 / 10 min per IP (each press of the pay button opens a Stripe session)
+  confirm: { limit: 30, windowSec: 600 }, // 30 / 10 min per IP (each load of the order-confirmed page asks Stripe for the order)
+  go: { limit: 60, windowSec: 60 }, // 60 / min per IP (short links: mybusby.com/go/...)
 } as const;
 
 /**
@@ -67,4 +76,14 @@ export async function rateLimit(
     console.error(`[rate-limit] ${name} check failed, allowing request`, err);
     return { allowed: true, remaining: limit, resetSec: windowSec };
   }
+}
+
+/**
+ * `rateLimit` for a route a customer is waiting on (the way to payment, the
+ * order-confirmed page): the answer comes within two seconds, and a limiter
+ * that is slow or down lets everyone through (lib/rate-limit-steps.ts has the
+ * rule, where tests run it). Never throws.
+ */
+export function underLimit(name: keyof typeof LIMITS, identifier: string): Promise<LimitAnswer> {
+  return underLimitWith(() => rateLimit(name, identifier));
 }
