@@ -235,6 +235,7 @@ const NO_RECORD: OriginColumns = {
   utm_id: null,
   campaign_id: null,
   ad_id: null,
+  referrer: null,
   landing: null,
   page: null,
   device: null,
@@ -259,6 +260,7 @@ function record(next: () => number, path: Touch[], page: string): OriginColumns 
     utm_id: credited.utm_id ?? null,
     campaign_id: credited.campaign_id ?? null,
     ad_id: credited.ad_id ?? null,
+    referrer: credited.referrer ?? null,
     landing: credited.landing ?? null,
     page,
     device: pick(next, DEVICES),
@@ -335,6 +337,8 @@ function sampleDay(today: string, daysAgo: number): SampleDay {
     const hour = pick(next, HOURS);
     const subtotal = between(next, 399, 2299) * 100;
     const discount = next() < 0.35 ? Math.round(subtotal * 0.1) : 0;
+    // What the customer paid: the goods and the sales tax on them.
+    const total = Math.round((subtotal - discount) * 1.1);
     const refund = sureOrder && i === 0 ? 1 : next();
     out.orders.push({
       ...(next() < 0.1 ? { ...NO_RECORD, channel: 'Google ad' } : record(next, samplePath(next, day, hour), '/checkout')),
@@ -343,8 +347,9 @@ function sampleDay(today: string, daysAgo: number): SampleDay {
       at: showroomMoment(day, hour, between(next, 0, 59)),
       subtotal_cents: subtotal,
       discount_cents: discount,
-      // A full refund hands back tax too, a partial one a part of the price.
-      refunded_cents: refund < 0.05 ? Math.round((subtotal - discount) * 1.1) : refund < 0.1 ? 10_000 : 0,
+      total_cents: total,
+      // A full refund, or $100 of the goods with its tax.
+      refunded_cents: refund < 0.05 ? total : refund < 0.1 ? 11_000 : 0,
     });
   }
 

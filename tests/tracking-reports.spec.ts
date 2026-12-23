@@ -13,6 +13,7 @@ import {
   WAIT_BUCKETS,
   adPlatform,
   addDays,
+  addMonths,
   bookingTimes,
   buildOverview,
   campaignKey,
@@ -28,7 +29,9 @@ import {
   fmtDay,
   fmtHour,
   fmtMoney,
+  fmtSpan,
   groupFromChannelName,
+  groupLabel,
   groupRows,
   onlineSaleCents,
   parseReportParams,
@@ -46,6 +49,8 @@ import {
   stateLabel,
   toConversions,
   totals,
+  trendGrain,
+  trendSeries,
   type Conversion,
   type Metrics,
   type PeriodRows,
@@ -54,8 +59,11 @@ import {
 } from '../lib/marketing-report-math';
 import {
   MAX_REPORT_ROWS,
+  TooManyRows,
   bookingRows,
   conversionRows,
+  orderRows,
+  signupRows,
   spendRows,
   type BookingReportRow,
   type OrderReportRow,
@@ -132,6 +140,7 @@ const NO_RECORD: OriginColumns = {
   utm_id: null,
   campaign_id: null,
   ad_id: null,
+  referrer: null,
   landing: null,
   page: null,
   device: null,
@@ -154,6 +163,7 @@ function record(credited: Touch, group: string, channel: string, rest: Partial<O
     utm_id: credited.utm_id ?? null,
     campaign_id: credited.campaign_id ?? null,
     ad_id: credited.ad_id ?? null,
+    referrer: credited.referrer ?? null,
     landing: credited.landing ?? null,
     ...rest,
   };
@@ -239,9 +249,11 @@ const ORDERS: OrderReportRow[] = [
     order_number: 'BB-261203-AAAAAA',
     day: '2026-12-03',
     at: '2026-12-04T02:00:00Z',
+    // $900 of goods after the discount, and $90 of tax. $50 of the goods went back, with its $5 of tax.
     subtotal_cents: 100_000,
     discount_cents: 10_000,
-    refunded_cents: 5_000,
+    total_cents: 99_000,
+    refunded_cents: 5_500,
   },
   {
     // No tracking record: what the order itself kept is used. Refunded in full, tax included.
@@ -252,7 +264,8 @@ const ORDERS: OrderReportRow[] = [
     at: '2026-12-01T20:00:00Z',
     subtotal_cents: 50_000,
     discount_cents: 0,
-    refunded_cents: 54_000,
+    total_cents: 55_000,
+    refunded_cents: 55_000,
   },
 ];
 
@@ -335,6 +348,9 @@ const WEEK_TOTALS = {
   spend: 19_000,
   cost: 3_800,
 };
+
+/** The three tiles that never show a change: what staff enter after the visit. */
+const NOT_COMPARED = ['showed', 'bought', 'showroom'];
 
 /** The table by channel under "Last ad or link". */
 function expectChannelTable(rows: ReportRow[]) {
@@ -459,6 +475,18 @@ test.describe('showroom days', () => {
     expect(daysIn('2026-12-03', '2026-12-02')).toEqual([]);
   });
 
+  test('counting in months: the same day of the month, or the last day of a shorter month', () => {
+    expect(addMonths('2026-12-03', -1)).toBe('2026-11-03');
+    expect(addMonths('2026-12-03', -12)).toBe('2025-12-03');
+    expect(addMonths('2026-01-15', -1)).toBe('2025-12-15');
+    expect(addMonths('2026-11-30', 3)).toBe('2027-02-28');
+    expect(addMonths('2026-03-31', -1)).toBe('2026-02-28');
+    expect(addMonths('2028-03-31', -1)).toBe('2028-02-29');
+    expect(addMonths('2026-03-31', -2)).toBe('2026-01-31');
+    expect(addMonths('2026-05-31', -1)).toBe('2026-04-30');
+    expect(addMonths('2026-12-03', 0)).toBe('2026-12-03');
+  });
+
   test('a range ends today in Chicago and is compared with the same number of days before it', () => {
     // 11:30 PM on Dec 3 in Chicago: UTC already says Dec 4.
     const now = new Date('2026-12-04T05:30:00Z');
@@ -499,11 +527,28 @@ test.describe('what each number means', () => {
     expect(outcome('showed', 'showroom', 90_000)).toMatchObject({ showed: true, bought: false, showroomCents: 0 });
   });
 
-  test('online sales are the goods after discount and refunds, never below zero', () => {
+  test('online sales are the goods after discount and refunds, and the tax in a refund is not taken off the goods', () => {
+    const order = (subtotal: number, discount: number, total: number, refunded: number) =>
+      onlineSaleCents({ subtotal_cents: subtotal, discount_cents: discount, total_cents: total, refunded_cents: refunded });
+    expect(order(50_000, 0, 55_000, 0)).toBe(50_000);
+    // $1,000 of goods and $80 of tax. $216 went back: $200 of goods and its $16 of tax. $800 of goods were kept.
+    expect(order(100_000, 0, 108_000, 21_600)).toBe(80_000);
+    // The same with a discount and shipping in the payment.
+    expect(order(100_000, 10_000, 99_000, 5_500)).toBe(85_000);
+    expect(order(40_000, 0, 40_000 + 3_200 + 4_800, 12_000)).toBe(30_000);
+    // The whole payment went back: none of the goods are left, whatever the tax and shipping were.
+    expect(order(50_000, 0, 55_000, 55_000)).toBe(0);
+    expect(order(50_000, 5_000, 52_650, 52_650)).toBe(0);
+    // More refunded than was paid (it should not happen): nothing, never less than nothing.
+    expect(order(50_000, 0, 55_000, 60_000)).toBe(0);
+    // Always whole cents.
+    expect(order(9_999, 0, 10_799, 3_333)).toBe(6_913);
+    // What was paid is not known: the whole refund comes off the goods, and never below zero.
     expect(onlineSaleCents({ subtotal_cents: 100_000, discount_cents: 10_000, refunded_cents: 5_000 })).toBe(85_000);
-    expect(onlineSaleCents({ subtotal_cents: 50_000, discount_cents: 0, refunded_cents: 0 })).toBe(50_000);
-    // A full refund hands back tax and shipping too, which were never counted.
     expect(onlineSaleCents({ subtotal_cents: 50_000, discount_cents: 0, refunded_cents: 54_000 })).toBe(0);
+    expect(onlineSaleCents({ subtotal_cents: 50_000, discount_cents: 0, refunded_cents: 54_000, total_cents: 0 })).toBe(0);
+    // A discount larger than the goods is no sale, not a negative one.
+    expect(order(1_000, 2_000, 0, 0)).toBe(0);
     expect(convs.filter((c) => c.kind === 'order').map((c) => c.onlineCents)).toEqual([85_000, 0]);
   });
 
@@ -599,7 +644,9 @@ test.describe('who gets the credit', () => {
     // The bookmark and our own email stand back, so the one real arrival keeps it all.
     expect(creditsFor(gAd, 'linear')).toEqual([{ weight: 1, group: 'Paid Search', touch: googleAd, saved: true }]);
     expect(creditsFor(emailed, 'linear')).toEqual([{ weight: 1, group: 'Paid Social', touch: instagramAd, saved: true }]);
-    const three = { ...search, path: [instagramAd, googleSearch, googleAd], storedGroup: 'Paid Search' as const };
+    const [three] = toConversions({
+      bookings: [{ ...BOOKINGS[0], touches: [instagramAd, googleSearch, { ...googleAd, at: '2026-12-02T18:00:00.000Z' }] }],
+    });
     const shares = creditsFor(three, 'linear');
     expect(shares.map((s) => s.group)).toEqual(['Paid Social', 'Organic Search', 'Paid Search']);
     expect(shares.reduce((sum, s) => sum + s.weight, 0)).toBeCloseTo(1, 12);
@@ -620,26 +667,127 @@ test.describe('who gets the credit', () => {
     const [conv] = toConversions({ bookings: [old] });
     for (const c of CREDITS) expect(creditsFor(conv, c.key)).toEqual([{ weight: 1, group: 'Paid Social', touch: after, saved: true }]);
     // And it still meets its platform's spend, by the name saved with it and the campaign id on its link.
-    const tagged: BookingReportRow = { ...old, touches: [{ ...after, campaign_id: '120210000000001' }] };
+    const withId: Touch = { ...after, campaign_id: '120210000000001' };
+    const tagged: BookingReportRow = { ...old, ...record(withId, 'Paid Social', 'Instagram ad', { touches: [withId] }) };
     const rows = groupRows(toConversions({ bookings: [tagged] }), SPEND, { credit: 'last', by: 'campaign' });
     expect(row(rows, 'Spring Sale Video')).toMatchObject({ bookings: 1, spend: 6_000, cost: 6_000 });
     // An earlier arrival of the same visitor has no saved channel to fall back on.
-    const two: BookingReportRow = { ...old, touches: [after, { ...googleAd, at: '2026-08-01T15:30:00.000Z' }], channel_group: 'Paid Search', channel: 'Google ad' };
-    expect(creditsFor(toConversions({ bookings: [two] })[0], 'first').map((c) => c.group)).toEqual(['Organic Social']);
+    const later: Touch = { ...googleAd, at: '2026-08-01T15:30:00.000Z' };
+    const two: BookingReportRow = { ...old, ...record(later, 'Paid Search', 'Google ad', { touches: [after, later] }) };
+    const [twice] = toConversions({ bookings: [two] });
+    expect(creditsFor(twice, 'first')).toEqual([{ weight: 1, group: 'Organic Social', touch: after }]);
+    expect(creditsFor(twice, 'last')).toEqual([{ weight: 1, group: 'Paid Search', touch: later, saved: true }]);
+  });
+
+  test('an ad visit whose link had no tags is still the credited one once its click id is gone', () => {
+    // A Google search first, then a Google ad whose link carried a click id and
+    // nothing else. After 100 days the ad visit is a landing page and a time: it
+    // reads like a bookmark. The record saved with the booking still says "Google ad".
+    const search: Touch = { referrer: 'https://www.google.com/', landing: '/blog', at: '2026-06-01T15:00:00.000Z' };
+    const adThen: Touch = { gclid: 'click-g-9', landing: '/sale-booking', at: '2026-06-03T15:00:00.000Z' };
+    const adNow: Touch = { landing: adThen.landing, at: adThen.at };
+    const booking: BookingReportRow = {
+      ...record(adThen, 'Paid Search', 'Google ad', { touches: [search, adNow], page: '/sale-booking' }),
+      id: 10,
+      day: '2026-06-03',
+      at: '2026-06-03T16:00:00Z',
+      ...NO_OUTCOME,
+    };
+    const [conv] = toConversions({ bookings: [booking] });
+    expect(creditsFor(conv, 'last')).toEqual([{ weight: 1, group: 'Paid Search', touch: adNow, saved: true }]);
+    // The first visit was the search, and it is not given the ad's channel.
+    expect(creditsFor(conv, 'first')).toEqual([{ weight: 1, group: 'Organic Search', touch: search }]);
+    // Shared: the search gets its half.
+    expect(creditsFor(conv, 'linear')).toEqual([
+      { weight: 0.5, group: 'Organic Search', touch: search },
+      { weight: 0.5, group: 'Paid Search', touch: adNow, saved: true },
+    ]);
+    const landing = (credit: ReportParams['credit']) =>
+      groupRows([conv], [], { credit, by: 'landing' }).map((r) => [r.label, r.bookings]).sort();
+    expect(landing('last')).toEqual([['/sale-booking', 1]]);
+    expect(landing('first')).toEqual([['/blog', 1]]);
+    expect(landing('linear')).toEqual([
+      ['/blog', 0.5],
+      ['/sale-booking', 0.5],
+    ]);
+    const channel = (credit: ReportParams['credit']) =>
+      groupRows([conv], [], { credit, by: 'channel' }).map((r) => [r.label, r.bookings]).sort();
+    expect(channel('first')).toEqual([['Organic Search', 1]]);
+    expect(channel('linear')).toEqual([
+      ['Organic Search', 0.5],
+      ['Paid Search', 0.5],
+    ]);
+    // With the click id still there (a newer booking) the answers are the same.
+    const [fresh] = toConversions({ bookings: [{ ...booking, touches: [search, adThen] }] });
+    expect(creditsFor(fresh, 'linear').map((c) => [c.group, c.weight])).toEqual([
+      ['Organic Search', 0.5],
+      ['Paid Search', 0.5],
+    ]);
+    expect(creditsFor(fresh, 'first').map((c) => c.group)).toEqual(['Organic Search']);
+  });
+
+  test('two arrivals that look alike: the later one is the credited one, as the site credits the latest', () => {
+    const early: Touch = { ...googleSearch, at: '2026-12-01T15:00:00.000Z' };
+    const late: Touch = { ...googleSearch, at: '2026-12-02T15:00:00.000Z' };
+    const booking: BookingReportRow = { ...BOOKINGS[1], ...record(late, 'Organic Search', 'Google search (not an ad)', { touches: [early, late] }) };
+    const [conv] = toConversions({ bookings: [booking] });
+    expect(creditsFor(conv, 'last')).toEqual([{ weight: 1, group: 'Organic Search', touch: late, saved: true }]);
+    expect(creditsFor(conv, 'first')).toEqual([{ weight: 1, group: 'Organic Search', touch: early }]);
+    // A saved value is the first 200 characters of the arrival's own, and still finds it.
+    const long: Touch = { utm_source: 'newsletter', utm_medium: 'email', utm_campaign: 'c'.repeat(250), landing: '/', at: '2026-12-02T15:00:00.000Z' };
+    const [cut] = toConversions({
+      bookings: [{ ...BOOKINGS[1], ...record({ ...long, utm_campaign: 'c'.repeat(200) }, 'Email', 'Email', { touches: [googleSearch, long] }) }],
+    });
+    expect(creditsFor(cut, 'last')).toEqual([{ weight: 1, group: 'Email', touch: long, saved: true }]);
+  });
+
+  test('a list of arrivals that does not hold the saved one: the saved record takes it all, under every rule', () => {
+    // The record says a Google ad. Neither arrival in the list is that ad.
+    const odd: BookingReportRow = { ...BOOKINGS[0], touches: [instagramAd, googleSearch] };
+    const [conv] = toConversions({ bookings: [odd] });
+    for (const c of CREDITS) {
+      expect(creditsFor(conv, c.key), c.key).toEqual([
+        {
+          weight: 1,
+          group: 'Paid Search',
+          touch: {
+            utm_source: 'google',
+            utm_medium: 'cpc',
+            utm_campaign: 'mattress-store-search',
+            utm_content: 'showroom-visit',
+            utm_term: 'mattress store near me',
+            utm_id: '21334455667',
+            landing: '/sale-booking',
+          },
+          saved: true,
+        },
+      ]);
+    }
+    // It still finds its campaign's spend, by the id saved with it.
+    const rows = groupRows([conv], SPEND, { credit: 'first', by: 'campaign' });
+    expect(row(rows, 'Mattress Store Search')).toMatchObject({ bookings: 1, bought: 1, spend: 12_000, cost: 12_000 });
   });
 
   test('only bookmarks and our own emails in the path: then they are all there is to credit', () => {
     // The site saved such a booking as a direct visit, and that is what "last" shows.
-    const lonely = { ...gAd, path: [bookmark, ownEmail], storedGroup: 'Direct' as const };
-    expect(creditsFor(lonely, 'last').map((c) => c.group)).toEqual(['Direct']);
-    expect(creditsFor(lonely, 'first').map((c) => c.group)).toEqual(['Direct']);
+    const [lonely] = toConversions({
+      bookings: [
+        {
+          ...BOOKINGS[0],
+          ...record(bookmark, 'Direct', 'Direct visit, typed the address or a bookmark', { touches: [bookmark, ownEmail] }),
+        },
+      ],
+    });
+    expect(creditsFor(lonely, 'last')).toEqual([{ weight: 1, group: 'Direct', touch: bookmark, saved: true }]);
+    expect(creditsFor(lonely, 'first')).toEqual([{ weight: 1, group: 'Direct', touch: bookmark, saved: true }]);
     expect(creditsFor(lonely, 'linear').map((c) => [c.group, c.weight])).toEqual([
       ['Direct', 0.5],
-      ['Direct', 0.5],
+      ['Own', 0.5],
     ]);
     // Nothing usable was saved: each arrival is sorted here.
     const unsaved: Conversion = { ...lonely, storedGroup: UNKNOWN };
     expect(creditsFor(unsaved, 'linear').map((c) => c.group)).toEqual(['Direct', 'Own']);
+    expect(creditsFor(unsaved, 'last').map((c) => c.group)).toEqual(['Own']);
   });
 
   test('no path: all of it goes to the saved channel, under every rule', () => {
@@ -825,15 +973,122 @@ test.describe('the table', () => {
   test('spend follows a campaign into the channel its visits came in under', () => {
     // The same Google campaign, but its links are tagged as banner ads: its spend belongs to Display.
     const banner: Touch = { ...googleAd, utm_medium: 'display' };
-    const booking: BookingReportRow = { ...BOOKINGS[0], touches: [banner], channel_group: 'Display' };
+    const booking: BookingReportRow = { ...BOOKINGS[0], ...record(banner, 'Display', 'Google ad', { touches: [banner] }) };
     const rows = groupRows(toConversions({ bookings: [booking] }), SPEND, { credit: 'last', by: 'channel' });
-    expect(row(rows, 'Display')).toMatchObject({ bookings: 1, spend: 12_000, cost: 12_000 });
+    expect(row(rows, 'Banner ads')).toMatchObject({ key: 'g:Display', bookings: 1, spend: 12_000, cost: 12_000 });
     expect(row(rows, 'Paid Search')).toBeUndefined();
     // Nobody arrived through the Meta campaigns here: they sit where Meta ads usually land.
     expect(row(rows, 'Paid Social')).toMatchObject({ bookings: 0, spend: 7_000, cost: null });
     // A platform this file has no usual channel for.
     const radio = groupRows([], [spendLine('2026-12-01', 'Local Radio', 'morning show', 'Morning Show', 500)], { credit: 'last', by: 'channel' });
-    expect(radio).toEqual([expect.objectContaining({ label: 'Paid Other', spend: 500, bookings: 0 })]);
+    expect(radio).toEqual([expect.objectContaining({ key: 'g:Paid Other', label: 'Other ads', spend: 500, bookings: 0 })]);
+  });
+
+  test('a channel is shown under a name that says what is in it', () => {
+    expect(groupLabel('Display')).toBe('Banner ads');
+    expect(groupLabel('Paid Other')).toBe('Other ads');
+    expect(groupLabel('Referral')).toBe('Link on another site');
+    expect(groupLabel('Direct')).toBe('Typed the address or a bookmark');
+    expect(groupLabel('Offline')).toBe('QR codes, mailers, TV');
+    expect(groupLabel('Own')).toBe('Our own emails and print');
+    // The rest already read plainly and keep the names Google Analytics uses.
+    for (const group of ['Paid Search', 'Paid Social', 'Organic Search', 'Email', 'SMS', 'AI Assistant', UNKNOWN, STAFF] as const) {
+      expect(groupLabel(group)).toBe(group);
+    }
+    const visit = (touch: Touch, group: string, name: string): BookingReportRow => ({
+      ...BOOKINGS[1],
+      ...record(touch, group, name, { touches: [touch] }),
+    });
+    const rows = groupRows(
+      toConversions({
+        bookings: [
+          visit({ landing: '/' }, 'Direct', 'Direct visit, typed the address or a bookmark'),
+          visit({ referrer: 'https://www.yelp.com/', landing: '/' }, 'Referral', 'Yelp'),
+          visit({ utm_source: 'mailer', utm_medium: 'direct_mail', landing: '/sale-booking' }, 'Offline', 'Mailer'),
+          visit(ownEmail, 'Own', 'Email'),
+        ],
+      }),
+      [],
+      { credit: 'last', by: 'channel' }
+    );
+    expect(rows.map((r) => r.label).sort()).toEqual([
+      'Link on another site',
+      'Our own emails and print',
+      'QR codes, mailers, TV',
+      'Typed the address or a bookmark',
+    ]);
+    // Every channel name fits the one line the table gives a short name.
+    for (const group of [...new Set(rows.map((r) => r.label))]) expect(group.length).toBeLessThanOrEqual(32);
+  });
+
+  test('by campaign, a visit that was not an ad never lands on a paid campaign of the same name', () => {
+    // $100 of Meta spend on "Spring Sale". One booking through the ad, one
+    // through an ordinary Facebook post tagged with the same campaign name, and
+    // one through an email that names it too.
+    const spend = [spendLine('2026-12-02', 'meta', '777', 'Spring Sale', 10_000)];
+    const ad: Touch = { fbclid: 'click-f-7', utm_source: 'facebook', utm_medium: 'cpc', utm_campaign: 'SPRING SALE', landing: '/sale-booking' };
+    const post: Touch = { utm_source: 'facebook', utm_medium: 'social', utm_campaign: 'spring sale', landing: '/sale-booking' };
+    const email: Touch = { utm_source: 'newsletter', utm_medium: 'email', utm_campaign: 'Spring Sale', utm_id: 'nl-12', landing: '/sale-booking' };
+    const booked = (touch: Touch, group: string, name: string, sale: number | null): BookingReportRow => ({
+      ...BOOKINGS[0],
+      ...record(touch, group, name, { touches: [touch] }),
+      outcome: sale ? 'sold' : null,
+      sale_cents: sale,
+      paid_via: sale ? 'showroom' : null,
+    });
+    const convs = toConversions({
+      bookings: [
+        booked(ad, 'Paid Social', 'Facebook ad', null),
+        booked(post, 'Organic Social', 'Facebook (not an ad)', 100_001),
+        booked(email, 'Email', 'Email', null),
+      ],
+    });
+    const rows = groupRows(convs, spend, { credit: 'last', by: 'campaign' });
+    expect(rows).toHaveLength(3);
+    // The ad's row: its one booking, and the whole $100 for it.
+    expect(rows.find((r) => r.key === 'c:meta|777')).toMatchObject({
+      label: 'Spring Sale',
+      detail: 'Meta · 777',
+      bookings: 1,
+      bought: 0,
+      showroom: 0,
+      spend: 10_000,
+      cost: 10_000,
+    });
+    // The post and the email each have a row of their own, with their channel under the name and no spend.
+    expect(rows.find((r) => r.key === 'n:Organic Social|spring sale')).toMatchObject({
+      label: 'spring sale',
+      detail: 'Organic Social',
+      bookings: 1,
+      bought: 1,
+      showroom: 100_001,
+      spend: null,
+      cost: null,
+    });
+    expect(rows.find((r) => r.key === 'n:Email|nl-12')).toMatchObject({ label: 'Spring Sale', detail: 'Email · nl-12', bookings: 1, spend: null });
+    // The same holds when the spend lists the campaign by name only, where the keys would otherwise be the same.
+    const byName = groupRows(convs, [spendLine('2026-12-02', 'meta', 'spring sale', 'Spring Sale', 10_000)], { credit: 'last', by: 'campaign' });
+    expect(byName.find((r) => r.key === 'c:meta|spring sale')).toMatchObject({ bookings: 1, spend: 10_000, cost: 10_000 });
+    expect(byName.find((r) => r.key === 'n:Organic Social|spring sale')).toMatchObject({ bookings: 1, spend: null });
+    // By channel nothing changes: the post was never in Paid Social.
+    const channels = groupRows(convs, spend, { credit: 'last', by: 'channel' });
+    expect(row(channels, 'Paid Social')).toMatchObject({ bookings: 1, spend: 10_000, cost: 10_000 });
+    expect(row(channels, 'Organic Social')).toMatchObject({ bookings: 1, spend: null });
+    // Our own email and a mailer say which they are under the campaign name.
+    const own = groupRows(
+      toConversions({
+        signups: [
+          { ...SIGNUPS[0], ...record(ownEmail, 'Own', 'Email', { touches: [ownEmail] }) },
+          { ...SIGNUPS[0], ...record({ utm_source: 'mailer', utm_medium: 'direct_mail', utm_campaign: 'spring-mailer' }, 'Offline', 'Mailer', {}) },
+        ],
+      }),
+      [],
+      { credit: 'last', by: 'campaign' }
+    );
+    expect(own.map((r) => [r.label, r.detail]).sort()).toEqual([
+      ['sleep-guide', 'Our own emails and print'],
+      ['spring-mailer', 'QR codes, mailers, TV'],
+    ]);
   });
 
   test('an order that kept only a campaign name joins the one Unknown row', () => {
@@ -849,10 +1104,15 @@ test.describe('the table', () => {
     ]);
   });
 
-  test('spend that could not be read leaves the spend columns empty, not zero', () => {
+  test('spend that could not be read leaves the spend columns empty, not zero, and the table says which columns', () => {
     const rows = groupRows(convs, null, { credit: 'last', by: 'channel' });
     expect(rows.every((r) => r.spend === null && r.cost === null)).toBe(true);
     expect(row(rows, 'Paid Social')).toMatchObject({ orders: 1 });
+    const settings = { credit: 'last', by: 'channel', sort: 'bookings', dir: 'desc' } as const;
+    expect(buildOverview({ ...WEEK, spend: null }, null, settings, PERIODS).table?.unread).toEqual(['spend', 'cost']);
+    // Read, and simply none: nothing is marked.
+    expect(buildOverview({ ...WEEK, spend: [] }, null, settings, PERIODS).table?.unread).toEqual([]);
+    expect(buildOverview(WEEK, null, settings, PERIODS).table?.unread).toEqual([]);
   });
 
   test('by ad, keyword, landing page, booking page, device and state', () => {
@@ -964,6 +1224,99 @@ test.describe('the charts', () => {
     expect(dailySeries([], TO, TO)).toEqual([{ day: TO, bookings: 0, orders: 0 }]);
   });
 
+  test('a month is drawn by day, 90 days by week and a year by month', () => {
+    expect([7, 30, 31].map(trendGrain)).toEqual(['day', 'day', 'day']);
+    expect([32, 90, 120].map(trendGrain)).toEqual(['week', 'week', 'week']);
+    expect([121, 365, 366].map(trendGrain)).toEqual(['month', 'month', 'month']);
+    for (const r of RANGES) expect(trendGrain(r.days), r.label).toBe({ '7': 'day', '30': 'day', '90': 'week', '365': 'month' }[r.key]);
+  });
+
+  test('per day: one point for each day of the range', () => {
+    const trend = trendSeries(convs, FROM, TO);
+    expect(trend.grain).toBe('day');
+    expect(trend.points).toHaveLength(7);
+    expect(trend.points.slice(-3)).toEqual([
+      { from: '2026-12-01', to: '2026-12-01', days: 1, short: false, bookings: 2, orders: 1 },
+      { from: '2026-12-02', to: '2026-12-02', days: 1, short: false, bookings: 2, orders: 0 },
+      { from: '2026-12-03', to: '2026-12-03', days: 1, short: false, bookings: 1, orders: 1 },
+    ]);
+  });
+
+  test('per week: seven days at a time counted back from the last day, so the newest week is always whole', () => {
+    // 90 days ending Dec 3, 2026: twelve whole weeks, and the six days the range began with.
+    const { from, to } = reportPeriods('90', new Date('2026-12-04T05:30:00Z'));
+    const trend = trendSeries(convs, from, to);
+    expect(trend.grain).toBe('week');
+    expect(trend.points).toHaveLength(13);
+    expect(trend.points[0]).toEqual({ from: '2026-09-05', to: '2026-09-10', days: 6, short: true, bookings: 0, orders: 0 });
+    expect(trend.points[1]).toMatchObject({ from: '2026-09-11', to: '2026-09-17', days: 7, short: false });
+    // The made-up week is exactly the newest point, the 11:30 PM booking included.
+    expect(trend.points[12]).toEqual({ from: FROM, to: TO, days: 7, short: false, bookings: 5, orders: 2 });
+    expect(trend.points.slice(1).every((p) => p.days === 7 && !p.short)).toBe(true);
+    // The points follow each other without a gap or an overlap, and cover the range exactly.
+    expect(trend.points[0].from).toBe(from);
+    expect(trend.points[12].to).toBe(to);
+    trend.points.slice(1).forEach((p, i) => expect(p.from).toBe(addDays(trend.points[i].to, 1)));
+    expect(trend.points.reduce((sum, p) => sum + p.days, 0)).toBe(90);
+    // A range of whole weeks has no short point.
+    expect(trendSeries([], '2026-11-06', TO, 'week').points.map((p) => [p.from, p.to, p.short])).toEqual([
+      ['2026-11-06', '2026-11-12', false],
+      ['2026-11-13', '2026-11-19', false],
+      ['2026-11-20', '2026-11-26', false],
+      ['2026-11-27', '2026-12-03', false],
+    ]);
+  });
+
+  test('per month: each point ends on the same day of the month as the range does', () => {
+    const { from, to } = reportPeriods('365', new Date('2026-12-04T05:30:00Z'));
+    const trend = trendSeries(convs, from, to);
+    expect(trend.grain).toBe('month');
+    expect(trend.points.map((p) => [p.from, p.to])).toEqual([
+      ['2025-12-04', '2026-01-03'],
+      ['2026-01-04', '2026-02-03'],
+      ['2026-02-04', '2026-03-03'],
+      ['2026-03-04', '2026-04-03'],
+      ['2026-04-04', '2026-05-03'],
+      ['2026-05-04', '2026-06-03'],
+      ['2026-06-04', '2026-07-03'],
+      ['2026-07-04', '2026-08-03'],
+      ['2026-08-04', '2026-09-03'],
+      ['2026-09-04', '2026-10-03'],
+      ['2026-10-04', '2026-11-03'],
+      ['2026-11-04', '2026-12-03'],
+    ]);
+    expect(trend.points.every((p) => !p.short)).toBe(true);
+    expect(trend.points.map((p) => p.days)).toEqual([31, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30]);
+    expect(trend.points[11]).toMatchObject({ bookings: 5, orders: 2 });
+    expect(trend.points.slice(0, 11).every((p) => p.bookings === 0 && p.orders === 0)).toBe(true);
+
+    // A range that ends on the 31st: shorter months end on their own last day, and nothing is counted twice.
+    const marchEnd = trendSeries([], '2025-04-01', '2026-03-31', 'month').points;
+    expect(marchEnd.map((p) => p.to).slice(-5)).toEqual(['2025-11-30', '2025-12-31', '2026-01-31', '2026-02-28', '2026-03-31']);
+    expect(marchEnd[0]).toMatchObject({ from: '2025-04-01', to: '2025-04-30', short: false });
+    marchEnd.slice(1).forEach((p, i) => expect(p.from).toBe(addDays(marchEnd[i].to, 1)));
+    expect(marchEnd.reduce((sum, p) => sum + p.days, 0)).toBe(365);
+
+    // A year with Feb 29 in it is 366 days long, and "12 months" is 365: the oldest month is a day short and says so.
+    const leap = reportPeriods('365', new Date('2028-03-11T05:30:00Z'));
+    const leapPoints = trendSeries([], leap.from, leap.to).points;
+    expect(leapPoints).toHaveLength(12);
+    expect(leapPoints[0]).toMatchObject({ from: '2027-03-12', to: '2027-04-10', days: 30, short: true });
+    expect(leapPoints.reduce((sum, p) => sum + p.days, 0)).toBe(365);
+  });
+
+  test('every booking and order of the range is in exactly one point, however it is drawn', () => {
+    const now = new Date('2026-12-04T05:30:00Z');
+    for (const r of RANGES) {
+      const periods = reportPeriods(r.key, now);
+      const sample = toConversions(sampleRows(periods).current);
+      const trend = trendSeries(sample, periods.from, periods.to);
+      expect(trend.points.reduce((sum, p) => sum + p.bookings, 0), r.label).toBe(sample.filter((c) => c.kind === 'booking').length);
+      expect(trend.points.reduce((sum, p) => sum + p.orders, 0), r.label).toBe(sample.filter((c) => c.kind === 'order').length);
+      expect(trend.points.reduce((sum, p) => sum + p.days, 0), r.label).toBe(r.days);
+    }
+  });
+
   test('days from first visit to booking', () => {
     const chart = daysToBook(convs);
     // The Google ad visit was Nov 28, the booking Dec 3: five days. The Instagram ad and its booking were the same day.
@@ -976,7 +1329,7 @@ test.describe('the charts', () => {
       '15 to 30 days': 0,
       '31 days or more': 0,
     });
-    // Four bookings are not staff entries, and two of them have a first visit on record.
+    // Four bookings are not staff entries, and two of them have an arrival on record.
     expect(chart).toMatchObject({ counted: 2, outOf: 4 });
     expect(chart.buckets.map((b) => b.label)).toEqual(WAIT_BUCKETS.map((b) => b.label));
   });
@@ -1070,10 +1423,11 @@ test.describe('the whole page', () => {
     expect(Object.fromEntries(tiles.map((t) => [t.key, t.value]))).toEqual(WEEK_TOTALS);
     expect(Object.fromEntries(tiles.map((t) => [t.key, t.change]))).toEqual({
       bookings: 4, // 5 against 1
-      showed: 2, // 3 against 1
-      // Nothing the week before: no change is shown, not "up by infinity".
+      // Never compared: staff fill these in after the visit, so this week's bookings are mostly still to come in.
+      showed: null,
       bought: null,
       showroom: null,
+      // Nothing the week before: no change is shown, not "up by infinity".
       orders: null,
       online: null,
       signups: null,
@@ -1084,6 +1438,20 @@ test.describe('the whole page', () => {
     expect(tiles.find((t) => t.key === 'cost')).toMatchObject({ upIsGood: false, money: true });
     expect(tiles.find((t) => t.key === 'spend')).toMatchObject({ upIsGood: null });
     expect(tiles.find((t) => t.key === 'bookings')).toMatchObject({ upIsGood: true, money: false });
+  });
+
+  test('what staff enter after the visit is never compared with the period before', () => {
+    // The week before had more showing up, more sales and more showroom money than this week.
+    const sold: BookingReportRow = { ...PREV_BOOKINGS[0], outcome: 'sold', sale_cents: 900_000, paid_via: 'showroom' };
+    const busier: PeriodRows = { ...WEEK_BEFORE, bookings: [sold, sold, sold, sold] };
+    const { tiles } = buildOverview(WEEK, busier, params, PERIODS);
+    const tile = (key: string) => tiles.find((t) => t.key === key);
+    expect(tile('showed')).toMatchObject({ value: 3, change: null, failed: false });
+    expect(tile('bought')).toMatchObject({ value: 2, change: null, failed: false });
+    expect(tile('showroom')).toMatchObject({ value: 250_000, change: null, failed: false });
+    // The numbers that are complete the moment they happen are compared as usual.
+    expect(tile('bookings')).toMatchObject({ value: 5, change: 0.25 });
+    expect(tile('cost')).toMatchObject({ value: 3_800, change: 0.9 });
   });
 
   test('no period before, or an empty one: every change is hidden', () => {
@@ -1108,6 +1476,9 @@ test.describe('the whole page', () => {
     expect(noSpend.tiles.filter((t) => t.failed).map((t) => t.key)).toEqual(['spend', 'cost']);
     expect(noSpend.tiles.find((t) => t.key === 'bookings')).toMatchObject({ value: 5, change: 4 });
     expect(noSpend.table!.total).toMatchObject({ bookings: 5, spend: null, cost: null });
+    // The table is still built, and says which of its columns it could not fill.
+    expect(noSpend.table!.unread).toEqual(['spend', 'cost']);
+    expect(noSpend.table!.rows.every((r) => r.spend === null && r.cost === null)).toBe(true);
     expect(noSpend.trend).not.toBeNull();
 
     const noOrders = buildOverview({ ...WEEK, orders: null }, WEEK_BEFORE, params, PERIODS);
@@ -1135,8 +1506,9 @@ test.describe('the whole page', () => {
     const empty = buildOverview({ bookings: [], orders: [], signups: [], spend: [] }, null, params, PERIODS);
     expect(Object.fromEntries(empty.tiles.map((t) => [t.key, t.value]))).toEqual({ ...none, spend: 0 });
     expect(empty.tiles.every((t) => !t.failed)).toBe(true);
-    expect(empty.table).toEqual({ rows: [], total: { ...none, spend: 0 } });
-    expect(empty.trend).toHaveLength(7);
+    expect(empty.table).toEqual({ rows: [], total: { ...none, spend: 0 }, unread: [] });
+    expect(empty.trend?.points).toHaveLength(7);
+    expect(empty.trend?.points.every((p) => p.bookings === 0 && p.orders === 0)).toBe(true);
     expect(empty.wait).toMatchObject({ counted: 0, outOf: 0 });
     expect(empty.times).toMatchObject({ total: 0, max: 0 });
   });
@@ -1158,8 +1530,8 @@ test.describe('the whole page', () => {
 
       const overview = buildOverview(sample.current, sample.previous, params, periods);
       expect(overview.tiles.every((t) => !t.failed && t.value !== null && t.value > 0), r.label).toBe(true);
-      expect(overview.tiles.every((t) => t.change !== null), r.label).toBe(true);
-      expect(overview.trend).toHaveLength(r.days);
+      expect(overview.tiles.filter((t) => t.change === null).map((t) => t.key), r.label).toEqual(NOT_COMPARED);
+      expect(overview.trend?.points, r.label).toHaveLength({ '7': 7, '30': 30, '90': 13, '365': 12 }[r.key]);
       expect(overview.table!.rows.length).toBeGreaterThan(4);
       expect(overview.wait!.counted).toBeGreaterThan(0);
       expect(overview.times!.total).toBe(overview.tiles[0].value);
@@ -1178,7 +1550,7 @@ test.describe('the whole page', () => {
       const overview = buildOverview(sample.current, sample.previous, params, periods);
       const day = periods.to;
       expect(overview.tiles.filter((t) => t.failed || !t.value || t.value <= 0).map((t) => t.key), day).toEqual([]);
-      expect(overview.tiles.filter((t) => t.change === null).map((t) => t.key), day).toEqual([]);
+      expect(overview.tiles.filter((t) => t.change === null).map((t) => t.key), day).toEqual(NOT_COMPARED);
       const labels = overview.table!.rows.map((r) => r.label);
       expect(labels, day).toContain(STAFF);
       expect(labels, day).toContain(UNKNOWN);
@@ -1211,6 +1583,13 @@ test.describe('showing a number', () => {
     expect(fmtDay('2026-12-03', { year: true })).toBe('Dec 3, 2026');
     expect(fmtDay('2026-12-03', { weekday: true })).toBe('Thu, Dec 3');
     expect(fmtDay('2026-07-04', { weekday: true, year: true })).toBe('Sat, Jul 4, 2026');
+    expect(fmtSpan('2026-11-27', '2026-12-03')).toBe('Nov 27 to Dec 3');
+    expect(fmtSpan('2026-11-27', '2026-12-03', { year: true })).toBe('Nov 27 to Dec 3, 2026');
+    expect(fmtSpan('2025-12-04', '2026-01-03', { year: true })).toBe('Dec 4, 2025 to Jan 3, 2026');
+    expect(fmtSpan('2026-11-27', '2026-12-03', { short: true })).toBe('Nov 27–Dec 3');
+    expect(fmtSpan('2026-12-01', '2026-12-07', { short: true })).toBe('Dec 1–7');
+    expect(fmtSpan('2026-12-03', '2026-12-03', { short: true })).toBe('Dec 3');
+    expect(fmtSpan('2026-12-03', '2026-12-03', { year: true })).toBe('Dec 3, 2026');
     expect([0, 1, 11, 12, 13, 23].map(fmtHour)).toEqual(['12 AM', '1 AM', '11 AM', '12 PM', '1 PM', '11 PM']);
   });
 });
@@ -1255,7 +1634,7 @@ test.describe('the report queries', () => {
       campaign_id: o.campaign_id,
       adset_id: null,
       ad_id: o.ad_id,
-      referrer: null,
+      referrer: o.referrer,
       landing: o.landing,
       touches: o.touches,
       page: o.page,
@@ -1289,7 +1668,7 @@ test.describe('the report queries', () => {
          subtotal_cents, discount_cents, shipping_cents, tax_cents, total_cents, channel, utm_source)
       values
         (${session}, ${o.order_number}, ${o.at}::timestamptz, 'ship', 'USD',
-         ${o.subtotal_cents}, ${o.discount_cents}, 0, 4000, ${o.subtotal_cents - o.discount_cents + 4000},
+         ${o.subtotal_cents}, ${o.discount_cents}, 0, ${o.total_cents - (o.subtotal_cents - o.discount_cents)}, ${o.total_cents},
          ${own.channel}, ${own.utm_source})
     `;
     if (o.tracked) expect(await insertContext(db.q, contextOf('checkout', o.order_number, o))).toBe(true);
@@ -1334,11 +1713,11 @@ test.describe('the report queries', () => {
     // A tracked order's own columns hold something else, to prove the tracking record is what is read.
     const session = await addOrder(tracked, { channel: 'Saved on the order', utm_source: 'saved-on-the-order' });
     await addOrder(bare, { channel: bare.channel, utm_source: bare.utm_source });
-    await addRefund(session, 're_1', 4_000, 'succeeded');
-    await addRefund(session, 're_2', 1_000, 'pending');
+    await addRefund(session, 're_1', 4_400, 'succeeded');
+    await addRefund(session, 're_2', 1_100, 'pending');
     await addRefund(session, 're_3', 2_000, 'failed');
     await addRefund(session, 're_4', 700, 'canceled');
-    await addRefund(`cs_test_${bare.order_number}`, 're_5', 54_000, 'succeeded');
+    await addRefund(`cs_test_${bare.order_number}`, 're_5', 55_000, 'succeeded');
     ids.signups.push(await addSignup(SIGNUPS[0], 'one@example.com'));
     ids.signups.push(await addSignup(SIGNUPS[1], 'two@example.com'));
     ids.signups.push(await addSignup(SIGNUPS[2], 'three@example.com'));
@@ -1366,6 +1745,9 @@ test.describe('the report queries', () => {
     expect(typeof late.sale_cents).toBe('number');
     expect(late.touches).toEqual([googleAd, bookmark]);
     expect(typeof read.orders[0].refunded_cents).toBe('number');
+    expect(typeof read.orders[0].total_cents).toBe('number');
+    // The site the credited arrival came from is read too: it is how that arrival is found in the list.
+    expect(read.bookings.find((b) => b.id === ids.bookings[1])).toMatchObject({ referrer: 'https://www.google.com/', landing: '/' });
     const [spend] = await spendRows(db.q, TO, TO);
     expect(spend.day).toBe('2026-12-03');
     expect(typeof spend.cost_cents).toBe('number');
@@ -1449,18 +1831,20 @@ test.describe('the report queries', () => {
     expect(Object.fromEntries(overview.tiles.map((t) => [t.key, t.value]))).toEqual(WEEK_TOTALS);
     expect(Object.fromEntries(overview.tiles.map((t) => [t.key, t.change]))).toMatchObject({
       bookings: 4,
-      showed: 2,
+      showed: null,
       bought: null,
       spend: 1.375,
       cost: -0.525,
     });
     expectChannelTable(overview.table!.rows);
     expect(numbers(overview.table!.total)).toEqual(WEEK_TOTALS);
-    expect(overview.trend!.slice(-3)).toEqual([
-      { day: '2026-12-01', bookings: 2, orders: 1 },
-      { day: '2026-12-02', bookings: 2, orders: 0 },
-      { day: '2026-12-03', bookings: 1, orders: 1 },
+    expect(overview.trend!.grain).toBe('day');
+    expect(overview.trend!.points.slice(-3).map((p) => [p.to, p.bookings, p.orders])).toEqual([
+      ['2026-12-01', 2, 1],
+      ['2026-12-02', 2, 0],
+      ['2026-12-03', 1, 1],
     ]);
+    expect(overview.table!.unread).toEqual([]);
     expect(overview.wait).toMatchObject({ counted: 2, outOf: 4 });
     expect(overview.times!.cells[3][23]).toBe(1);
 
@@ -1484,9 +1868,22 @@ test.describe('the report queries', () => {
     expect(broken.channel_group).toBe('Organic Search');
   });
 
-  test('a read is capped, so no address can make the page read without end', () => {
+  test('a read is capped, and one that meets more rows than it may hold fails instead of reading low', async () => {
     expect(MAX_REPORT_ROWS).toBeGreaterThanOrEqual(10_000);
     expect(MAX_REPORT_ROWS).toBeLessThanOrEqual(50_000);
+    // The week holds 5 bookings, 2 orders, 3 signups and 6 lines of spend. Exactly the limit is a full answer.
+    expect(await bookingRows(db.q, FROM, TO, { limit: 5 })).toHaveLength(5);
+    expect(await orderRows(db.q, FROM, TO, { limit: 2 })).toHaveLength(2);
+    expect(await signupRows(db.q, FROM, TO, { limit: 3 })).toHaveLength(3);
+    expect(await spendRows(db.q, FROM, TO, { limit: 6 })).toHaveLength(6);
+    // One row more than the limit: the newest rows alone would look like an answer, so there is none.
+    await expect(bookingRows(db.q, FROM, TO, { limit: 4 })).rejects.toThrow(TooManyRows);
+    await expect(orderRows(db.q, FROM, TO, { limit: 1 })).rejects.toThrow(TooManyRows);
+    await expect(signupRows(db.q, FROM, TO, { limit: 2 })).rejects.toThrow(TooManyRows);
+    await expect(spendRows(db.q, FROM, TO, { limit: 5 })).rejects.toThrow(TooManyRows);
+    await expect(conversionRows(db.q, FROM, TO, { limit: 4 })).rejects.toThrow('more than 4 bookings in one range');
+    // The message names no row and no value, so it is safe to log.
+    await expect(spendRows(db.q, FROM, TO, { limit: 1 })).rejects.toThrow(/^more than 1 lines of ad spend in one range$/);
   });
 });
 
@@ -1522,13 +1919,18 @@ test.describe('the overview screen', () => {
     await expect(page.getByText('Could not load')).toHaveCount(0);
     await expect(page.getByText('No data yet')).toHaveCount(0);
 
-    // Nine tiles, each with a number and its change against the 30 days before.
+    // Nine tiles, each with a number. Six show their change against the 30 days
+    // before. The three that staff fill in after the visit are never compared.
     const tiles = page.locator('dl > div');
     await expect(tiles.locator('dt')).toHaveText(TILE_NAMES);
     for (const name of TILE_NAMES) {
       const tile = tiles.filter({ has: page.getByText(name, { exact: true }) });
       await expect(tile.locator('dd > span').first()).toHaveText(/^\$?[\d,]+$/);
-      await expect(tile.locator('dd p')).toContainText(/(Up|Down) (under |over )?\d+% vs the 30 days before|No change vs the 30 days before/);
+      if (['Showed up', 'Bought', 'Showroom sales'].includes(name)) {
+        await expect(tile.locator('dd p')).toHaveCount(0);
+      } else {
+        await expect(tile.locator('dd p')).toContainText(/(Up|Down) (under |over )?\d+% vs the 30 days before|No change vs the 30 days before/);
+      }
     }
 
     // The three charts, each a picture with a name, a description and a table of its numbers.
@@ -1542,6 +1944,10 @@ test.describe('the overview screen', () => {
     await expect(page.locator('figure table').first().locator('tbody tr')).toHaveCount(30);
     await expect(page.locator('figure table').first().locator('caption')).toHaveText('Bookings and online orders per day');
     await expect(page.getByRole('img', { name: /^Bookings and online orders per day/ }).locator('rect title')).toHaveCount(30);
+    await expect(page.getByRole('heading', { level: 2, name: 'Bookings and online orders per day' })).toBeVisible();
+    // The wait chart says what it counts from.
+    await expect(page.getByText(/^From the first ad or link on record · \d+ of \d+ bookings$/)).toBeVisible();
+    await expect(page.locator('figure table').nth(1).locator('thead th').first()).toHaveText('First ad or link to booking');
 
     // The table: by channel, most bookings first, with the totals under it.
     await expect(page.getByRole('heading', { level: 2, name: 'By channel' })).toBeVisible();
@@ -1551,6 +1957,9 @@ test.describe('the overview screen', () => {
     expect(await table.locator('tbody tr').count()).toBeGreaterThan(5);
     await expect(table.locator('tbody th', { hasText: 'Paid Search' })).toBeVisible();
     await expect(table.locator('tbody th', { hasText: 'Entered by staff' })).toBeVisible();
+    // A channel is named for what is in it, not by the bucket's short name.
+    await expect(table.locator('tbody th', { hasText: 'Typed the address or a bookmark' })).toBeVisible();
+    await expect(table.locator('tbody th').filter({ hasText: /^(Direct|Own|Offline|Referral|Display|Paid Other)$/ })).toHaveCount(0);
     await expect(table.locator('tfoot th')).toHaveText('All');
     // The tile and the foot of the table are the same number.
     const bookingsTile = await tiles.filter({ has: page.getByText('Bookings', { exact: true }) }).locator('dd > span').first().innerText();
@@ -1627,6 +2036,52 @@ test.describe('the overview screen', () => {
     await expect(devices.locator('tbody th', { hasText: 'Phone' })).toBeVisible();
     await expect(devices.locator('tbody tr').first().locator('td:nth-child(9)')).toHaveText('–None');
     await expect(devices.locator('tfoot td:nth-child(9)')).toHaveText(/^\$[\d,]+$/);
+  });
+
+  test('a longer range is added up by week or by month, and the chart says which', async ({ page }) => {
+    await page.goto('/admin/marketing?demo=1&range=90');
+    await expect(page.getByRole('heading', { level: 2, name: 'Bookings and online orders per week' })).toBeVisible();
+    const weeks = page.getByRole('img', { name: /^Bookings and online orders per week/ });
+    await expect(weeks).toBeVisible();
+    // Twelve whole weeks and the six days the range began with.
+    await expect(weeks.locator('rect title')).toHaveCount(13);
+    await expect(weeks.locator('rect title').first()).toContainText('(6 days)');
+    await expect(weeks.locator('rect title').last()).not.toContainText('days)');
+    const weekTable = page.locator('figure table').first();
+    await expect(weekTable.locator('caption')).toHaveText('Bookings and online orders per week');
+    await expect(weekTable.locator('thead th').first()).toHaveText('Week');
+    await expect(weekTable.locator('tbody tr')).toHaveCount(13);
+    await expect(weekTable.locator('tbody th').last()).toHaveText(/^[A-Z][a-z]{2} \d+(, \d{4})? to [A-Z][a-z]{2} \d+, \d{4}$/);
+
+    await page.goto('/admin/marketing?demo=1&range=365');
+    await expect(page.getByRole('heading', { level: 2, name: 'Bookings and online orders per month' })).toBeVisible();
+    const months = page.getByRole('img', { name: /^Bookings and online orders per month/ });
+    await expect(months.locator('rect title')).toHaveCount(12);
+    const monthTable = page.locator('figure table').first();
+    await expect(monthTable.locator('thead th').first()).toHaveText('Month');
+    await expect(monthTable.locator('tbody tr')).toHaveCount(12);
+    // The chart and the tile count the same bookings.
+    const perMonth = (await monthTable.locator('tbody td:nth-child(2)').allInnerTexts()).map(Number);
+    const tile = await page.locator('dl > div').first().locator('dd > span').first().innerText();
+    expect(perMonth.reduce((a, b) => a + b, 0)).toBe(Number(tile.replace(/,/g, '')));
+  });
+
+  test('on a laptop the table fits its frame, and a short row name stays on one line', async ({ page }) => {
+    await page.setViewportSize({ width: 1280, height: 900 });
+    for (const by of ['channel', 'campaign', 'landing', 'keyword'] as const) {
+      await page.goto(`/admin/marketing?demo=1&range=365&by=${by}`);
+      const frame = page.getByRole('region', { name: /^By .+ table$/ });
+      await expect(frame.locator('tfoot th')).toHaveText('All');
+      const hidden = await frame.evaluate((el) => el.scrollWidth - el.clientWidth);
+      expect(hidden, by).toBeLessThanOrEqual(0);
+    }
+    await page.goto('/admin/marketing?demo=1&range=365');
+    const rows = page.getByRole('region', { name: 'By channel table' }).locator('tbody th');
+    const height = (name: string) => rows.filter({ hasText: name }).first().evaluate((el) => el.getBoundingClientRect().height);
+    const oneLine = await height('Email');
+    for (const name of ['Paid Search', 'Entered by staff', 'Typed the address or a bookmark', 'Our own emails and print']) {
+      expect(await height(name), name).toBe(oneLine);
+    }
   });
 
   test('anything else in the address falls back to the defaults', async ({ page }) => {

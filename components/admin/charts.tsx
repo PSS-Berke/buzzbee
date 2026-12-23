@@ -4,8 +4,11 @@ import {
   fmtCount,
   fmtDay,
   fmtHour,
-  type DayCount,
+  fmtSpan,
+  type Grain,
   type TimeGrid,
+  type Trend,
+  type TrendPoint,
   type WaitChart,
 } from '@/lib/marketing-report-math';
 
@@ -19,7 +22,7 @@ import {
 // have a panel each, the bars and the busy hours carry their number, and the
 // busy hours go from light to dark in one colour. Each chart also has a short
 // description and a plain table of the same numbers for screen readers, and
-// hovering over a day, a bar or an hour shows its exact number.
+// hovering over a point, a bar or an hour shows its exact number.
 
 // Colours. The two line colours are the brand's lighter navy and darker gold.
 // The pair was checked with a colour-blindness simulation (they stay apart for
@@ -96,7 +99,7 @@ function Scroller({ label, minWidth, children }: { label: string; minWidth: numb
   );
 }
 
-// ── Bookings and online orders per day ──────────────────────────────────────
+// ── Bookings and online orders per day, week or month ───────────────────────
 
 /** Round steps for the upright scale: whole numbers only, at most four steps. */
 function scaleSteps(max: number): number[] {
@@ -107,22 +110,33 @@ function scaleSteps(max: number): number[] {
   return steps;
 }
 
-/** Which days get a date written under them: all of a week, one a week for a month, month starts for a year. */
-function dateMarks(days: DayCount[]): Array<{ index: number; label: string }> {
-  const n = days.length;
-  if (n > 120) {
-    return days
-      .map((d, index) => ({ index, day: d.day }))
-      .filter((d) => d.day.endsWith('-01'))
-      .map(({ index, day }) => {
-        const label = fmtDay(day).split(' ')[0];
-        return { index, label: day.slice(5, 7) === '01' ? `${label} ${day.slice(0, 4)}` : label };
-      });
-  }
-  const every = n <= 10 ? 1 : n <= 45 ? 7 : 14;
-  return days
-    .map((d, index) => ({ index, label: fmtDay(d.day) }))
-    .filter((d) => (n - 1 - d.index) % every === 0);
+/** The trend chart's name for each way of adding up. Also the page's heading for it. */
+export const TREND_TITLES: Record<Grain, string> = {
+  day: 'Bookings and online orders per day',
+  week: 'Bookings and online orders per week',
+  month: 'Bookings and online orders per month',
+};
+
+const GRAIN_HEAD: Record<Grain, string> = { day: 'Day', week: 'Week', month: 'Month' };
+
+/**
+ * Which points get their dates written under them. Days: all of a week, one a
+ * week for a month. Weeks and months: every second one, with both its ends
+ * ("Nov 27–Dec 3"), so the scale itself says what one point adds up. Counted
+ * from the newest point, so that one always has its date.
+ */
+function dateMarks(points: TrendPoint[], grain: Grain): Array<{ index: number; label: string }> {
+  const n = points.length;
+  const every = grain === 'day' ? (n <= 10 ? 1 : 7) : n <= 8 ? 1 : 2;
+  return points
+    .map((p, index) => ({ index, label: fmtSpan(p.from, p.to, { short: true }) }))
+    .filter((p) => (n - 1 - p.index) % every === 0);
+}
+
+/** One point in words: "Thu, Dec 3" for a day, "Nov 27 to Dec 3" for a week or a month, and how many days when it came up short. */
+function pointName(p: TrendPoint, grain: Grain, year = false): string {
+  if (grain === 'day') return fmtDay(p.to, { weekday: true, year });
+  return `${fmtSpan(p.from, p.to, { year })}${p.short ? ` (${p.days} days)` : ''}`;
 }
 
 interface Panel {
@@ -135,34 +149,34 @@ interface Panel {
 
 const TREND = { width: 960, left: 44, right: 16, panelTop: 44, panelHeight: 112, panelGap: 6, dates: 26 };
 
-export function TrendChart({ days }: { days: DayCount[] }) {
+export function TrendChart({ trend }: { trend: Trend }) {
   const id = useId();
-  const title = 'Bookings and online orders per day';
+  const { points, grain } = trend;
+  const title = TREND_TITLES[grain];
   const panels: Panel[] = [
-    { name: 'Bookings', one: 'booking', many: 'bookings', colour: BOOKINGS, values: days.map((d) => d.bookings) },
-    { name: 'Online orders', one: 'online order', many: 'online orders', colour: ORDERS, values: days.map((d) => d.orders) },
+    { name: 'Bookings', one: 'booking', many: 'bookings', colour: BOOKINGS, values: points.map((p) => p.bookings) },
+    { name: 'Online orders', one: 'online order', many: 'online orders', colour: ORDERS, values: points.map((p) => p.orders) },
   ];
 
   const { width, left, right, panelTop, panelHeight, panelGap, dates } = TREND;
   const plotWidth = width - left - right;
-  const band = plotWidth / Math.max(1, days.length);
+  const band = plotWidth / Math.max(1, points.length);
   const x = (i: number) => left + band * (i + 0.5);
   const panelSpan = panelTop + panelHeight;
   const height = panels.length * panelSpan + (panels.length - 1) * panelGap + dates;
-  const dots = days.length <= 31;
 
   const summary = panels
     .map((p) => {
       const total = p.values.reduce((a, b) => a + b, 0);
       const peak = Math.max(0, ...p.values);
-      const peakDay = days[p.values.indexOf(peak)]?.day;
-      return peak > 0 && peakDay
-        ? `${plural(total, p.one, p.many)}, the most in one day ${fmtCount(peak)} on ${fmtDay(peakDay, { weekday: true })}.`
+      const peakPoint = points[p.values.indexOf(peak)];
+      return peak > 0 && peakPoint
+        ? `${plural(total, p.one, p.many)}, the most in one ${grain} ${fmtCount(peak)} (${pointName(peakPoint, grain)}).`
         : `No ${p.many}.`;
     })
     .join(' ');
-  const first = days[0]?.day;
-  const last = days[days.length - 1]?.day;
+  const first = points[0]?.from;
+  const last = points[points.length - 1]?.to;
 
   return (
     <figure className="m-0">
@@ -175,7 +189,7 @@ export function TrendChart({ days }: { days: DayCount[] }) {
         >
           <title id={`${id}-title`}>{title}</title>
           <desc id={`${id}-desc`}>
-            {first && last ? `${fmtDay(first, { year: true })} to ${fmtDay(last, { year: true })}. ` : ''}
+            {first && last ? `${fmtSpan(first, last, { year: true })}. ` : ''}
             {summary}
           </desc>
 
@@ -205,52 +219,59 @@ export function TrendChart({ days }: { days: DayCount[] }) {
                   </g>
                 ))}
 
-                {days.length > 0 && (
+                {points.length > 0 && (
                   <>
                     <path
-                      d={`${line} L${x(days.length - 1).toFixed(1)},${base} L${x(0).toFixed(1)},${base} Z`}
+                      d={`${line} L${x(points.length - 1).toFixed(1)},${base} L${x(0).toFixed(1)},${base} Z`}
                       fill={p.colour}
                       fillOpacity={0.1}
                     />
                     <path d={line} fill="none" stroke={p.colour} strokeWidth={2} strokeLinejoin="round" strokeLinecap="round" />
                   </>
                 )}
-                {dots &&
-                  p.values.map((v, i) => (
-                    <circle key={i} cx={x(i)} cy={y(v)} r={4} fill={p.colour} stroke={SURFACE} strokeWidth={2} />
-                  ))}
+                {p.values.map((v, i) => (
+                  <circle key={i} cx={x(i)} cy={y(v)} r={4} fill={p.colour} stroke={SURFACE} strokeWidth={2} />
+                ))}
 
-                {/* Only the busiest day gets its number written on the chart. The scale carries the rest. */}
+                {/* Only the busiest point gets its number written on the chart. The scale carries the rest. */}
                 {peak > 0 && (
-                  <>
-                    {!dots && <circle cx={x(peakAt)} cy={y(peak)} r={4} fill={p.colour} stroke={SURFACE} strokeWidth={2} />}
-                    <text
-                      x={Math.min(Math.max(x(peakAt), left + 10), width - right - 10)}
-                      y={y(peak) - 9}
-                      fontSize={12}
-                      fontWeight={700}
-                      textAnchor="middle"
-                      fill={INK}
-                      className="tabular-nums"
-                    >
-                      {fmtCount(peak)}
-                    </text>
-                  </>
+                  <text
+                    x={Math.min(Math.max(x(peakAt), left + 10), width - right - 10)}
+                    y={y(peak) - 9}
+                    fontSize={12}
+                    fontWeight={700}
+                    textAnchor="middle"
+                    fill={INK}
+                    className="tabular-nums"
+                  >
+                    {fmtCount(peak)}
+                  </text>
                 )}
               </g>
             );
           })}
 
-          {dateMarks(days).map(({ index, label }) => (
-            <text key={index} x={x(index)} y={height - 8} fontSize={12} textAnchor="middle" fill={SOFT_INK}>
-              {label}
-            </text>
-          ))}
+          {dateMarks(points, grain).map(({ index, label }) => {
+            // A long date at either end is moved in just enough to stay inside the picture. About 3.5 wide per letter, each side.
+            const half = label.length * 3.5 + 2;
+            return (
+              <text
+                key={index}
+                x={Math.min(Math.max(x(index), half), width - half)}
+                y={height - 8}
+                fontSize={12}
+                textAnchor="middle"
+                fill={SOFT_INK}
+              >
+                {label}
+              </text>
+            );
+          })}
 
-          {/* One strip per day over both panels: hovering anywhere on a day shows that day's numbers. */}
-          {days.map((d, i) => (
+          {/* One strip per point over both panels: hovering anywhere on it shows that day's, week's or month's numbers. */}
+          {points.map((p, i) => (
             <rect
-              key={d.day}
+              key={p.to}
               x={left + band * i}
               y={0}
               width={band}
@@ -258,7 +279,7 @@ export function TrendChart({ days }: { days: DayCount[] }) {
               className="fill-transparent hover:fill-navy/10"
             >
               <title>
-                {`${fmtDay(d.day, { weekday: true })}: ${plural(d.bookings, 'booking', 'bookings')}, ${plural(d.orders, 'online order', 'online orders')}`}
+                {`${pointName(p, grain)}: ${plural(p.bookings, 'booking', 'bookings')}, ${plural(p.orders, 'online order', 'online orders')}`}
               </title>
             </rect>
           ))}
@@ -266,14 +287,16 @@ export function TrendChart({ days }: { days: DayCount[] }) {
       </Scroller>
       <NumbersTable
         caption={title}
-        head={['Day', 'Bookings', 'Online orders']}
-        rows={days.map((d) => [fmtDay(d.day, { year: true, weekday: true }), d.bookings, d.orders])}
+        head={[GRAIN_HEAD[grain], 'Bookings', 'Online orders']}
+        rows={points.map((p) => [pointName(p, grain, true), p.bookings, p.orders])}
       />
     </figure>
   );
 }
 
 // ── Days from first visit to booking ────────────────────────────────────────
+// Counted from the earliest ad, link or other site a booking arrived through
+// (`daysToBook` in lib/marketing-report-math.ts says why), and worded that way.
 
 const WAIT = { width: 360, labels: 118, right: 44, row: 32, bar: 16, top: 6 };
 
@@ -304,7 +327,7 @@ export function WaitBars({ chart }: { chart: WaitChart }) {
       >
         <title id={`${id}-title`}>{title}</title>
         <desc id={`${id}-desc`}>
-          {`${plural(chart.counted, 'booking', 'bookings')} with a first visit on record. Most common: ${most.label}, ${share(most.count)}.`}
+          {`Counted from the first ad or link on record, for ${plural(chart.counted, 'booking', 'bookings')}. Most common: ${most.label}, ${share(most.count)}.`}
         </desc>
         <line x1={labels} x2={labels} y1={top} y2={height - top} stroke={BASELINE} strokeWidth={1} />
         {chart.buckets.map((b, i) => {
@@ -335,7 +358,7 @@ export function WaitBars({ chart }: { chart: WaitChart }) {
       </svg>
       <NumbersTable
         caption={title}
-        head={['First visit to booking', 'Bookings', 'Share']}
+        head={['First ad or link to booking', 'Bookings', 'Share']}
         rows={chart.buckets.map((b) => [b.label, b.count, share(b.count)])}
       />
     </figure>

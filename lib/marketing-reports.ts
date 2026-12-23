@@ -31,7 +31,8 @@ import type { Q } from './sql-types';
 // The page must open whatever state the database is in. Each read stands alone:
 // one that fails is logged and comes back as null, and the page shows "Could
 // not load" for the tiles and sections built from it and carries on with the
-// rest. Nothing here writes.
+// rest. A read that meets more rows than it may hold fails the same way: part
+// of the rows would look like an answer and read low. Nothing here writes.
 
 const TAG = '[marketing-reports]';
 

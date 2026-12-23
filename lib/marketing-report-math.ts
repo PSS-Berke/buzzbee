@@ -14,7 +14,8 @@
 //   in Online sales.
 // - Online orders: website orders paid in the period.
 // - Online sales: the goods on those orders after discounts and refunds. No
-//   tax, no shipping.
+//   tax, no shipping, so the tax handed back with a refund is not taken off the
+//   goods either.
 // - Signups: email signups in the period.
 // - Ad spend: what the ad platforms' exports say was spent on those days.
 // - Cost per booking: ad spend divided by bookings, wherever there is spend.
@@ -24,7 +25,7 @@
 
 import type { Touch } from './attribution';
 import { creditPath, type AttributionModel } from './attribution-models';
-import { CHANNEL_GROUPS, channelGroup, type ChannelGroup } from './channels';
+import { CHANNEL_GROUPS, channelGroup, isDirect, type ChannelGroup } from './channels';
 // Types only, so nothing from the server-only module is loaded here.
 import type { AdSpendRow } from './marketing-db';
 import type { BookingReportRow, OrderReportRow, OriginColumns, SignupReportRow } from './marketing-report-queries';
@@ -205,6 +206,19 @@ export function addDays(day: string, n: number): string {
   return new Date((dayNumber(day) + n) * 86_400_000).toISOString().slice(0, 10);
 }
 
+/**
+ * The same day of the month `n` months later (earlier when `n` is negative).
+ * In a shorter month it is that month's last day: a month before Mar 31 is
+ * Feb 28.
+ */
+export function addMonths(day: string, n: number): string {
+  const [y, m, d] = day.split('-').map(Number);
+  const first = new Date(Date.UTC(y, m - 1 + n, 1));
+  const length = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
+  first.setUTCDate(Math.min(d, length));
+  return first.toISOString().slice(0, 10);
+}
+
 /** How many calendar days `to` is after `from`. */
 export function daysBetween(from: string, to: string): number {
   return dayNumber(to) - dayNumber(from);
@@ -243,6 +257,26 @@ export const UNKNOWN = 'Unknown';
 export const STAFF = 'Entered by staff';
 export type GroupName = ChannelGroup | typeof UNKNOWN | typeof STAFF;
 
+/**
+ * How a channel is named on screen. The site sorts visits into the buckets of
+ * lib/channels.ts, which carry Google Analytics' names so the numbers can be
+ * laid next to Google's. Most of those read plainly ("Paid Search", "Email").
+ * These six do not tell a shop owner what is in them, so they are spelled out.
+ */
+const GROUP_LABELS: Partial<Record<GroupName, string>> = {
+  Display: 'Banner ads',
+  'Paid Other': 'Other ads',
+  Referral: 'Link on another site',
+  Direct: 'Typed the address or a bookmark',
+  Offline: 'QR codes, mailers, TV',
+  Own: 'Our own emails and print',
+};
+
+/** The name a channel is shown under. */
+export function groupLabel(group: GroupName): string {
+  return GROUP_LABELS[group] ?? group;
+}
+
 /** Only the fields a report reads from an arrival. */
 type Origin = Pick<
   Touch,
@@ -254,8 +288,28 @@ type Origin = Pick<
   | 'utm_id'
   | 'campaign_id'
   | 'ad_id'
+  | 'referrer'
   | 'landing'
 >;
+
+/**
+ * What is saved about the arrival the site credited: its ad tags, the site it
+ * came from and the page it landed on (the columns of `tracking_context`).
+ */
+const SAVED_FIELDS = [
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_content',
+  'utm_term',
+  'utm_id',
+  'campaign_id',
+  'ad_id',
+  'referrer',
+  'landing',
+] as const satisfies ReadonlyArray<keyof Origin>;
+/** Each of those columns holds at most this much of the arrival's own value (lib/request-shapes.ts). */
+const SAVED_CHARS = 200;
 
 export interface Conversion {
   kind: 'booking' | 'order' | 'signup';
@@ -292,18 +346,7 @@ function text(value: string | null | undefined): string | undefined {
 
 function storedOrigin(row: OriginColumns): Origin {
   const out: Origin = {};
-  const fields = [
-    'utm_source',
-    'utm_medium',
-    'utm_campaign',
-    'utm_content',
-    'utm_term',
-    'utm_id',
-    'campaign_id',
-    'ad_id',
-    'landing',
-  ] as const;
-  for (const f of fields) {
+  for (const f of SAVED_FIELDS) {
     const v = text(row[f]);
     if (v) out[f] = v;
   }
@@ -374,12 +417,28 @@ function wholeCents(value: number | null | undefined): number {
   return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0;
 }
 
-/** The goods on one online order after its discount and refunds. A refund of tax and shipping too cannot take it below nothing. */
-export function onlineSaleCents(order: Pick<OrderReportRow, 'subtotal_cents' | 'discount_cents' | 'refunded_cents'>): number {
-  return Math.max(
-    0,
-    wholeCents(order.subtotal_cents) - wholeCents(order.discount_cents) - wholeCents(order.refunded_cents)
-  );
+/**
+ * The goods on one online order after its discount and refunds. No tax and no
+ * shipping.
+ *
+ * A refund is one amount of money, and part of it is the tax (and sometimes the
+ * shipping) that went back with it. Those were never counted as sales, so they
+ * are not taken off the goods: only the goods' share of the refund is, which is
+ * the same share the goods were of what the customer paid. Refunding the whole
+ * payment takes off all the goods. A refund is told to Google the same way
+ * (`gaRefundParams` in lib/event-shapes.ts).
+ *
+ * When what the customer paid is not known, the whole refund is taken off the
+ * goods, and never below nothing.
+ */
+export function onlineSaleCents(
+  order: Pick<OrderReportRow, 'subtotal_cents' | 'discount_cents' | 'refunded_cents'> & { total_cents?: number | null }
+): number {
+  const goods = Math.max(0, wholeCents(order.subtotal_cents) - wholeCents(order.discount_cents));
+  const refunded = Math.max(0, wholeCents(order.refunded_cents));
+  const paid = wholeCents(order.total_cents);
+  const goodsBack = paid > 0 ? Math.round(goods * Math.min(1, refunded / paid)) : refunded;
+  return Math.max(0, goods - goodsBack);
 }
 
 /** Turn the rows of the three tables into one list, each with the facts the numbers are built from. */
@@ -416,34 +475,75 @@ export interface Credit {
 }
 
 /**
+ * Where in a visitor's list of arrivals the one the site credited sits, or -1
+ * when none of them is it. The saved columns are a copy of that arrival's tags,
+ * referring site and landing page, so it is found by comparing them. When two
+ * arrivals look alike the later one is taken, because the site credits the
+ * latest arrival that came from somewhere.
+ */
+function savedArrival(conv: Conversion): number {
+  for (let i = conv.path.length - 1; i >= 0; i--) {
+    const touch = conv.path[i];
+    if (SAVED_FIELDS.every((f) => text(touch[f])?.slice(0, SAVED_CHARS) === conv.stored[f])) return i;
+  }
+  return -1;
+}
+
+/**
+ * Stands in for an ad click id that was removed from our records. Only ever
+ * shown to the credit rule, never counted, shown or sent anywhere.
+ */
+const CLICK_ID_REMOVED: Touch = { gclid: 'removed' };
+
+/**
  * Share one booking, order or signup between the arrivals that led to it.
- * - "last": the latest arrival that was not direct and not one of our own links
+ * - "last": the arrival the site itself credited when it happened, which is the
+ *   latest one that was not direct and not one of our own links
  * - "first": the earliest such arrival
  * - "linear": an equal share for each of them
  * With no list of arrivals, all of it goes to the channel saved with it. A
  * staff entry and one with no record at all are never shared out.
  *
- * The arrival that "last" picks is the one the site credited at the time, and
- * its channel was saved then. That saved channel is used for it under every
- * rule. It was worked out while the ad click id was still there to go by:
- * click ids are removed from our records after 100 days, and an ad visit
- * without one can look like an ordinary link. Any other arrival is sorted into
- * its channel here, from what is left of it.
+ * The credited arrival's channel was saved at the time, while the ad click id
+ * was still there to go by. Click ids are removed from our records after 100
+ * days, and what is left of an ad visit can look like an ordinary link, or like
+ * a bookmark when the ad's link carried no tags. So the credited arrival is
+ * found in the list by the tags and landing page saved with it, it keeps its
+ * saved channel under every rule, and the rule is shown it as an arrival that
+ * came from somewhere. Any other arrival is sorted into its channel here, from
+ * what is left of it.
+ *
+ * When no arrival in the list is the saved one, the list cannot be trusted to
+ * be this booking's story. Then the saved record, which the site worked out
+ * with everything in hand, takes all of it under every rule.
  */
 export function creditsFor(conv: Conversion, model: AttributionModel): Credit[] {
   if (conv.origin !== 'known') return [{ weight: 1, group: conv.storedGroup }];
-  const shares = creditPath(conv.path, model);
-  if (!shares.length) return [{ weight: 1, group: conv.storedGroup, touch: conv.stored, saved: true }];
-  const credited = model === 'last' ? shares[0].index : creditPath(conv.path, 'last')[0]?.index;
-  return shares.map(({ index, weight }) => {
-    const saved = index === credited && conv.storedGroup !== UNKNOWN;
-    return {
-      weight,
-      group: saved ? conv.storedGroup : channelGroup(conv.path[index]),
-      touch: conv.path[index],
-      ...(saved ? { saved } : {}),
-    };
+  const whole: Credit[] = [{ weight: 1, group: conv.storedGroup, touch: conv.stored, saved: true }];
+  if (!conv.path.length) return whole;
+
+  const fromWhatIsLeft = (index: number, weight: number): Credit => ({
+    weight,
+    group: channelGroup(conv.path[index]),
+    touch: conv.path[index],
   });
+  // Nothing usable was saved next to the list: every arrival is sorted here.
+  if (conv.storedGroup === UNKNOWN) return creditPath(conv.path, model).map((s) => fromWhatIsLeft(s.index, s.weight));
+
+  const at = savedArrival(conv);
+  if (at < 0) return whole;
+  const saved: Credit = { weight: 1, group: conv.storedGroup, touch: conv.path[at], saved: true };
+  if (model === 'last') return [saved];
+
+  // The rule lets a direct visit stand back behind every other arrival. The
+  // credited arrival must not be taken for one because its click id is gone.
+  const cameFromSomewhere = conv.storedGroup !== 'Direct' && conv.storedGroup !== 'Own';
+  const asTheSiteSawIt = conv.path.map((touch, i) =>
+    i === at && cameFromSomewhere && isDirect(touch) ? { ...touch, ...CLICK_ID_REMOVED } : touch
+  );
+  return creditPath(asTheSiteSawIt, model).map(({ index, weight }) =>
+    index === at ? { ...saved, weight } : fromWhatIsLeft(index, weight)
+  );
 }
 
 /**
@@ -778,15 +878,35 @@ interface RowId {
   detail?: string;
 }
 
-function campaignRow(platform: string | undefined, t: Touch | undefined, book: SpendBook): RowId {
-  const matched = book.find(platform, t);
-  if (matched) return spendCampaignRow(matched);
-  const name = text(t?.utm_campaign);
-  const id = text(t?.utm_id) ?? text(t?.campaign_id) ?? text(t?.gad_campaignid);
+/**
+ * The campaign row a share of credit lands in.
+ *
+ * Only an ad visit can belong to a campaign that was paid for. An ordinary
+ * post, an email or a mailer may carry the very same campaign name on the same
+ * platform ("spring sale" on Facebook), and it must not land on the ad
+ * campaign's row: it would be counted as bought with that row's spend and make
+ * its cost per booking look better than it is. So anything that is not an ad
+ * gets a row of its own, with its channel written under the name.
+ */
+function campaignRow(conv: Conversion, credit: Credit, book: SpendBook): RowId {
+  const t = credit.touch;
   const key = campaignKey(t);
   if (!key) return { key: 'none', label: NOT_TAGGED };
-  const detail = [platform ? platformLabel(platform) : undefined, name && id ? id : undefined].filter(Boolean).join(' · ');
-  return { key: `c:${platform ?? ''}|${key}`, label: name ?? id ?? key, ...(detail ? { detail } : {}) };
+  const name = text(t?.utm_campaign);
+  const id = text(t?.utm_id) ?? text(t?.campaign_id) ?? text(t?.gad_campaignid);
+  const label = name ?? id ?? key;
+  const withDetail = (rowKey: string, first: string | undefined): RowId => {
+    const detail = [first, name && id ? id : undefined].filter(Boolean).join(' · ');
+    return { key: rowKey, label, ...(detail ? { detail } : {}) };
+  };
+
+  if (!PAID_GROUPS.has(credit.group)) {
+    return withDetail(`n:${credit.group}|${key}`, credit.group === UNKNOWN ? undefined : groupLabel(credit.group));
+  }
+  const platform = creditPlatform(conv, credit);
+  const matched = book.find(platform, t);
+  if (matched) return spendCampaignRow(matched);
+  return withDetail(`c:${platform ?? ''}|${key}`, platform ? platformLabel(platform) : undefined);
 }
 
 function spendCampaignRow(c: SpendCampaign): RowId {
@@ -794,6 +914,10 @@ function spendCampaignRow(c: SpendCampaign): RowId {
     .filter(Boolean)
     .join(' · ');
   return { key: `c:${c.platform}|${c.key}`, label: c.name ?? c.key, detail };
+}
+
+function channelRow(group: GroupName): RowId {
+  return { key: `g:${group}`, label: groupLabel(group) };
 }
 
 /** Which row of the table a share of credit lands in. */
@@ -804,9 +928,9 @@ function rowFor(conv: Conversion, credit: Credit, by: DimensionKey, book: SpendB
   switch (by) {
     case 'channel':
       // An order that kept a campaign name but nothing to tell its channel by joins the other unknowns.
-      return credit.group === UNKNOWN ? { key: 'unknown', label: UNKNOWN } : { key: `g:${credit.group}`, label: credit.group };
+      return credit.group === UNKNOWN ? { key: 'unknown', label: UNKNOWN } : channelRow(credit.group);
     case 'campaign':
-      return campaignRow(creditPlatform(conv, credit), t, book);
+      return campaignRow(conv, credit, book);
     case 'ad': {
       const name = text(t?.utm_content);
       const id = text(t?.ad_id);
@@ -845,7 +969,9 @@ export function spendSplitsBy(by: DimensionKey): boolean {
  * The table: one row per channel (or campaign, ad, keyword, page, device or
  * state), with each booking, order and signup shared out by the credit rule.
  * Ad spend joins its channel or its campaign, and a campaign that was paid for
- * but brought nobody still gets a row, so no spend goes missing.
+ * but brought nobody still gets a row, so no spend goes missing. `spend` is
+ * null when the spend could not be read: then no row has any, and the caller
+ * says so (`Overview.table.unread`).
  */
 export function groupRows(
   convs: Conversion[],
@@ -888,7 +1014,7 @@ export function groupRows(
     const groups = opts.by === 'channel' ? spendGroups(convs, book) : undefined;
     for (const campaign of book.campaigns) {
       const group = groups?.get(campaign);
-      const row = rowOf(group ? { key: `g:${group}`, label: group } : spendCampaignRow(campaign));
+      const row = rowOf(group ? channelRow(group) : spendCampaignRow(campaign));
       row.spend = (row.spend ?? 0) + campaign.cents;
     }
   }
@@ -944,6 +1070,68 @@ export function dailySeries(convs: Conversion[], from: string, to: string): DayC
   return [...byDay.values()];
 }
 
+/** What one point of the trend chart adds up: a day, a week or a month. */
+export type Grain = 'day' | 'week' | 'month';
+
+/**
+ * How finely a range is drawn. A point per day is readable for a month. Past
+ * that the days are too many and too small (most hold 0 to 3 bookings) to show
+ * anything but a saw-tooth, so 90 days are added up by week and a year by month.
+ */
+export function trendGrain(days: number): Grain {
+  return days <= 31 ? 'day' : days <= 120 ? 'week' : 'month';
+}
+
+export interface TrendPoint {
+  /** First and last showroom day it adds up, both included. The same day twice for a single day. */
+  from: string;
+  to: string;
+  days: number;
+  /** The range began partway through this week or month, so it holds fewer days than the others. */
+  short: boolean;
+  bookings: number;
+  orders: number;
+}
+
+export interface Trend {
+  grain: Grain;
+  points: TrendPoint[];
+}
+
+/**
+ * Bookings and online orders over a range, per day, per week or per month.
+ *
+ * Weeks and months are counted back from the last day of the range, not by the
+ * calendar: a week is that day and the six before it, a month ends on the same
+ * day of the month as the range does. That way the newest point is always a
+ * whole week or month, where a calendar month would end the line on "the three
+ * days of this month so far" and make every chart look like a drop. Only the
+ * oldest point can come up short, where the range began.
+ */
+export function trendSeries(convs: Conversion[], from: string, to: string, grain: Grain = trendGrain(daysBetween(from, to) + 1)): Trend {
+  const daily = dailySeries(convs, from, to);
+  if (grain === 'day') {
+    return { grain, points: daily.map((d) => ({ from: d.day, to: d.day, days: 1, short: false, bookings: d.bookings, orders: d.orders })) };
+  }
+  const points: TrendPoint[] = [];
+  // The guard is only against a range no page asks for: 10 years of weeks.
+  for (let back = 0, end = to; end >= from && back < 520; back++) {
+    const before = grain === 'week' ? addDays(to, -7 * (back + 1)) : addMonths(to, -(back + 1));
+    const start = addDays(before, 1);
+    const short = start < from;
+    const first = short ? from : start;
+    const point: TrendPoint = { from: first, to: end, days: daysBetween(first, end) + 1, short, bookings: 0, orders: 0 };
+    for (const d of daily) {
+      if (d.day < first || d.day > end) continue;
+      point.bookings += d.bookings;
+      point.orders += d.orders;
+    }
+    points.unshift(point);
+    end = before;
+  }
+  return { grain, points };
+}
+
 export const WAIT_BUCKETS = [
   { label: 'Same day', max: 0 },
   { label: '1 day', max: 1 },
@@ -958,14 +1146,20 @@ export interface WaitChart {
   buckets: Array<{ label: string; count: number }>;
   /** Bookings the chart could place. */
   counted: number;
-  /** Bookings in the period that are not a staff entry. The rest of them had no first visit on record. */
+  /** Bookings in the period that are not a staff entry. The rest of them had no arrival on record. */
   outOf: number;
 }
 
 /**
  * How long people take from their first visit to booking, in showroom days. A
  * first visit at 11 at night and a booking at 9 the next morning is "1 day".
- * Staff entries are left out, and so is a booking with no first visit on record.
+ * Staff entries are left out, and so is a booking with no arrival on record.
+ *
+ * "First visit" here is the earliest arrival saved with the booking, and only
+ * a visit through an ad, a link or another site is saved as an arrival. Someone
+ * who first typed the address, and clicked an ad ten days later, is counted
+ * from the ad. The page says "from the first ad or link" for that reason. It
+ * can be counted from the true first visit once that is saved with the booking.
  */
 export function daysToBook(convs: Conversion[]): WaitChart {
   const buckets = WAIT_BUCKETS.map((b) => ({ label: b.label as string, count: 0 }));
@@ -1030,7 +1224,7 @@ export interface Tile {
   money: boolean;
   /** Null with `failed` false is "nothing to show" (no spend, so no cost per booking). */
   value: number | null;
-  /** Against the period before, as a share. Null hides it. */
+  /** Against the period before, as a share. Null hides it: nothing to compare with, or a number that is not compared. */
   change: number | null;
   /** True when a rise is good news, false when it is bad news, null when it is neither (ad spend). */
   upIsGood: boolean | null;
@@ -1042,8 +1236,13 @@ export interface Overview {
   periods: Periods;
   tiles: Tile[];
   /** Each of these is null when what it needs could not be read. */
-  trend: DayCount[] | null;
-  table: { rows: ReportRow[]; total: Metrics } | null;
+  trend: Trend | null;
+  table: {
+    rows: ReportRow[];
+    total: Metrics;
+    /** Columns whose numbers could not be read, although the table could be built: the two built on ad spend. An empty cell there does not mean "none". */
+    unread: ColumnKey[];
+  } | null;
   wait: WaitChart | null;
   times: TimeGrid | null;
 }
@@ -1073,6 +1272,15 @@ const UP_IS_GOOD: Record<ColumnKey, boolean | null> = {
   cost: false,
 };
 
+/**
+ * Tiles that are not compared with the period before. These three are filled
+ * in by staff after the visit, days or weeks after the booking was made. Most
+ * bookings of the period on screen have not had their visit yet, while those of
+ * the period before have, so a comparison would show a drop nearly every week
+ * that is no drop at all.
+ */
+const NOT_COMPARED = new Set<ColumnKey>(['showed', 'bought', 'showroom']);
+
 function spendTotal(rows: AdSpendRow[] | null): number | null {
   return rows ? spendBook(rows).totalCents : null;
 }
@@ -1095,7 +1303,8 @@ export function buildOverview(
   const tiles: Tile[] = COLUMNS.map((col) => {
     const needs = TILE_NEEDS[col.key];
     const failed = needs.some((part) => current[part] === null);
-    const comparable = !failed && previous !== null && needs.every((part) => previous[part] !== null);
+    const comparable =
+      !failed && !NOT_COMPARED.has(col.key) && previous !== null && needs.every((part) => previous[part] !== null);
     return {
       key: col.key,
       label: col.label,
@@ -1111,9 +1320,13 @@ export function buildOverview(
   return {
     periods,
     tiles,
-    trend: current.bookings && current.orders ? dailySeries(convs, periods.from, periods.to) : null,
+    trend: current.bookings && current.orders ? trendSeries(convs, periods.from, periods.to) : null,
     table: conversionsRead
-      ? { rows: sortRows(groupRows(convs, current.spend, params), params.sort, params.dir), total: now }
+      ? {
+          rows: sortRows(groupRows(convs, current.spend, params), params.sort, params.dir),
+          total: now,
+          unread: current.spend === null ? ['spend', 'cost'] : [],
+        }
       : null,
     wait: current.bookings ? daysToBook(convs) : null,
     times: current.bookings ? bookingTimes(convs) : null,
@@ -1155,6 +1368,21 @@ export function fmtDay(day: string, opts: { year?: boolean; weekday?: boolean } 
   if (!y || !m || !d) return day;
   const base = `${MONTHS[m - 1]} ${d}${opts.year ? `, ${y}` : ''}`;
   return opts.weekday ? `${DAY_NAMES[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]}, ${base}` : base;
+}
+
+/**
+ * A run of days: "Nov 27 to Dec 3", and with `year` "Nov 27 to Dec 3, 2026".
+ * With `short`, as it fits under a chart: "Nov 27–Dec 3", or "Dec 1–7" inside
+ * one month. A single day is written as that day.
+ */
+export function fmtSpan(from: string, to: string, opts: { year?: boolean; short?: boolean } = {}): string {
+  if (from === to) return fmtDay(to, { year: opts.year });
+  if (opts.short) {
+    const sameMonth = from.slice(0, 7) === to.slice(0, 7);
+    return `${fmtDay(from)}–${sameMonth ? Number(to.slice(8, 10)) : fmtDay(to)}`;
+  }
+  const twoYears = from.slice(0, 4) !== to.slice(0, 4);
+  return `${fmtDay(from, { year: opts.year && twoYears })} to ${fmtDay(to, { year: opts.year })}`;
 }
 
 /** An hour of the day as a clock shows it: 0 is "12 AM", 13 is "1 PM". */
