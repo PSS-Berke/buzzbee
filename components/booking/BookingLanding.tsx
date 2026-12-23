@@ -46,7 +46,8 @@ export default function BookingLanding({
       <BookingPageView offer={offer} />
 
       {/* ── Offer + form. The form is on the first screen on every size. ── */}
-      <section className="relative bg-navy text-white overflow-hidden">
+      {/* data-track-zone names this part of the page in click reports (SiteTracker). */}
+      <section data-track-zone="offer_top" className="relative bg-navy text-white overflow-hidden">
         <div
           className="absolute top-0 right-0 w-[500px] h-[500px] bg-gold/10 blur-3xl rounded-full -translate-y-1/3 translate-x-1/4"
           aria-hidden="true"
@@ -131,7 +132,7 @@ export default function BookingLanding({
       </section>
 
       {/* ── Where + back to the form ── */}
-      <section className="py-16 border-t border-gold/10">
+      <section data-track-zone="offer_where" className="py-16 border-t border-gold/10">
         <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 grid grid-cols-1 lg:grid-cols-2 gap-10 items-center">
           <div>
             <h2 className="text-2xl md:text-3xl font-serif text-navy mb-3">Where to find us</h2>
@@ -155,6 +156,7 @@ export default function BookingLanding({
             <div>
               <a
                 href="#book"
+                data-track="pick_my_time"
                 className="inline-flex items-center gap-2 bg-navy text-white font-semibold rounded-full px-8 py-4 hover:bg-navy/90 transition-colors"
               >
                 Pick my time

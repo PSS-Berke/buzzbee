@@ -1,18 +1,12 @@
 'use client';
 
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { readAttribution } from '@/lib/attribution';
 import Link from 'next/link';
 import { ArrowRight, Check } from 'lucide-react';
+import { useBookingFunnel } from '@/hooks/useBookingFunnel';
 import { addDays, bookingDateError, formatSlot, showroomToday } from '@/lib/slots';
 import { isHeldBack, scheduledSlotsForDate } from '@/lib/availability';
 import { SOURCE_IN_PERSON } from '@/lib/consult';
-
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
 
 // How many days the mini picker shows, starting tomorrow (no same-day visits:
 // a Sleep Guide has to be scheduled to meet each guest).
@@ -123,6 +117,9 @@ export default function QuickBook() {
 }
 
 function Picker() {
+  // Each step is reported (hooks/useBookingFunnel.ts). The picker is only put
+  // on the page once it scrolls into view, so its "view" means it was seen.
+  const funnel = useBookingFunnel('home_quick_book');
   // The showroom's today. A page left open past midnight rolls the strip forward
   // (checked every minute and whenever the tab is shown again), so it never offers
   // a day that has since become today.
@@ -143,7 +140,6 @@ function Picker() {
   const nameRef = useRef<HTMLInputElement>(null);
   const emailRef = useRef<HTMLInputElement>(null);
   const phoneRef = useRef<HTMLInputElement>(null);
-  const gclidRef = useRef('');
 
   const loadBooked = async (forDays: string[]) => {
     const entries = await Promise.all(
@@ -194,17 +190,6 @@ function Picker() {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [days]);
 
-  useEffect(() => {
-    // Same Google Ads attribution as the full booking form (see ReserveForm).
-    try {
-      const fromUrl = new URLSearchParams(window.location.search).get('gclid');
-      if (fromUrl) sessionStorage.setItem('bb_gclid', fromUrl);
-      gclidRef.current = fromUrl || sessionStorage.getItem('bb_gclid') || '';
-    } catch {
-      /* sessionStorage unavailable — attribution is best effort */
-    }
-  }, []);
-
   function slotsFor(d: string, b: Record<string, string[]> | null = booked) {
     return scheduledSlotsForDate(d).map((s) => ({
       slot: s,
@@ -228,12 +213,14 @@ function Picker() {
     if (!/^[2-9]\d{2}[2-9]\d{6}$/.test(national)) errors.phone = 'Please enter a valid 10-digit US phone number.';
     setFieldErrors(errors);
     if (errors.name || errors.email || errors.phone) {
+      funnel.failed('validation', 'in-person');
       (errors.name ? nameRef : errors.email ? emailRef : phoneRef).current?.focus();
       return;
     }
 
     // Midnight may have passed since the strip last rolled forward.
     if (bookingDateError(date)) {
+      funnel.failed('validation', 'in-person');
       rollOver();
       setNotice('That day can’t be booked anymore. Please pick another day and time.');
       return;
@@ -241,55 +228,43 @@ function Picker() {
 
     setStatus('submitting');
     setErrorMsg('');
-    try {
-      const res = await fetch('/api/reserve', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          name,
-          email,
-          phone,
-          date,
-          timeSlot: slot,
-          mattresses: [],
-          notes: '',
-          gclid: gclidRef.current,
-          attribution: readAttribution(),
-          bb_check: data.get('bb_check')?.toString() || '',
-          source: SOURCE_IN_PERSON,
-        }),
-      });
-      const json = (await res.json()) as {
-        ok: boolean;
-        error?: string;
-        code?: string;
-        leadSent?: boolean;
-        eventId?: string;
-      };
-      if (!json.ok) {
-        const taken = res.status === 409 || json.code === 'slot_taken';
-        if (taken) {
-          setBooked(await loadBooked(days));
-          setSlot('');
-        }
-        setStatus('error');
-        setErrorMsg(
-          taken
-            ? 'That time was just taken. Please pick another.'
-            : json.error || 'Something went wrong on our end. Try once more, or email showroom@mybusby.com.',
-        );
-        return;
-      }
-      window.gtag?.('event', 'store_reserve_submit', { method: 'home_quick_book' });
-      // Full page load so the conversion page_view fires (see ReserveForm).
-      const params = new URLSearchParams({ date, slot, mode: 'in-person' });
-      if (json.leadSent) params.set('lead', 'server');
-      if (json.eventId) params.set('eid', json.eventId);
-      window.location.assign(`/appointment/confirmed?${params}`);
-    } catch {
+    // Where the visitor came from and the form's own key are added on the way
+    // out (lib/booking-client.ts).
+    const result = await funnel.send(
+      {
+        name,
+        email,
+        phone,
+        date,
+        timeSlot: slot,
+        mattresses: [],
+        notes: '',
+        bb_check: data.get('bb_check')?.toString() || '',
+        source: SOURCE_IN_PERSON,
+      },
+      'in-person'
+    );
+    if (result.kind === 'unreachable') {
       setStatus('error');
       setErrorMsg('We couldn’t reach the server. Try once more, or email showroom@mybusby.com.');
+      return;
     }
+    if (result.kind === 'refused') {
+      const taken = result.code === 'slot_taken';
+      if (taken) {
+        setBooked(await loadBooked(days));
+        setSlot('');
+      }
+      setStatus('error');
+      setErrorMsg(
+        taken
+          ? 'That time was just taken. Please pick another.'
+          : result.error || 'Something went wrong on our end. Try once more, or email showroom@mybusby.com.',
+      );
+      return;
+    }
+    // Saved. The confirmation page takes it from here, and does the counting.
+    funnel.confirm(result.reply, { date, slot, mode: 'in-person' });
   };
 
   const daySlots = date ? slotsFor(date) : [];
@@ -315,6 +290,13 @@ function Picker() {
                 aria-pressed={selected}
                 aria-label={`${long}, ${note === '…' ? 'loading' : note}`}
                 onClick={() => {
+                  // Any press means the visitor has started. It is reported as
+                  // picking a day only when it is one: a day with a time still
+                  // open, and not the day already showing. A press on a full or
+                  // closed day still shows that day, so the visitor sees why
+                  // there is nothing to pick.
+                  funnel.start();
+                  if (open > 0 && !selected) funnel.datePicked(d);
                   setDate(d);
                   setSlot('');
                 }}
@@ -350,6 +332,7 @@ function Picker() {
                 aria-pressed={selected}
                 aria-label={free ? formatSlot(s) : `${formatSlot(s)}, unavailable`}
                 onClick={() => {
+                  funnel.slotPicked(date, s);
                   setSlot(s);
                   setNotice('');
                 }}
@@ -376,7 +359,13 @@ function Picker() {
 
       {/* Contact — appears once a time is picked */}
       {slot && (
-        <form onSubmit={handleSubmit} noValidate className="mt-6 border-t border-gray-100 pt-6">
+        <form
+          onSubmit={handleSubmit}
+          noValidate
+          onFocusCapture={funnel.start}
+          onChangeCapture={funnel.start}
+          className="mt-6 border-t border-gray-100 pt-6"
+        >
           <input
             type="checkbox"
             name="bb_check"
