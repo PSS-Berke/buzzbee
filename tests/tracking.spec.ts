@@ -1,18 +1,17 @@
 import { createHash } from 'node:crypto';
-import { test, expect, type Page } from '@playwright/test';
 import { gaPurchaseParams, gaRefundParams, metaItemsData, type TrackedOrder } from '../lib/event-shapes';
 import { googleContact, metaContact, newOrderNumber } from '../lib/order-events';
+import { test, expect, watch, names, find, shopNames } from './helpers';
 
 /**
  * Walks a shopper from a product to a paid order in a real browser and checks
  * every event Google and Meta would get. Nothing is sent anywhere: off
- * mybusby.com the site writes each event to the console (lib/track.ts), the tag
- * scripts are blocked, and Stripe is replaced by a canned paid order.
+ * mybusby.com the site writes each event to the console (lib/track.ts), every
+ * request to another site is blocked (tests/helpers.ts), and Stripe is replaced
+ * by a canned paid order.
  *
  * Run with: npm run build && npm run test:tracking
  */
-
-type Sent = { to: string; name: string; params: Record<string, unknown> };
 
 const ORDER: TrackedOrder = {
   id: 'BB-261222-7KQ2MX',
@@ -23,19 +22,6 @@ const ORDER: TrackedOrder = {
   fulfillment: 'pickup',
   items: [{ id: 'offer-grab-and-go', name: 'Studio Go', variant: 'Queen', price: 599, quantity: 1 }],
 };
-
-async function watch(page: Page): Promise<Sent[]> {
-  const sent: Sent[] = [];
-  page.on('console', (msg) => {
-    const m = /^\[tracking preview\] (\w+) (\w+) (.*)$/.exec(msg.text());
-    if (m) sent.push({ to: m[1], name: m[2], params: JSON.parse(m[3]) });
-  });
-  await page.route(/googletagmanager\.com|google-analytics\.com|facebook\.(com|net)|vercel-scripts/, (r) => r.abort());
-  return sent;
-}
-
-const names = (sent: Sent[]) => sent.map((e) => `${e.to}:${e.name}`);
-const find = (sent: Sent[], name: string) => sent.find((e) => `${e.to}:${e.name}` === name)!;
 
 test('cart purchase reports every step once, with products and value', async ({ page }) => {
   const sent = await watch(page);
@@ -50,10 +36,12 @@ test('cart purchase reports every step once, with products and value', async ({ 
 
   // The ad this visitor clicked.
   await page.goto('/products/dream?utm_source=instagram&utm_medium=paid&utm_campaign=buy&fbclid=AbC123');
-  await expect.poll(() => names(sent)).toEqual(['google:view_item', 'meta:ViewContent']);
+  // Only the shopping steps are compared, in order: other events on the page
+  // (a button, a video) are not this test's business.
+  await expect.poll(() => shopNames(sent)).toEqual(['google:view_item', 'meta:ViewContent']);
 
   await page.getByRole('button', { name: 'Add to Cart' }).click();
-  await expect.poll(() => names(sent).slice(2)).toEqual(['google:add_to_cart', 'meta:AddToCart']);
+  await expect.poll(() => shopNames(sent).slice(2)).toEqual(['google:add_to_cart', 'meta:AddToCart']);
   const added = find(sent, 'google:add_to_cart').params as { value: number; items: { item_id: string }[] };
   expect(added.value).toBeGreaterThan(0);
   expect(find(sent, 'meta:AddToCart').params).toMatchObject({
@@ -100,7 +88,7 @@ test('Studio Go buy box reports the view and the checkout', async ({ page }) => 
   const sent = await watch(page);
   await page.route('**/api/checkout', (r) => r.fulfill({ json: { url: '/studio-go?checkout=cancelled' } }));
   await page.goto('/studio-go');
-  await expect.poll(() => names(sent)).toEqual(['google:view_item', 'meta:ViewContent']);
+  await expect.poll(() => shopNames(sent)).toEqual(['google:view_item', 'meta:ViewContent']);
   await page.getByRole('button', { name: /Buy now for/ }).click();
   await expect.poll(() => names(sent)).toContain('meta:InitiateCheckout');
   expect(find(sent, 'google:begin_checkout').params).toMatchObject({ fulfillment: 'pickup', currency: 'USD' });

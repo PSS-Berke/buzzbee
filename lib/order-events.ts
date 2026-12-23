@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { normEmail, normGmail, phoneDigits, splitName } from './contact-normalize';
 
 // Order numbers, and a customer's contact details hashed the way Google and Meta
 // each ask for them. Pure functions, so tests can check the exact output.
@@ -35,26 +36,6 @@ export function newOrderNumber(now: Date, randomByte: () => number): string {
   return `BB-${day}-${tail}`;
 }
 
-function splitName(name: string | null | undefined): { first?: string; last?: string } {
-  const parts = (name ?? '')
-    .toLowerCase()
-    .replace(/[^\p{L}\s]/gu, '')
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  return {
-    first: parts[0],
-    last: parts.length > 1 ? parts[parts.length - 1] : undefined,
-  };
-}
-
-/** Digits with the US country code, or undefined when it isn't a full number. */
-function phoneDigits(phone: string | null | undefined): string | undefined {
-  const digits = (phone ?? '').replace(/\D/g, '');
-  if (digits.length === 10) return `1${digits}`;
-  return digits.length >= 11 && digits.length <= 15 ? digits : undefined;
-}
-
 /** Hashed contact details in Meta's format (Conversions API customer information). */
 export function metaContact(c: OrderContact): Record<string, string[]> {
   const out: Record<string, string[]> = {};
@@ -63,7 +44,7 @@ export function metaContact(c: OrderContact): Record<string, string[]> {
   };
   const { first, last } = splitName(c.name);
   const lettersOnly = (v: string | null | undefined) => v?.toLowerCase().replace(/[^\p{L}]/gu, '');
-  put('em', c.email?.trim().toLowerCase());
+  put('em', normEmail(c.email));
   put('ph', phoneDigits(c.phone));
   put('fn', first);
   put('ln', last);
@@ -76,9 +57,7 @@ export function metaContact(c: OrderContact): Record<string, string[]> {
 
 /** Hashed contact details in Google's format (enhanced conversions `user_data`). */
 export function googleContact(c: OrderContact): Record<string, unknown> | undefined {
-  let email = c.email?.trim().toLowerCase();
-  const gmail = email && /^([^@]+)@(gmail\.com|googlemail\.com)$/.exec(email);
-  if (gmail) email = `${gmail[1].replace(/\./g, '')}@${gmail[2]}`;
+  const email = normGmail(c.email);
   const phone = phoneDigits(c.phone);
   const { first, last } = splitName(c.name);
   const a = c.address;

@@ -5,7 +5,11 @@ import { SHOP_TABLES } from './shop-tables.mjs';
 
 let _sql: NeonQueryFunction<false, false> | null = null;
 
-function sql(): NeonQueryFunction<false, false> {
+/**
+ * The one database connection, made the first time it is needed. Exported so the
+ * marketing tables (lib/marketing-db.ts) share it instead of opening their own.
+ */
+export function sql(): NeonQueryFunction<false, false> {
   if (!_sql) _sql = neon(env.DATABASE_URL);
   return _sql;
 }
@@ -65,17 +69,21 @@ export interface ReservationInput {
  * Record a subscribe row for attribution. Idempotent on (email, source);
  * `inserted` is false when that exact pair already existed. This is just the
  * log — whether to actually send the welcome email is decided by `claimWelcome`.
+ *
+ * `id` is the new row's id, so where the signup came from can be saved next to
+ * it. Null when nothing was inserted.
  */
 export async function insertSubscribe(
   input: SubscribeInput
-): Promise<{ inserted: boolean }> {
+): Promise<{ inserted: boolean; id: number | null }> {
   const rows = (await sql()`
     insert into subscribes (email, source, utm_source, utm_medium, utm_campaign)
     values (${input.email}, ${input.source}, ${input.utm_source}, ${input.utm_medium}, ${input.utm_campaign})
     on conflict (email, source) do nothing
     returning id
-  `) as Array<{ id: number }>;
-  return { inserted: rows.length > 0 };
+  `) as Array<{ id: number | string }>;
+  // bigserial comes back from the driver as a string.
+  return rows.length > 0 ? { inserted: true, id: Number(rows[0].id) } : { inserted: false, id: null };
 }
 
 /**

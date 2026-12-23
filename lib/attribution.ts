@@ -17,6 +17,9 @@
  * the landing page path (no query string).
  */
 
+import { channelLabel } from './channels';
+import { CLICK_ID_KEYS, MAX_PATH_TOUCHES, STORAGE } from './tracking-config';
+
 export interface Touch {
   utm_source?: string;
   utm_medium?: string;
@@ -24,31 +27,74 @@ export interface Touch {
   utm_content?: string;
   utm_term?: string;
   utm_id?: string;
+  utm_source_platform?: string;
+  utm_creative_format?: string;
+  utm_marketing_tactic?: string;
+  // Ad click ids: Google (gclid, gbraid, wbraid, dclid, and srsltid for free
+  // shopping listings), Meta, Microsoft, TikTok, X, LinkedIn, Pinterest,
+  // Snapchat (`ScCid` in the address) and Reddit.
   gclid?: string;
   gbraid?: string;
   wbraid?: string;
   fbclid?: string;
+  msclkid?: string;
+  ttclid?: string;
+  twclid?: string;
+  li_fat_id?: string;
+  epik?: string;
+  sccid?: string;
+  rdt_cid?: string;
+  dclid?: string;
+  srsltid?: string;
+  // What Google adds next to its click ids.
+  gad_source?: string;
+  gad_campaignid?: string;
+  gclsrc?: string;
+  // What our Meta ad links add: which campaign, ad set, ad and placement.
+  campaign_id?: string;
+  adset_id?: string;
+  ad_id?: string;
+  placement?: string;
+  site_source_name?: string;
   /** Referring site, origin + path only (no query). */
   referrer?: string;
   /** Path the visitor landed on (no query). */
   landing?: string;
   /** ISO time of the arrival. */
   at?: string;
+  /**
+   * A link in our own emails or printed pieces (utm_source=busby). Kept in the
+   * path, but it never replaces the ad that brought the visitor.
+   */
+  owned?: boolean;
 }
 
 export interface Attribution {
   first?: Touch;
   last?: Touch;
+  /** Every arrival, oldest first. */
+  path?: Touch[];
 }
 
-const FIRST_KEY = 'bb_first_touch';
-const LAST_KEY = 'bb_last_touch';
+type TouchTextKey = Exclude<keyof Touch, 'owned'>;
+
+const FIRST_KEY = STORAGE.firstTouch;
+const LAST_KEY = STORAGE.lastTouch;
 const FIRST_TOUCH_DAYS = 90;
 const MAX_LEN = 200;
 // Click ids run long, and a cut-off one matches no click.
 const MAX_CLICK_ID_LEN = 500;
-const CLICK_ID_KEYS = new Set<string>(['gclid', 'gbraid', 'wbraid', 'fbclid']);
 
+// The list lives in lib/tracking-config.ts so lib/channels.ts can read it
+// without loading this file (this file loads channels.ts).
+export { CLICK_ID_KEYS };
+// Every key in that list must be a text field of Touch.
+CLICK_ID_KEYS satisfies readonly TouchTextKey[];
+
+const CLICK_IDS = new Set<string>(CLICK_ID_KEYS);
+
+// What a page load records from its address today. Step B1 widens this to
+// every key below, when the browser side learns the new ad platforms.
 const PARAM_KEYS = [
   'utm_source',
   'utm_medium',
@@ -62,14 +108,46 @@ const PARAM_KEYS = [
   'fbclid',
 ] as const;
 
-const TOUCH_KEYS: readonly (keyof Touch)[] = [...PARAM_KEYS, 'referrer', 'landing', 'at'];
+// Everything a stored or submitted touch may hold. The first ten stay first so
+// a touch saved before the new keys existed reads back exactly as it was.
+const TOUCH_KEYS: readonly TouchTextKey[] = [
+  ...PARAM_KEYS,
+  'msclkid',
+  'ttclid',
+  'twclid',
+  'li_fat_id',
+  'epik',
+  'sccid',
+  'rdt_cid',
+  'dclid',
+  'srsltid',
+  'gad_source',
+  'gad_campaignid',
+  'gclsrc',
+  'utm_source_platform',
+  'utm_creative_format',
+  'utm_marketing_tactic',
+  'campaign_id',
+  'adset_id',
+  'ad_id',
+  'placement',
+  'site_source_name',
+  'referrer',
+  'landing',
+  'at',
+];
 
 function clean(value: unknown, max = MAX_LEN): string | undefined {
   if (typeof value !== 'string') return undefined;
   // Strip control characters; keep it short.
-  // eslint-disable-next-line no-control-regex
   const v = value.replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
   return v || undefined;
+}
+
+/** A click id that is too long is dropped, never cut: a cut one matches no click. */
+function cleanClickId(value: unknown): string | undefined {
+  const v = clean(value, MAX_CLICK_ID_LEN + 1);
+  return v && v.length <= MAX_CLICK_ID_LEN ? v : undefined;
 }
 
 /** Keep only known keys with short string values. Safe on untrusted input. */
@@ -78,10 +156,12 @@ export function sanitizeTouch(raw: unknown): Touch | undefined {
   const src = raw as Record<string, unknown>;
   const out: Touch = {};
   for (const k of TOUCH_KEYS) {
-    const v = clean(src[k], CLICK_ID_KEYS.has(k) ? MAX_CLICK_ID_LEN : MAX_LEN);
+    const v = CLICK_IDS.has(k) ? cleanClickId(src[k]) : clean(src[k]);
     if (v) out[k] = v;
   }
-  return Object.keys(out).length ? out : undefined;
+  if (!Object.keys(out).length) return undefined;
+  if (src.owned === true) out.owned = true;
+  return out;
 }
 
 export function sanitizeAttribution(raw: unknown): Attribution | undefined {
@@ -89,8 +169,15 @@ export function sanitizeAttribution(raw: unknown): Attribution | undefined {
   const src = raw as Record<string, unknown>;
   const first = sanitizeTouch(src.first);
   const last = sanitizeTouch(src.last);
-  if (!first && !last) return undefined;
-  return { ...(first ? { first } : {}), ...(last ? { last } : {}) };
+  // The latest arrivals are the ones worth keeping when a list is too long.
+  const path = Array.isArray(src.path)
+    ? src.path
+        .slice(-MAX_PATH_TOUCHES)
+        .map(sanitizeTouch)
+        .filter((t): t is Touch => Boolean(t))
+    : [];
+  if (!first && !last && !path.length) return undefined;
+  return { ...(first ? { first } : {}), ...(last ? { last } : {}), ...(path.length ? { path } : {}) };
 }
 
 // ── Browser side ────────────────────────────────────────────────────────────
@@ -137,7 +224,7 @@ export function captureTouch(): void {
   const params = new URLSearchParams(window.location.search);
   const touch: Touch = {};
   for (const k of PARAM_KEYS) {
-    const v = clean(params.get(k), CLICK_ID_KEYS.has(k) ? MAX_CLICK_ID_LEN : MAX_LEN);
+    const v = clean(params.get(k), CLICK_IDS.has(k) ? MAX_CLICK_ID_LEN : MAX_LEN);
     if (v) touch[k] = v;
   }
   const referrer = externalReferrer();
@@ -154,11 +241,50 @@ export function captureTouch(): void {
   if (arrived) writeStored(LAST_KEY, touch);
 }
 
+/**
+ * The name the rest of the tracking code uses for `captureTouch`. Step B1 makes
+ * this the real one (safe to call more than once per page load) and keeps
+ * `captureTouch` as the old name for it.
+ */
+export function captureArrival(): void {
+  captureTouch();
+}
+
 /** Both touches, for a booking form to send with the booking. */
 export function readAttribution(): Attribution {
   const first = readStored(FIRST_KEY);
   const last = readStored(LAST_KEY);
   return { ...(first ? { first } : {}), ...(last ? { last } : {}) };
+}
+
+function withoutClickIds(t: Touch): Touch {
+  const out = { ...t };
+  for (const k of CLICK_ID_KEYS) delete out[k];
+  return out;
+}
+
+/**
+ * Forget the ad click ids this browser has stored. Run when a visitor opts out:
+ * a click id is what lets an ad platform tie a later booking to one person's click.
+ */
+export function stripClickIds(): void {
+  if (typeof window === 'undefined') return;
+  for (const key of [FIRST_KEY, LAST_KEY]) {
+    const touch = readStored(key);
+    if (touch) writeStored(key, withoutClickIds(touch));
+  }
+  try {
+    const raw = localStorage.getItem(STORAGE.touches);
+    const list: unknown = raw ? JSON.parse(raw) : undefined;
+    if (!Array.isArray(list)) return;
+    const kept = list
+      .map(sanitizeTouch)
+      .filter((t): t is Touch => Boolean(t))
+      .map(withoutClickIds);
+    localStorage.setItem(STORAGE.touches, JSON.stringify(kept));
+  } catch {
+    /* storage unavailable or unreadable: nothing usable is stored */
+  }
 }
 
 // ── Server side: store it ───────────────────────────────────────────────────
@@ -168,59 +294,30 @@ export function creditedTouch(attr: Attribution | undefined): Touch | undefined 
   return attr?.last ?? attr?.first;
 }
 
+/**
+ * The latest value of each ad click id across every arrival. A visitor who came
+ * from a Google ad last week and a Meta ad today has both.
+ */
+export function clickIds(attr: Attribution | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!attr) return out;
+  // Oldest to newest, so a later click replaces an earlier one from the same platform.
+  const touches = [attr.first, ...(attr.path ?? []), attr.last];
+  for (const t of touches) {
+    if (!t) continue;
+    for (const k of CLICK_ID_KEYS) {
+      const v = t[k];
+      if (v) out[k] = v;
+    }
+  }
+  return out;
+}
+
 // ── Server side: describe it for people ─────────────────────────────────────
 
-const META_SOURCES: Record<string, string> = {
-  ig: 'Instagram',
-  instagram: 'Instagram',
-  fb: 'Facebook',
-  facebook: 'Facebook',
-  meta: 'Meta',
-  an: 'Meta Audience Network',
-  msg: 'Messenger',
-  messenger: 'Messenger',
-};
-
-const PAID_MEDIUMS = new Set(['paid', 'cpc', 'ppc', 'paidsocial', 'paid_social', 'paid-social', 'ads', 'ad', 'display']);
-
-function hostOf(url: string | undefined): string | undefined {
-  if (!url) return undefined;
-  try {
-    return new URL(url).hostname.replace(/^www\./, '').toLowerCase();
-  } catch {
-    return undefined;
-  }
-}
-
-/** Short label for a touch, e.g. "Instagram ad" or "Google search (not an ad)". */
-export function channelLabel(t: Touch): string {
-  const source = t.utm_source?.toLowerCase();
-  const medium = t.utm_medium?.toLowerCase();
-  const paid = medium ? PAID_MEDIUMS.has(medium) : false;
-  const ref = hostOf(t.referrer);
-
-  if (t.gclid || t.gbraid || t.wbraid || (source === 'google' && paid)) return 'Google ad';
-  if (source && META_SOURCES[source]) {
-    return paid || t.fbclid ? `${META_SOURCES[source]} ad` : `${META_SOURCES[source]} (not an ad)`;
-  }
-  if (t.fbclid) {
-    if (ref?.includes('instagram')) return 'Instagram ad';
-    if (ref?.includes('facebook') || ref === 'fb.me' || ref === 'm.facebook.com') return 'Facebook ad';
-    return 'Facebook or Instagram ad';
-  }
-  if ((source === 'bing' || source === 'microsoft') && paid) return 'Microsoft (Bing) ad';
-  if (source) return `${t.utm_source}${t.utm_medium ? ` / ${t.utm_medium}` : ''}`;
-  if (ref) {
-    if (/(^|\.)google\./.test(ref)) return 'Google search (not an ad)';
-    if (ref.includes('bing.com')) return 'Bing search (not an ad)';
-    if (ref.includes('duckduckgo') || ref.includes('yahoo.')) return 'Web search (not an ad)';
-    if (ref.includes('instagram.com')) return 'Instagram (not an ad)';
-    if (ref.includes('facebook.com')) return 'Facebook (not an ad)';
-    if (ref.includes('yelp.')) return 'Yelp';
-    return `Link on ${ref}`;
-  }
-  return 'Direct visit, typed the address or a bookmark';
-}
+// The plain names ("Instagram ad", "Google search (not an ad)") live in
+// lib/channels.ts. Exported from here too, so older imports keep working.
+export { channelLabel };
 
 function touchDetail(t: Touch): string {
   const parts: string[] = [];

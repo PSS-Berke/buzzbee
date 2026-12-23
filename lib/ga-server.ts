@@ -1,4 +1,7 @@
 import 'server-only';
+import type { SendResult } from './send-once';
+import { gaEventBody, syntheticClientId, type GaEventInput } from './server-event-shapes';
+import { GA_MEASUREMENT_ID } from './tracking-config';
 
 // Events sent to GA4 from the server with the Measurement Protocol: the
 // `generate_lead` booking event, the moment a booking is saved, and online
@@ -19,8 +22,15 @@ import 'server-only';
 // Needs GA_MP_API_SECRET (GA Admin > Data streams > Busby > Measurement
 // Protocol API secrets). Without it nothing is sent and the browser event
 // stays in charge, exactly as before.
+//
+// Two senders live here for now. `postGaEvents` is the one today's bookings and
+// orders use. `sendGa` is the newer one that the tracking upgrade moves them to:
+// it only ever runs on the live site, waits longer, and says why a send did not
+// happen instead of a bare false.
 
-export const GA_MEASUREMENT_ID = 'G-QTPQJDTM2Z';
+export { GA_MEASUREMENT_ID };
+// Made in lib/server-event-shapes.ts, where tests can reach it. This is where callers find it.
+export { syntheticClientId };
 
 const MP_URL = 'https://www.google-analytics.com/mp/collect';
 
@@ -142,4 +152,60 @@ export async function sendServerLead(opts: {
       { name: 'generate_lead', params: { lead_source: opts.leadSource, booking_type: opts.bookingType } },
     ],
   });
+}
+
+// ── The newer sender ────────────────────────────────────────────────────────
+
+/** Google is slow now and then. Sends run after the customer has their answer, so waiting costs them nothing. */
+const SEND_TIMEOUT_MS = 10_000;
+
+/** True when the Measurement Protocol secret is set, so the server can report to Google Analytics. */
+export function gaConfigured(): boolean {
+  return Boolean(process.env.GA_MP_API_SECRET?.trim());
+}
+
+function isTimeout(err: unknown): boolean {
+  return err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+}
+
+/**
+ * Sends events to GA4 for one visitor and says what happened. Never throws.
+ *
+ * Nothing is sent unless this is the live site (`not_production`) and the
+ * secret is set (`no_secret`). `ok` only means Google received it: GA answers
+ * 204 to anything well-formed. `timeout` means Google may or may not have it.
+ *
+ * The time is kept inside the 72 hours Google accepts, and the session id is
+ * left out once the session is a day old (lib/server-event-shapes.ts).
+ */
+export async function sendGa(opts: GaEventInput): Promise<SendResult> {
+  // Previews and local runs must never add to the live numbers.
+  if (process.env.VERCEL_ENV !== 'production') return { ok: false, detail: 'not_production' };
+  const secret = process.env.GA_MP_API_SECRET?.trim();
+  if (!secret) return { ok: false, detail: 'no_secret' };
+
+  let names = 'event';
+  try {
+    names = opts.events.map((e) => e.name).join(', ');
+    const url = `${MP_URL}?${new URLSearchParams({ measurement_id: GA_MEASUREMENT_ID, api_secret: secret })}`;
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(gaEventBody(opts)),
+      signal: AbortSignal.timeout(SEND_TIMEOUT_MS),
+    });
+    if (!res.ok) {
+      console.error(`[ga-server] ${names} not accepted`, res.status);
+      return { ok: false, status: res.status, detail: 'rejected' };
+    }
+    return { ok: true, status: res.status };
+  } catch (err) {
+    // Only the kind of failure is logged: the address that failed holds the secret.
+    if (isTimeout(err)) {
+      console.error(`[ga-server] ${names} timed out`);
+      return { ok: false, timeout: true, detail: 'timeout' };
+    }
+    console.error(`[ga-server] ${names} failed`, err instanceof Error ? err.name : 'error');
+    return { ok: false, detail: 'network' };
+  }
 }
