@@ -351,9 +351,11 @@ test.describe('every data route under /api/admin', () => {
 
 // ── The buttons, asked directly ─────────────────────────────────────────────
 
-/** One Server Action as the build lists it: its id, the file it is written in and the page it sits on. */
+/** One Server Action as the build lists it: its id, its name, the file it is written in and the page it sits on. */
 interface BuiltAction {
   id: string;
+  /** Its own name when a file of them exports it. One written inside a page gets a name from Next. */
+  name: string;
   file: string;
   page: string;
 }
@@ -361,10 +363,11 @@ interface BuiltAction {
 /** Every Server Action of the built site, from the list Next keeps of them (made by `npm run build`). */
 function builtActions(): BuiltAction[] {
   const manifest = JSON.parse(readFileSync(path.join(ROOT, '.next/server/server-reference-manifest.json'), 'utf8')) as {
-    node: Record<string, { filename?: string; workers?: Record<string, unknown> }>;
+    node: Record<string, { filename?: string; exportedName?: string; workers?: Record<string, unknown> }>;
   };
   return Object.entries(manifest.node).map(([id, entry]) => ({
     id,
+    name: entry.exportedName ?? '',
     file: entry.filename ?? '',
     // "app/admin/notifications/page" is the page at /admin/notifications.
     page: `/${Object.keys(entry.workers ?? {})[0] ?? ''}`.replace(/^\/app\//, '/').replace(/\/page$/, ''),
@@ -372,26 +375,54 @@ function builtActions(): BuiltAction[] {
 }
 
 /**
- * A press of one button, sent the way the page's own code sends it: the
- * button's id in a header, the form's fields after it. Every field any of the
- * forms has is sent, so one body does for all of them.
+ * The fields of every form that has one of these buttons, so one press does for
+ * all of them. None of it can change anything here: the address is not an
+ * address and there is no recipient 0, and the other buttons save on the live
+ * site only.
  */
-const press = (action: BuiltAction, headers: Record<string, string>) => ({
-  maxRedirects: 0,
-  headers: { 'next-action': action.id, accept: 'text/x-component', ...headers },
-  multipart: {
-    // Not an email address, and not a row: the two alert-list buttons answer these without a database.
-    '1_email': 'not-an-email',
-    '1_label': 'x',
-    '1_id': '0',
-    '1_slug': 'winter-sale',
-    '1_path': '/faq',
-    '1_booking': '1',
-    '1_outcome': 'showed',
-    '1_csv': '',
-    '0': '["$K1"]',
-  },
-});
+const FIELDS: Array<[string, string]> = [
+  // The alert list.
+  ['email', 'not-an-email'],
+  ['label', 'x'],
+  ['id', '0'],
+  // Links and QR.
+  ['slug', 'winter-sale'],
+  ['path', '/faq'],
+  ['source', 'print_ad'],
+  ['medium', 'direct_mail'],
+  ['campaign', 'spring'],
+  // Bookings.
+  ['booking', '1'],
+  ['outcome', 'showed'],
+  // Ad spend.
+  ['csv', 'not a spend file'],
+];
+
+/**
+ * A press of one button, sent the way the page's own code sends it: the
+ * button's id in a header, then the form's fields, and last the part named "0"
+ * that says what the button is handed.
+ *
+ * That last part has to be last. The server hands the button its form as soon
+ * as "0" arrives, with the fields it has by then, so fields sent after it are
+ * lost and the button sees an empty form. That is why the body is put together
+ * as a FormData: a plain object would move the number-like name "0" to the
+ * front.
+ *
+ * The form is handed over twice, as the first thing and as the second ("$K1"
+ * and "$K2"). Most buttons take it first. The ones that show their answer in
+ * their own form get what they said last time first, and the form second.
+ */
+function press(action: BuiltAction, headers: Record<string, string>) {
+  const body = new FormData();
+  for (const place of ['1', '2']) for (const [name, value] of FIELDS) body.append(`${place}_${name}`, value);
+  body.append('0', '["$K1","$K2"]');
+  return {
+    maxRedirects: 0,
+    headers: { 'next-action': action.id, accept: 'text/x-component', ...headers },
+    multipart: body,
+  };
+}
 
 /** The ways a page on another site can make a signed-in staff browser send a press. */
 const FROM_ELSEWHERE: Array<[string, Record<string, string>]> = [
@@ -414,12 +445,45 @@ test.describe('the buttons, asked directly', () => {
     expect([...new Set(built.map((a) => a.file))].sort()).toEqual([...new Set(allActions().map((a) => a.file))].sort());
   });
 
+  test('a press from our own admin page runs every one of them, with the form it was sent', async ({ request }) => {
+    // What each button answers when it has read the fields above. Handed an
+    // empty form, every one of them would say something else. So this also shows
+    // that the presses refused further down are refused for where they came
+    // from, and not because the press itself was no good. (The two buttons of
+    // the alert list are pressed for real in the next test.)
+    const expected: Record<string, string> = {
+      // Read, understood, and not saved: this is not the live site.
+      createLinkAction: '"status":"not_live"',
+      archiveLinkAction: '/admin/marketing/links?done=not_live',
+      restoreLinkAction: '/admin/marketing/links?done=not_live',
+      changeLinkPageAction: '/admin/marketing/links?done=not_live',
+      saveOutcome: '/admin/marketing/bookings?status=not_live&row=1#booking-1',
+      // There was text in the box, and it is not a spend file.
+      importSpendAction: '"status":"no_heading"',
+    };
+    const built = builtActions().filter((a) => a.file !== 'app/admin/notifications/page.tsx');
+    // A new button is given its answer here, so it is pressed for real as well.
+    expect(built.map((a) => a.name).sort()).toEqual(Object.keys(expected).sort());
+
+    for (const button of built) {
+      const res = await request.post(LOCAL + button.page, press(button, { authorization: AUTHORIZATION, origin: LOCAL }));
+      const answer = expected[button.name];
+      if (answer.startsWith('/')) {
+        expect(res.status(), button.name).toBe(303);
+        expect((res.headers()['x-action-redirect'] ?? '').split(';')[0], button.name).toBe(answer);
+      } else {
+        expect(res.status(), button.name).toBe(200);
+        expect(await res.text(), button.name).toContain(answer);
+      }
+    }
+  });
+
   test('the alert list: our own admin page can add and remove, and the same press from anywhere else does nothing', async ({ request }) => {
     const buttons = builtActions().filter((a) => a.file === 'app/admin/notifications/page.tsx');
     expect(buttons).toHaveLength(2);
 
-    // From our own page, with the password: both buttons run. (An address that
-    // is not one is turned down by "add", and "remove" has no such row, so
+    // From our own page, with the password: both buttons run. ("Add" turns down
+    // an address that is not one, and "remove" has no recipient 0 to remove, so
     // neither needs a database to answer.)
     const ran: string[] = [];
     for (const button of buttons) {
