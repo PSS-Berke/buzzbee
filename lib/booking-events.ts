@@ -40,7 +40,7 @@ import type { Q } from './sql-types';
 // The rules themselves are in lib/booking-report.ts, where tests run them. This
 // file gives them the live database and the real senders.
 
-export { bookingMatch, withBrowserOptOut, type BookingReportInput, type SlotHolder } from './booking-report';
+export { bookingMatch, type BookingReportInput, type SlotHolder } from './booking-report';
 export { bookingIdFromKey, bookingValueUsd, matchForOffer } from './booking-shapes';
 
 const TAG = '[booking-events]';

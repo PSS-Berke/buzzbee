@@ -54,6 +54,11 @@ export async function POST(req: NextRequest) {
       try {
         // The running total is also what tells this refund from Stripe sending
         // the same notice twice, so a repeat takes nothing off a second time.
+        //
+        // The nightly order check reports a refund whose notice never got
+        // here, and works out these same two numbers from our own record of
+        // refunds (lib/order-shapes.ts `refundsDue`). The two must stay in
+        // step: if they named one refund differently, both would send it.
         const counted = await processRefund(paymentIntentId, {
           newCents: charge.amount_refunded - before,
           totalCents: charge.amount_refunded,

@@ -1,4 +1,6 @@
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import path from 'node:path';
 import type Stripe from 'stripe';
 import { getProductBySlug, itemFacts, resolveLineItem } from '../data/products';
 import {
@@ -11,10 +13,11 @@ import {
   type TrackedOrder,
 } from '../lib/event-shapes';
 import { googleContact, metaContact, newOrderNumber } from '../lib/order-events';
-import { sendStateOf } from '../lib/order-queries';
+import { refundsOfRefundedPayments, sendStateOf, sendStatesByRef, type SavedRefund } from '../lib/order-queries';
 import {
   METADATA_MAX_KEYS,
   PURCHASE_MAX_AGE_MS,
+  REFUND_SEND,
   adsContactAllowed,
   afterDuplicate,
   browserMayCount,
@@ -25,13 +28,15 @@ import {
   purchaseTooOld,
   refundRef,
   refundSettled,
+  refundsDue,
+  reportMissedRefundsWith,
   reportPurchase,
   reportRefund,
   stepIsRecorded,
   toTrackedOrder,
-  withBrowserChoice,
   type Asker,
   type CheckoutVisitor,
+  type MissedRefundDeps,
   type OrderSenders,
   type PlatformResult,
 } from '../lib/order-shapes';
@@ -60,9 +65,12 @@ test.use({ timezoneId: 'America/Chicago' });
  * Then the server's side of an order, with plain values and made-up senders:
  * what a checkout writes onto the Stripe session, which paid orders are
  * reported, and the log of sends (a real Postgres inside the test) that lets
- * one of several callers report an order or a refund. And the two places the
- * page and the server must agree about one visitor: an opt-out only the page
- * can see, and which browser is handed a paid order to count.
+ * one of several callers report an order or a refund. The nightly check that
+ * reports a refund the Stripe notice missed, against the same Postgres: which
+ * refunds it finds, under which name, and that the two can never both send.
+ * And the two places the page and the server must agree about one visitor: an
+ * opt-out only the page can see, and which browser is handed a paid order to
+ * count.
  *
  * Run with: npm run build && npm run test:tracking
  */
@@ -624,37 +632,62 @@ test.describe('a visitor the page counts as opted out, on a request that does no
     ga: { clientId: '1234567890.1733400000', sessionId: '1766400000' },
     attribution: { first: GOOGLE_CLICK, last: AD_CLICK, path: [GOOGLE_CLICK, AD_CLICK] },
   };
-  const traveller = () => contextFrom(REQUEST);
+  /**
+   * The visitor behind a checkout, as app/api/checkout/route.ts reads them: all
+   * of what the page sent is handed to the one reading of a request
+   * (lib/request-context.ts), which passes these facts to `contextFrom`. The
+   * request is the same every time. Only what the page said differs.
+   *
+   * The page's word is passed on here exactly as it came, whatever it is, so
+   * the rule that reads it is the site's and not a copy written for the test.
+   */
+  const visitorBehind = (sent: { optedOut?: unknown }) =>
+    contextFrom({ ...REQUEST, browserOptedOut: sent.optedOut as RequestFacts['browserOptedOut'] });
   /** Everything in that request that points at one person or one click. */
   const THEIR_IDS = ['IwAR-meta-click', 'Cj0-google-click', '203.0.113.7', '1234567890', '1766400000', 'fb.1.', 'iPhone'];
+  const EVENT_ID = 'checkout-0f8fad5b-d9cb-469f-a165-70867728950e';
 
-  test('the request alone reads as a visitor who may be reported', () => {
-    const ctx = traveller();
+  /** The order of that checkout, paid, as Stripe hands it back with the notes written when it opened. */
+  const paidWith = (metadata: Record<string, string>) => paidSession({ metadata, payment_intent: 'pi_3Traveller' });
+
+  test('an ordinary checkout: their ids go to Stripe and into our record, and the paid order is reported with them', async () => {
+    const ctx = visitorBehind({});
     expect(ctx).toMatchObject({ live: true, optedOut: false, sendable: true });
-    expect(checkoutMetadata('BB-261223-TRAVEL', ctx)).toMatchObject({ visitor_ip: '203.0.113.7', ga_client_id: '1234567890.1733400000' });
+
+    const metadata = checkoutMetadata('BB-261223-TRAVEL', ctx, 'pickup');
+    expect(metadata).toMatchObject({
+      ga_client_id: '1234567890.1733400000',
+      ga_session_id: '1766400000',
+      meta_fbp: 'fb.1.1766000000000.1116446470',
+      meta_fbc: 'fb.1.1766240000000.IwAR-meta-click',
+      gclid: 'Cj0-google-click',
+      visitor_ip: '203.0.113.7',
+    });
+    expect(metadata).not.toHaveProperty('ads_opt_out');
+
+    const row = contextRowFrom('checkout', 'BB-261223-TRAVEL', ctx, { eventId: EVENT_ID, valueCents: 59900 });
+    expect(row).toMatchObject({
+      opted_out: false,
+      ga_client_id: '1234567890.1733400000',
+      fbp: 'fb.1.1766000000000.1116446470',
+      click_ids: { gclid: 'Cj0-google-click', fbclid: 'IwAR-meta-click' },
+    });
+    expect(stepIsRecorded(ctx)).toBe(true);
+
+    const f = fakes();
+    expect(await reportPurchase(f, paidWith(metadata), PAID_AT, NOW)).toBe(true);
+    expect(f.skips).toEqual([]);
+    expect(f.ga).toHaveLength(1);
+    expect(f.ga[0]).toMatchObject({ clientId: '1234567890.1733400000', sessionId: '1766400000' });
+    expect(f.meta).toHaveLength(1);
+    expect(f.meta[0].visitor).toMatchObject({ fbp: 'fb.1.1766000000000.1116446470', ip: '203.0.113.7' });
+    const anyBrowser: Asker = { live: true, optedOut: false, internal: false, gaClientId: '1234567890.1733400000' };
+    expect(orderForBrowser(metadata, PAID_AT, anyBrowser, NOW)).toBe(true);
   });
 
-  test('a request that does not say "opted out" is left exactly as it was read', () => {
-    const ctx = traveller();
-    expect(withBrowserChoice(ctx, { items: [], eventId: 'checkout-1', attribution: {} })).toBe(ctx);
-    // Only a plain yes counts. Anything else is not the page's word.
-    for (const notYes of [false, 'true', 1, 'yes', null, undefined, {}, []]) {
-      expect(withBrowserChoice(ctx, { optedOut: notYes }), String(notYes)).toBe(ctx);
-    }
-    for (const notABody of [null, undefined, 'optedOut', 42]) expect(withBrowserChoice(ctx, notABody)).toBe(ctx);
-  });
-
-  test('it can only ever add a "no": a visitor the server sees as opted out stays so', () => {
-    const gpc = contextFrom({ ...REQUEST, secGpc: '1' });
-    expect(gpc.optedOut).toBe(true);
-    for (const body of [{ optedOut: false }, {}, { optedOut: true }]) {
-      expect(withBrowserChoice(gpc, body)).toMatchObject({ optedOut: true, sendable: false });
-    }
-  });
-
-  test('on the page\'s word: marked opted out, never to be reported, and none of their ids left to store', () => {
-    const before = traveller();
-    const ctx = withBrowserChoice(before, { optedOut: true });
+  test('the same checkout with the page\'s word: marked opted out, never to be reported, and none of their ids left to store', () => {
+    const before = visitorBehind({});
+    const ctx = visitorBehind({ optedOut: true });
     expect(ctx.optedOut).toBe(true);
     expect(ctx.sendable).toBe(false);
     expect(ctx.ga).toEqual({});
@@ -672,13 +705,10 @@ test.describe('a visitor the page counts as opted out, on a request that does no
       credited: { utm_source: 'instagram', utm_campaign: 'winter-sale' },
     });
     expect(ctx.attribution?.path).toHaveLength(2);
-    // The reading it was made from is not changed under anyone's feet.
-    expect(before.clickIds).not.toEqual({});
-    expect(before.optedOut).toBe(false);
   });
 
-  test('so nothing of theirs goes to Stripe, the paid order is reported to nobody, and no browser is handed it', () => {
-    const ctx = withBrowserChoice(traveller(), { optedOut: true });
+  test('so nothing of theirs goes to Stripe, the paid order is reported to nobody, and no browser is handed it', async () => {
+    const ctx = visitorBehind({ optedOut: true });
     const metadata = checkoutMetadata('BB-261223-EUROPE', ctx, 'pickup');
     expect(metadata.ads_opt_out).toBe('1');
     for (const key of ID_KEYS) expect(metadata, key).not.toHaveProperty(key);
@@ -686,15 +716,21 @@ test.describe('a visitor the page counts as opted out, on a request that does no
     for (const id of THEIR_IDS) expect(written, id).not.toContain(id);
     expect(metadata).toMatchObject({ order_number: 'BB-261223-EUROPE', utm_campaign: 'winter-sale', fulfillment: 'pickup' });
 
+    // Paid, hours later, with no browser present: the notes alone keep the promise.
     expect(purchaseSkipReason({ livemode: true, metadata })).toBe('opted_out');
+    const f = fakes();
+    expect(await quietly(() => reportPurchase(f, paidWith(metadata), PAID_AT, NOW))).toBe(true);
+    expect([f.ga, f.meta]).toEqual([[], []]);
+    expect(f.skips.map((s) => `${s.platform} ${s.reason}`)).toEqual(['ga4 opted_out', 'meta opted_out']);
+
     const anyBrowser: Asker = { live: true, optedOut: false, internal: false };
     expect(orderForBrowser(metadata, PAID_AT, anyBrowser, NOW)).toBe(false);
     expect(adsContactAllowed({ metadata }, PAID_AT, NOW)).toBe(false);
   });
 
   test('the row saved next to the checkout holds none of their ids, and they are not in the step counts', () => {
-    const ctx = withBrowserChoice(traveller(), { optedOut: true });
-    const row = contextRowFrom('checkout', 'BB-261223-EUROPE', ctx, { eventId: 'checkout-0f8fad5b-d9cb-469f-a165-70867728950e', valueCents: 59900 });
+    const ctx = visitorBehind({ optedOut: true });
+    const row = contextRowFrom('checkout', 'BB-261223-EUROPE', ctx, { eventId: EVENT_ID, valueCents: 59900 });
     expect(row).toMatchObject({
       kind: 'checkout',
       ref: 'BB-261223-EUROPE',
@@ -710,6 +746,44 @@ test.describe('a visitor the page counts as opted out, on a request that does no
     const saved = JSON.stringify(row);
     for (const id of THEIR_IDS) expect(saved, id).not.toContain(id);
     expect(stepIsRecorded(ctx)).toBe(false);
+  });
+
+  test('anything but a plain yes is not the page\'s word, and changes nothing', () => {
+    const plain = visitorBehind({});
+    const notes = checkoutMetadata('BB-261223-TRAVEL', plain);
+    for (const notYes of [false, 'true', 1, 'yes', null, undefined, {}, []]) {
+      const ctx = visitorBehind({ optedOut: notYes });
+      expect(ctx, String(notYes)).toEqual(plain);
+      expect(checkoutMetadata('BB-261223-TRAVEL', ctx), String(notYes)).toEqual(notes);
+    }
+    expect(notes).toMatchObject({ visitor_ip: '203.0.113.7', ga_client_id: '1234567890.1733400000' });
+    expect(notes).not.toHaveProperty('ads_opt_out');
+  });
+
+  test('it can only ever add a "no": a visitor the server sees as opted out stays so', () => {
+    for (const said of [false, undefined, 'no', true]) {
+      const ctx = contextFrom({ ...REQUEST, secGpc: '1', browserOptedOut: said as RequestFacts['browserOptedOut'] });
+      expect(ctx, String(said)).toMatchObject({ optedOut: true, sendable: false, clickIds: {} });
+      expect(checkoutMetadata('BB-261223-GPC003', ctx).ads_opt_out, String(said)).toBe('1');
+    }
+  });
+
+  test('the route hands the page\'s whole answer to that one reading, and the pages say it with the one helper', () => {
+    // The route cannot be run here as far as an open checkout: that needs
+    // Stripe. So the lines the tests above stand on are read as written.
+    const source = (file: string) => readFileSync(path.join(__dirname, '..', file), 'utf8');
+
+    const route = source('app/api/checkout/route.ts');
+    expect(route).toContain('ctx = requestContext(req, body);');
+    expect(route.match(/requestContext\(/g)).toHaveLength(1);
+
+    // Both checkout buttons add what lib/track.ts `trackBeginCheckout` hands
+    // them (the browser tests above read what each then sends), and that adds
+    // the word with lib/privacy.ts `optOutNote`. It is not built by hand.
+    const byHand = /optedOut\s*:\s*true/;
+    expect(byHand.test('...(bbState().optedOut ? { optedOut: true as const } : {})')).toBe(true);
+    expect(byHand.test(source('lib/track.ts'))).toBe(false);
+    expect(source('lib/track.ts')).toContain('...optOutNote() };');
   });
 
   test('our own step counts take shoppers on the live site who are not staff and have not opted out', () => {
@@ -1388,6 +1462,423 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
       select state, detail from tracking_sends where platform = 'ga4' and event = 'refund' and ref = ${'pi_3OptedOut:10000'}
     `;
     expect(row).toEqual([{ state: 'skipped', detail: 'opted_out' }]);
+  });
+});
+
+// ── A refund the Stripe notice never reported ───────────────────────────────
+
+test.describe('a refund the Stripe notice never reported is taken off by the nightly check', () => {
+  let db: TestDb;
+  /** The paid order behind each payment, as Stripe hands it back to whoever reports its refund. */
+  const sessions = new Map<string, Stripe.Checkout.Session>();
+
+  // One database for these tests, and the tests in order. Each starts from empty tables.
+  test.describe.configure({ mode: 'default' });
+  test.beforeAll(async () => {
+    db = await makeTestDb();
+  });
+  test.afterAll(async () => {
+    await db.close();
+  });
+  test.beforeEach(async () => {
+    await db.exec('truncate web_orders, web_order_items, web_order_refunds, tracking_sends cascade');
+    sessions.clear();
+  });
+
+  const DAY_SEC = 86_400;
+  const nowSec = () => Math.floor(Date.now() / 1000);
+
+  /** A paid order in our own tables, and at Stripe. `notes` is what was frozen on its checkout. */
+  async function order(number: string, paymentId: string | null, notes: Record<string, string> = {}, livemode = true) {
+    await db.q`
+      insert into web_orders (stripe_session_id, order_number, stripe_payment_intent_id, paid_at, fulfillment, currency,
+                              subtotal_cents, discount_cents, shipping_cents, tax_cents, total_cents)
+      values (${`cs_${number}`}, ${number}, ${paymentId}, now() - interval '50 days', 'ship', 'USD', 181900, 0, 0, 18190, 200090)
+    `;
+    if (paymentId) sessions.set(paymentId, paidSession({ metadata: { order_number: number, ...notes }, payment_intent: paymentId, livemode }));
+  }
+
+  /** A refund as lib/shop-record.ts saves it: made `daysAgo` days back, to the second, as Stripe keeps time. */
+  async function refund(number: string, refundId: string, cents: number, daysAgo: number, status = 'succeeded'): Promise<number> {
+    const madeAt = nowSec() - Math.round(daysAgo * DAY_SEC);
+    await db.q`
+      insert into web_order_refunds (stripe_refund_id, stripe_session_id, amount_cents, status, reason, refunded_at)
+      values (${refundId}, ${`cs_${number}`}, ${cents}::int, ${status}, ${null}, to_timestamp(${madeAt}::bigint))
+    `;
+    return madeAt;
+  }
+
+  /** The log of sends got its first line `daysAgo` days back: some booking's lead, sent then. */
+  async function logBegan(daysAgo: number) {
+    await db.q`
+      insert into tracking_sends (platform, event, ref, state, first_at, last_at)
+      values ('ga4', 'generate_lead', 'booking-first-ever', 'ok', now() - make_interval(days => ${daysAgo}::int), now())
+    `;
+  }
+
+  /** Made-up senders in front of the real log, as the webhook has them. */
+  function onTheLog(answers: SendResult[] = []): Fakes {
+    const f = fakes();
+    return Object.assign(f, {
+      sendOnce: (key: SendKey, send: () => Promise<SendResult>) => sendOnceWith(db.q, key, send),
+      recordSkip: (key: SendKey, reason: string) => recordSkipWith(db.q, key, reason),
+      sendState: (key: SendKey) => sendStateOf(db.q, key).catch(() => null),
+      sendGa: async (opts: GaEventInput) => {
+        f.ga.push(opts);
+        return answers.shift() ?? ACCEPTED;
+      },
+    });
+  }
+
+  /**
+   * The nightly check with its real parts: both questions are real SQL on the
+   * test database, and each refund is reported the webhook's own way
+   * (`reportRefund`), through the real log. Only Google and Stripe are made up.
+   */
+  function nightly(f: Fakes, over: Partial<MissedRefundDeps> = {}): MissedRefundDeps & { asked: string[] } {
+    const asked: string[] = [];
+    return {
+      asked,
+      savedRefunds: (days) => refundsOfRefundedPayments(db.q, days),
+      sendStates: (refs) => sendStatesByRef(db.q, REFUND_SEND, refs),
+      report: (paymentId, numbers) => {
+        asked.push(`${paymentId} ${numbers.newCents} ${numbers.totalCents}`);
+        return reportRefund(f, sessions.get(paymentId)!, numbers);
+      },
+      ...over,
+    };
+  }
+  const LIMITS = { days: 30, atMost: 20, capMs: 15_000 };
+  const NOTHING = { missed: 0, done: 0, notYet: 0, left: 0, waiting: 0, unsure: 0 };
+  const refundLine = (ref: string) => sendStateOf(db.q, { ...REFUND_SEND, ref });
+
+  test('our record is read whole: every refund of a payment refunded lately, as numbers, oldest first', async () => {
+    await logBegan(60);
+    // Refunded twice: long ago, and the day before yesterday.
+    await order('BB-261101-TWICE1', 'pi_3Twice');
+    const old = await refund('BB-261101-TWICE1', 're_old', 5000, 40);
+    const late = await refund('BB-261101-TWICE1', 're_late', 2500, 2);
+    // Refunded only long ago: nothing for tonight.
+    await order('BB-261101-LONGAG', 'pi_3LongAgo');
+    await refund('BB-261101-LONGAG', 're_longago', 9900, 45);
+    // An order a promo code made free has no payment. One from before order
+    // numbers existed is saved under its payment id, and was never reported.
+    await order('BB-261101-FREE01', null);
+    await refund('BB-261101-FREE01', 're_free', 100, 1);
+    await order('pi_3BeforeNumbers', 'pi_3BeforeNumbers');
+    await refund('pi_3BeforeNumbers', 're_before', 4200, 1);
+
+    const saved = await refundsOfRefundedPayments(db.q, 30);
+    expect(saved).toEqual([
+      // The old one comes too: the total on the payment needs it. Only the late one is tonight's.
+      { paymentId: 'pi_3Twice', refundId: 're_old', amountCents: 5000, status: 'succeeded', madeAtSec: old, recent: false },
+      { paymentId: 'pi_3Twice', refundId: 're_late', amountCents: 2500, status: 'succeeded', madeAtSec: late, recent: true },
+    ]);
+    // Numbers, not the text the driver hands back for a sum or a time.
+    for (const r of saved) expect([typeof r.amountCents, typeof r.madeAtSec, typeof r.recent]).toEqual(['number', 'number', 'boolean']);
+    // A shorter look back finds less.
+    expect(await refundsOfRefundedPayments(db.q, 1)).toEqual([]);
+    expect((await refundsOfRefundedPayments(db.q, 60)).map((r) => [r.refundId, r.recent])).toEqual([
+      ['re_longago', true],
+      ['re_old', true],
+      ['re_late', true],
+    ]);
+
+    // How the log has several refunds at once, by name. One with no line is simply not there.
+    await sendOnceWith(db.q, { ...REFUND_SEND, ref: 'pi_3Twice:5000' }, async () => ACCEPTED);
+    await recordSkipWith(db.q, { ...REFUND_SEND, ref: 'pi_3Twice:7500' }, 'opted_out');
+    // The same name under another event is another line.
+    await sendOnceWith(db.q, { platform: 'meta', event: 'Purchase', ref: 'pi_3LongAgo:9900' }, async () => ACCEPTED);
+    expect(await sendStatesByRef(db.q, REFUND_SEND, ['pi_3Twice:5000', 'pi_3Twice:7500', 'pi_3LongAgo:9900', "x' or '1'='1"])).toEqual({
+      'pi_3Twice:5000': 'ok',
+      'pi_3Twice:7500': 'skipped',
+    });
+    expect(await sendStatesByRef(db.q, REFUND_SEND, [])).toEqual({});
+  });
+
+  test('a refund from before the log of sends began is never taken for one nobody reported', async () => {
+    await order('BB-261201-EARLY1', 'pi_3Early');
+    await refund('BB-261201-EARLY1', 're_early', 5000, 12);
+    await refund('BB-261201-EARLY1', 're_after', 2500, 2);
+    const recent = async () => (await refundsOfRefundedPayments(db.q, 30)).map((r) => [r.refundId, r.recent]);
+
+    // No line at all: the log is new, or was lost. Nothing can be told from it.
+    expect(await recent()).toEqual([['re_early', false], ['re_after', false]]);
+    const f = onTheLog();
+    expect(await reportMissedRefundsWith(nightly(f), LIMITS)).toEqual(NOTHING);
+    expect(f.ga).toEqual([]);
+
+    // Its first line was written ten days ago. The refund from before that was
+    // reported, or not, by the site as it was then, which kept no line.
+    await logBegan(10);
+    expect(await recent()).toEqual([['re_early', false], ['re_after', true]]);
+    const deps = nightly(f);
+    expect(await reportMissedRefundsWith(deps, LIMITS)).toEqual({ ...NOTHING, missed: 1, done: 1 });
+    // The later refund still goes by the whole total on the payment.
+    expect(deps.asked).toEqual(['pi_3Early 2500 7500']);
+  });
+
+  test('the two numbers are the webhook\'s: what the refund gave back, and the total on the payment by then', () => {
+    const made = (over: Partial<SavedRefund> & Pick<SavedRefund, 'refundId' | 'amountCents' | 'madeAtSec'>): SavedRefund => ({
+      paymentId: 'pi_3A',
+      status: 'succeeded',
+      recent: true,
+      ...over,
+    });
+    // What app/api/stripe/webhook/route.ts reads off Stripe's notice for each
+    // refund: the charge's running total, and that total less the one before.
+    const asTheWebhook = (amounts: number[]) =>
+      amounts.map((cents, i) => {
+        const before = amounts.slice(0, i).reduce((a, b) => a + b, 0);
+        const total = before + cents;
+        return { newCents: total - before, totalCents: total, ref: refundRef('pi_3A', total) };
+      });
+
+    // One refund, in full.
+    expect(refundsDue([made({ refundId: 're_1', amountCents: 200_090, madeAtSec: 100 })])).toEqual({
+      due: [{ paymentId: 'pi_3A', refundId: 're_1', newCents: 200_090, totalCents: 200_090, ref: 'pi_3A:200090' }],
+      waiting: 0,
+      unsure: 0,
+    });
+
+    // Three in turn, handed over in any order.
+    const three = [
+      made({ refundId: 're_c', amountCents: 1000, madeAtSec: 300 }),
+      made({ refundId: 're_a', amountCents: 5000, madeAtSec: 100 }),
+      made({ refundId: 're_b', amountCents: 2500, madeAtSec: 200 }),
+    ];
+    expect(refundsDue(three).due.map(({ newCents, totalCents, ref }) => ({ newCents, totalCents, ref }))).toEqual(asTheWebhook([5000, 2500, 1000]));
+
+    // An older refund is not tonight's, and still counts in the totals after it.
+    const [c, a, b] = three;
+    expect(refundsDue([{ ...a, recent: false }, b, c]).due.map((r) => r.ref)).toEqual(['pi_3A:7500', 'pi_3A:8500']);
+
+    // Still on its way at Stripe: it waits for another night, and counts in the totals after it.
+    expect(refundsDue([a, { ...b, status: 'pending' }, c])).toMatchObject({ due: [{ ref: 'pi_3A:5000' }, { ref: 'pi_3A:8500' }], waiting: 1, unsure: 0 });
+
+    // Failed or called off: it gave nothing back, so it is not reported. Whether
+    // Stripe still counted it when the next refund was made cannot be known, so
+    // every refund after it is left to the webhook.
+    for (const status of ['failed', 'canceled']) {
+      expect(refundsDue([a, { ...b, status }, c]), status).toEqual({ due: [expect.objectContaining({ ref: 'pi_3A:5000' })], waiting: 0, unsure: 1 });
+    }
+    // One that failed later takes nothing from the refunds before it.
+    expect(refundsDue([a, b, { ...c, status: 'failed' }]).due.map((r) => r.ref)).toEqual(['pi_3A:5000', 'pi_3A:7500']);
+
+    // Two in the same second: which came first is not known, so neither total
+    // is. The one after them is certain again.
+    const sameSecond = refundsDue([a, { ...b, madeAtSec: 100 }, c]);
+    expect(sameSecond).toMatchObject({ due: [{ refundId: 're_c', newCents: 1000, totalCents: 8500 }], unsure: 2 });
+
+    // Payments do not mix, and the oldest refund is first whichever payment it is on.
+    const two = refundsDue([
+      made({ refundId: 're_x2', amountCents: 300, madeAtSec: 500 }),
+      made({ paymentId: 'pi_3B', refundId: 're_y1', amountCents: 700, madeAtSec: 400 }),
+      made({ refundId: 're_x1', amountCents: 100, madeAtSec: 50 }),
+    ]);
+    expect(two.due.map((r) => r.ref)).toEqual(['pi_3A:100', 'pi_3B:700', 'pi_3A:400']);
+    expect(refundsDue([])).toEqual({ due: [], waiting: 0, unsure: 0 });
+  });
+
+  test('the notice never came: each refund is taken off once, under the name the notice would have used', async () => {
+    await logBegan(60);
+    await order('BB-261220-MISSED', 'pi_3Missed');
+    await refund('BB-261220-MISSED', 're_first', 50_000, 3);
+    await refund('BB-261220-MISSED', 're_rest', 150_090, 1);
+    const session = sessions.get('pi_3Missed')!;
+    const f = onTheLog();
+
+    const deps = nightly(f);
+    expect(await reportMissedRefundsWith(deps, LIMITS)).toEqual({ ...NOTHING, missed: 2, done: 2 });
+    expect(deps.asked).toEqual(['pi_3Missed 50000 50000', 'pi_3Missed 150090 200090']);
+    // Google is sent what the webhook sends it for the same two refunds.
+    const tracked = toTrackedOrder(session);
+    expect(f.ga.map((sent) => sent.events)).toEqual([
+      [{ name: 'refund', params: gaRefundParams(tracked, 50_000, 200_090) }],
+      [{ name: 'refund', params: gaRefundParams(tracked, 150_090, 200_090) }],
+    ]);
+    expect(await refundLine('pi_3Missed:50000')).toBe('ok');
+    expect(await refundLine('pi_3Missed:200090')).toBe('ok');
+
+    // The next night finds both lines, and asks nobody anything.
+    const again = nightly(f);
+    expect(await reportMissedRefundsWith(again, LIMITS)).toEqual(NOTHING);
+    expect(again.asked).toEqual([]);
+
+    // Stripe's notices arrive after all, days late. The webhook works out its
+    // two numbers from the charge (app/api/stripe/webhook/route.ts), finds each
+    // refund already in the log under that name, and sends nothing.
+    const notices = [
+      { amount_refunded: 50_000, previous: 0 },
+      { amount_refunded: 200_090, previous: 50_000 },
+    ];
+    for (const charge of notices) {
+      const fromNotice = { newCents: charge.amount_refunded - charge.previous, totalCents: charge.amount_refunded };
+      expect(await reportRefund(f, session, fromNotice)).toBe(true);
+    }
+    expect(f.ga).toHaveLength(2);
+    const lines = await db.q<{ ref: string; state: string; attempts: number }>`
+      select ref, state, attempts from tracking_sends where event = 'refund' order by ref
+    `;
+    expect(lines).toEqual([
+      { ref: 'pi_3Missed:200090', state: 'ok', attempts: 1 },
+      { ref: 'pi_3Missed:50000', state: 'ok', attempts: 1 },
+    ]);
+  });
+
+  test('the notice did come: the nightly check finds its line, and only a send that failed is tried again', async () => {
+    await logBegan(60);
+    const f = onTheLog();
+    const viaWebhook = (paymentId: string, cents: number, senders: OrderSenders = f) =>
+      quietly(() => reportRefund(senders, sessions.get(paymentId)!, { newCents: cents, totalCents: cents }));
+
+    // Reported by the webhook: Google has it.
+    await order('BB-261221-SENT01', 'pi_3Sent');
+    await refund('BB-261221-SENT01', 're_sent', 10_000, 2);
+    expect(await viaWebhook('pi_3Sent', 10_000)).toBe(true);
+    // The webhook's send timed out. Google may have it, so it is never sent again.
+    await order('BB-261221-SLOW01', 'pi_3Slow');
+    await refund('BB-261221-SLOW01', 're_slow', 20_000, 2);
+    expect(await viaWebhook('pi_3Slow', 20_000, onTheLog([TIMED_OUT]))).toBe(true);
+    // The webhook's send failed outright, and Stripe gave up repeating its notice.
+    await order('BB-261221-FAIL01', 'pi_3Failed');
+    await refund('BB-261221-FAIL01', 're_failed', 30_000, 2);
+    expect(await viaWebhook('pi_3Failed', 30_000, onTheLog([UNREACHABLE]))).toBe(false);
+    // Another delivery is sending this one right now.
+    await order('BB-261221-BUSY01', 'pi_3Busy');
+    await refund('BB-261221-BUSY01', 're_busy', 40_000, 1);
+    let answer!: (r: SendResult) => void;
+    const inFlight = sendOnceWith(db.q, { ...REFUND_SEND, ref: 'pi_3Busy:40000' }, () => new Promise<SendResult>((resolve) => (answer = resolve)));
+    await expect.poll(() => refundLine('pi_3Busy:40000')).toBe('pending');
+    expect([await refundLine('pi_3Sent:10000'), await refundLine('pi_3Slow:20000'), await refundLine('pi_3Failed:30000')]).toEqual(['ok', 'unknown', 'failed']);
+
+    const deps = nightly(f);
+    const result = await quietly(() => reportMissedRefundsWith(deps, LIMITS));
+    // Only the two without a finished line are looked at. The failed one is
+    // sent now. The one in flight is left to whoever is sending it.
+    expect(deps.asked).toEqual(['pi_3Failed 30000 30000', 'pi_3Busy 40000 40000']);
+    expect(result).toEqual({ ...NOTHING, missed: 2, done: 1, notYet: 1 });
+    expect(f.ga).toHaveLength(2);
+    expect(f.ga[1].events[0].params).toMatchObject({ transaction_id: 'BB-261221-FAIL01' });
+    expect(await refundLine('pi_3Failed:30000')).toBe('ok');
+
+    answer(ACCEPTED);
+    expect(await inFlight).toEqual({ state: 'ok' });
+    expect(await reportMissedRefundsWith(nightly(f), LIMITS)).toEqual(NOTHING);
+    expect(f.ga).toHaveLength(2);
+  });
+
+  test('an order that is never reported has its refund skipped as the webhook skips it, and written down once', async () => {
+    await logBegan(60);
+    await order('BB-261222-OPTOUT', 'pi_3OptOut', { ads_opt_out: '1' });
+    await order('BB-261222-STAFF1', 'pi_3Staff', { bb_internal: '1' });
+    await order('BB-261222-PREVW1', 'pi_3Preview', { bb_not_live: '1' });
+    await order('BB-261222-TEST01', 'pi_3Test', {}, false);
+    for (const [i, number] of ['BB-261222-OPTOUT', 'BB-261222-STAFF1', 'BB-261222-PREVW1', 'BB-261222-TEST01'].entries()) {
+      await refund(number, `re_never${i}`, 10_000, 4 - i);
+    }
+
+    const f = onTheLog();
+    expect(await quietly(() => reportMissedRefundsWith(nightly(f), LIMITS))).toEqual({ ...NOTHING, missed: 4, done: 4 });
+    expect(f.ga).toEqual([]);
+    const lines = await db.q<{ ref: string; state: string; detail: string }>`
+      select ref, state, detail from tracking_sends where event = 'refund' order by ref
+    `;
+    expect(lines).toEqual([
+      { ref: 'pi_3OptOut:10000', state: 'skipped', detail: 'opted_out' },
+      { ref: 'pi_3Preview:10000', state: 'skipped', detail: 'not_live' },
+      { ref: 'pi_3Staff:10000', state: 'skipped', detail: 'internal' },
+      { ref: 'pi_3Test:10000', state: 'skipped', detail: 'test_order' },
+    ]);
+    // Written down, so the next night has nothing to do.
+    const again = nightly(f);
+    expect(await reportMissedRefundsWith(again, LIMITS)).toEqual(NOTHING);
+    expect(again.asked).toEqual([]);
+  });
+
+  test('a refund Stripe has not finished waits, and one whose total is not certain is left to the webhook', async () => {
+    await logBegan(60);
+    await order('BB-261223-WAIT01', 'pi_3Waiting');
+    await refund('BB-261223-WAIT01', 're_waiting', 10_000, 1, 'pending');
+    await order('BB-261223-FAIL02', 'pi_3AfterFailed');
+    await refund('BB-261223-FAIL02', 're_gone', 5000, 3, 'failed');
+    await refund('BB-261223-FAIL02', 're_then', 2500, 2);
+
+    const f = onTheLog();
+    const deps = nightly(f);
+    expect(await reportMissedRefundsWith(deps, LIMITS)).toEqual({ ...NOTHING, waiting: 1, unsure: 1 });
+    expect(deps.asked).toEqual([]);
+    expect(f.ga).toEqual([]);
+
+    // The next night's saving of refunds finds the first one gone through.
+    await db.q`update web_order_refunds set status = 'succeeded' where stripe_refund_id = ${'re_waiting'}`;
+    expect(await reportMissedRefundsWith(nightly(f), LIMITS)).toEqual({ ...NOTHING, missed: 1, done: 1, unsure: 1 });
+    expect(await refundLine('pi_3Waiting:10000')).toBe('ok');
+  });
+
+  test('the work is bounded: so many a night, oldest first, none started after the cap, and the rest the next night', async () => {
+    await logBegan(60);
+    for (let i = 1; i <= 5; i++) {
+      await order(`BB-261224-MANY0${i}`, `pi_3Many${i}`);
+      // The first order was refunded longest ago.
+      await refund(`BB-261224-MANY0${i}`, `re_many${i}`, 1000 * i, 6 - i);
+    }
+    const f = onTheLog();
+
+    const first = nightly(f);
+    expect(await reportMissedRefundsWith(first, { ...LIMITS, atMost: 3 })).toEqual({ ...NOTHING, missed: 5, done: 3, left: 2 });
+    expect(first.asked).toEqual(['pi_3Many1 1000 1000', 'pi_3Many2 2000 2000', 'pi_3Many3 3000 3000']);
+
+    // The second night: each report takes six seconds by this clock, and the cap is ten.
+    let clock = 0;
+    const second = nightly(f, { nowMs: () => clock });
+    const report = second.report;
+    second.report = async (...refund) => {
+      clock += 6000;
+      return report(...refund);
+    };
+    await order('BB-261224-MANY06', 'pi_3Many6');
+    await refund('BB-261224-MANY06', 're_many6', 6000, 0.5);
+    expect(await reportMissedRefundsWith(second, { ...LIMITS, capMs: 10_000 })).toEqual({ ...NOTHING, missed: 3, done: 2, left: 1 });
+    expect(second.asked).toEqual(['pi_3Many4 4000 4000', 'pi_3Many5 5000 5000']);
+
+    expect(await reportMissedRefundsWith(nightly(f), LIMITS)).toEqual({ ...NOTHING, missed: 1, done: 1 });
+    expect(f.ga).toHaveLength(6);
+    expect(await reportMissedRefundsWith(nightly(f), LIMITS)).toEqual(NOTHING);
+  });
+
+  test('nothing it meets can break the night\'s run: a report that fails or hangs, a database that cannot be read', async () => {
+    await logBegan(60);
+    for (const [i, name] of ['Throws', 'Fine', 'Hangs'].entries()) {
+      await order(`BB-261225-${name.toUpperCase()}`, `pi_3${name}`);
+      await refund(`BB-261225-${name.toUpperCase()}`, `re_${name}`, 10_000, 3 - i);
+    }
+    const f = onTheLog();
+    const deps = nightly(f);
+    const report = deps.report;
+    deps.report = (paymentId, numbers) => {
+      // Stripe unreachable for one, and never answering for another.
+      if (paymentId === 'pi_3Throws') return Promise.reject(new Error('Stripe is down'));
+      if (paymentId === 'pi_3Hangs') return new Promise<boolean>(() => {});
+      return report(paymentId, numbers);
+    };
+    const started = Date.now();
+    const result = await quietly(() => reportMissedRefundsWith(deps, { ...LIMITS, capMs: 1500 }));
+    // The one that failed did not stop the one after it. The one that hung was given up on at the cap.
+    expect(result).toEqual({ ...NOTHING, missed: 3, done: 1, notYet: 2 });
+    expect(Date.now() - started).toBeLessThan(10_000);
+    expect(f.ga).toHaveLength(1);
+    expect(await refundLine('pi_3Fine:10000')).toBe('ok');
+    // Neither of the other two left a line, so tomorrow night tries them again.
+    expect([await refundLine('pi_3Throws:10000'), await refundLine('pi_3Hangs:10000')]).toEqual([null, null]);
+
+    // The database cannot be read at all: said in the answer, and nothing is thrown or sent.
+    const down = nightly(f, { savedRefunds: () => Promise.reject(new Error('fetch failed')) });
+    expect(await quietly(() => reportMissedRefundsWith(down, LIMITS))).toEqual({ ...NOTHING, failed: true });
+    const logDown = nightly(f, { sendStates: () => Promise.reject(new Error('fetch failed')) });
+    expect(await quietly(() => reportMissedRefundsWith(logDown, LIMITS))).toEqual({ ...NOTHING, failed: true });
+    expect([down.asked, logDown.asked]).toEqual([[], []]);
+    expect(f.ga).toHaveLength(1);
   });
 });
 

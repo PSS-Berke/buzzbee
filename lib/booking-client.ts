@@ -3,7 +3,7 @@ import { bookingErrorCode, matchForOffer, type BookingErrorCode } from './bookin
 import type { BookingOffer, ConsultMode } from './consult';
 import { trackBookingStep } from './events';
 import { writeBookingHandoff } from './handoff';
-import { bbState } from './privacy';
+import { bbState, optOutNote } from './privacy';
 import { BOOKING_EVENT_ID_RE, type UserMatch } from './tracking-config';
 
 /**
@@ -85,8 +85,9 @@ export async function sendBooking(bookingKey: string, fields: Record<string, unk
         attribution: cameFrom(),
         // This page loaded no Google or Meta tag for the visitor. The server
         // cannot always tell (it sees a country, the page sees a time zone), so
-        // it is told, and reports nothing for this booking either.
-        ...(bbState().optedOut ? { optedOut: true } : {}),
+        // it is told, and reports nothing for this booking either. Said the
+        // same way by every form on the site (lib/privacy.ts).
+        ...optOutNote(),
       }),
     });
   } catch {

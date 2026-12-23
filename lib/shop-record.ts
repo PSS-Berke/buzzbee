@@ -106,15 +106,23 @@ export async function saveOrder(session: Stripe.Checkout.Session, paidAt: Date):
 /**
  * Save the refunds Stripe lists for `which`, or update their status. Refunds of
  * payments that are not in our orders table are left out. Never throws.
+ *
+ * Returns whether our record is now whole for `which`: Stripe's list was read
+ * to its end and every refund on it was saved. False when a part is missing,
+ * and off the live site, where nothing is saved. The nightly check that reports
+ * missed refunds only works from a whole record: it adds up a payment's refunds
+ * (lib/order-shapes.ts `refundsDue`), and a sum with one refund missing is a
+ * wrong sum.
  */
-export async function saveRefunds(which: Pick<Stripe.RefundListParams, 'payment_intent' | 'created'>): Promise<void> {
-  if (process.env.VERCEL_ENV !== 'production') return;
+export async function saveRefunds(which: Pick<Stripe.RefundListParams, 'payment_intent' | 'created'>): Promise<boolean> {
+  if (process.env.VERCEL_ENV !== 'production') return false;
+  let whole = true;
   try {
     for await (const refund of stripeClient().refunds.list({ ...which, limit: 100 })) {
       const paymentIntentId =
         typeof refund.payment_intent === 'string' ? refund.payment_intent : refund.payment_intent?.id;
       if (!paymentIntentId) continue;
-      await save(`refund ${refund.id}`, () =>
+      const saved = await save(`refund ${refund.id}`, () =>
         insertRefund({
           stripe_refund_id: refund.id,
           stripe_payment_intent_id: paymentIntentId,
@@ -124,10 +132,13 @@ export async function saveRefunds(which: Pick<Stripe.RefundListParams, 'payment_
           refunded_at: new Date(refund.created * 1000).toISOString(),
         })
       );
+      if (!saved) whole = false;
     }
   } catch (err) {
     console.error('[shop-record] could not list refunds', err);
+    return false;
   }
+  return whole;
 }
 
 /**

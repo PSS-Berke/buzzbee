@@ -3,7 +3,6 @@ import Stripe from 'stripe';
 import https from 'https';
 import { resolveLineItem } from '@/data/products';
 import { recordContext } from '@/lib/marketing-db';
-import { withBrowserChoice } from '@/lib/order-shapes';
 import { checkoutTracking, untrackedCheckout, type CheckoutTracking } from '@/lib/order-tracking';
 import { getClientIp, rateLimit } from '@/lib/rate-limit';
 import { contextRow, requestContext, type RequestContext } from '@/lib/request-context';
@@ -64,7 +63,7 @@ export async function POST(req: NextRequest) {
       fulfillment?: string;
       attribution?: unknown;
       eventId?: unknown;
-      /** Sent as `true` by a page that told its visitor sharing is off (lib/track.ts). */
+      /** The page's word that it told its visitor sharing is off (lib/track.ts). Read by requestContext, nowhere else. */
       optedOut?: unknown;
     };
     const { items, email, fulfillment: rawFulfillment, eventId } = body;
@@ -140,11 +139,12 @@ export async function POST(req: NextRequest) {
     let ctx: RequestContext | undefined;
     let tracking: CheckoutTracking;
     try {
-      // The request is read first. Then the page's own word is added: it can
-      // know the visitor is opted out when the request does not show it (a
-      // European clock on a connection from elsewhere). From here on that
-      // visitor has no ids to store and is never reported.
-      ctx = withBrowserChoice(requestContext(req, body), body);
+      // The whole of what the page sent is handed over. With it goes the
+      // page's own word that the visitor is opted out, which the request does
+      // not always show (a European clock on a connection from elsewhere). It
+      // is read there by the same rule as for a booking or a signup. From here
+      // on that visitor has no ids to store and is never reported.
+      ctx = requestContext(req, body);
       tracking = checkoutTracking(ctx, fulfillment);
     } catch (err) {
       // Reading the visitor must never cost a sale. The order goes through, and

@@ -2,6 +2,9 @@ import 'server-only';
 import type Stripe from 'stripe';
 import { stripeClient } from './stripe';
 import { sendAdminOrderEmail, type OrderPayload } from './email';
+import { mq } from './marketing-db';
+import { refundsOfRefundedPayments, sendStatesByRef } from './order-queries';
+import { REFUND_SEND, reportMissedRefundsWith, type MissedRefundsResult } from './order-shapes';
 import { saveOrder, saveRefunds } from './shop-record';
 import {
   googleAdsPurchase,
@@ -28,6 +31,11 @@ import { isProduction } from './request-context';
 // callers arriving together are still safe: the email has a Resend idempotency
 // key per session, the log of sends lets one of them report the sale to each of
 // Google and Meta (lib/send-once.ts), and the orders table takes a session once.
+//
+// A refund has two callers: the Stripe webhook, when Stripe says a refund was
+// made, and the nightly order check, for a refund the webhook never reported
+// (`reportMissedRefunds`). The log of sends lets one of them take it off
+// Google's revenue.
 
 function toOrderPayload(session: Stripe.Checkout.Session): OrderPayload {
   const customer = session.customer_details;
@@ -242,4 +250,59 @@ export async function finishMissedOrders(days: number): Promise<{ checked: numbe
     }
   }
   return { checked, finished };
+}
+
+/** The nightly check reports at most this many refunds a night. A shop this size refunds a handful a month. */
+const MISSED_REFUNDS_A_NIGHT = 20;
+/**
+ * The nightly look at refunds stops after this long. It shares its minute with
+ * the order check before it and the housekeeping after it, and each refund
+ * means three questions to Stripe and one send to Google.
+ */
+const MISSED_REFUNDS_MS = 15_000;
+
+/** "This table does not exist": no order has been saved yet, so there is no refund to look at. */
+function isMissingTable(err: unknown): boolean {
+  return Boolean(err && typeof err === 'object' && 'code' in err && err.code === '42P01');
+}
+
+/**
+ * Tell Google Analytics about any refund of the last `days` days that the
+ * Stripe webhook did not report: it was down, or it was never set up. Without
+ * this, such a refund stays in Google's revenue for good.
+ *
+ * Call it after `saveRefunds` for the same days, and only when that answered
+ * that every refund was saved: it reads the refunds from our own tables and
+ * adds them up. Each one goes through `processRefund`, the webhook's own path, so
+ * an order from a buyer who opted out, a staff order and a test order are left
+ * out exactly as the webhook leaves them out, and a refund both hear of is
+ * sent once (lib/order-shapes.ts `reportMissedRefundsWith` has the rules).
+ *
+ * Live site only: a preview may share the database and the Stripe account, and
+ * reports nothing. Never throws, and never takes more than a few seconds over
+ * its cap, so it cannot fail or stall the nightly run it rides on.
+ */
+export async function reportMissedRefunds(days: number): Promise<{ ran: false } | ({ ran: true } & MissedRefundsResult)> {
+  if (!isProduction()) return { ran: false };
+  const result = await reportMissedRefundsWith(
+    {
+      savedRefunds: async (within) => {
+        try {
+          return await refundsOfRefundedPayments(mq, within);
+        } catch (err) {
+          if (isMissingTable(err)) return [];
+          throw err;
+        }
+      },
+      sendStates: (refs) => sendStatesByRef(mq, REFUND_SEND, refs),
+      report: processRefund,
+    },
+    { days, atMost: MISSED_REFUNDS_A_NIGHT, capMs: MISSED_REFUNDS_MS }
+  );
+  // A quiet night says nothing. `unsure` is worth a line too: such a refund is
+  // not reported from here, and somebody may want to check it in Google by hand.
+  if (result.missed || result.unsure || result.failed) {
+    console.log('[order-alert] nightly look at refunds', JSON.stringify(result));
+  }
+  return { ran: true, ...result };
 }

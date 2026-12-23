@@ -1,11 +1,13 @@
 'use client';
 
-import { FormEvent, useEffect, useRef, useState } from 'react';
+import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Check, Store, Video } from 'lucide-react';
+import { useHeldComparison } from '@/app/compare/heldComparison';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
 import { openSlotsForDate } from '@/lib/availability';
 import { useBookingFunnel } from '@/hooks/useBookingFunnel';
 import { offerSurface } from '@/lib/booking-shapes';
+import { comparableProducts } from '@/lib/compare';
 import {
   BOOKING_OFFERS,
   type BookingOffer,
@@ -25,6 +27,34 @@ const mattressOptions = [
   'Studio Hybrid Firm',
   'Not sure yet',
 ];
+
+/** The address does not change under a form that is on screen, so there is nothing to listen for. */
+const neverChanges = () => () => {};
+const tryInAddress = () => new URLSearchParams(window.location.search).get('try') ?? '';
+
+/**
+ * The beds the address asks this form to tick: "?try=Dream,Studio%20Hybrid",
+ * which is how Compare hands over a comparison that was built there. None
+ * while the server draws the page, and none when the address names none.
+ */
+function useBedsInAddress(): string[] {
+  const asked = useSyncExternalStore(neverChanges, tryInAddress, () => '');
+  return asked.split(',').filter((m) => mattressOptions.includes(m));
+}
+
+/**
+ * The beds of a comparison that began on Shop by Feel, under the names this
+ * form lists them by ("Busby Dream" is "Dream" here). That list is kept in the
+ * page's memory and never put in an address (app/compare/heldComparison.ts),
+ * so it is read from there. A bed the form does not list (the crib mattress,
+ * Studio Go) is left out.
+ */
+function bedsHeld(held: string[] | null): string[] {
+  if (!held) return [];
+  return held
+    .map((slug) => comparableProducts.find((p) => p.slug === slug)?.name.replace(/^Busby /, ''))
+    .filter((name): name is string => name !== undefined && mattressOptions.includes(name));
+}
 
 const MODES: {
   value: ConsultMode;
@@ -97,16 +127,21 @@ export default function ReserveForm({
   const [slot, setSlot] = useState('');
   const [bookedSlots, setBookedSlots] = useState<string[]>([]);
   const [availabilityState, setAvailabilityState] = useState<'idle' | 'loading' | 'error'>('idle');
-  // Mattresses to try. ?try=Dream,Studio%20Hybrid (from /compare) pre-checks them.
-  const [toTry, setToTry] = useState<string[]>([]);
-
-  useEffect(() => {
-    const requested = new URLSearchParams(window.location.search).get('try');
-    if (!requested) return;
-    const picks = requested.split(',').filter((m) => mattressOptions.includes(m));
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    if (picks.length) setToTry(picks);
-  }, []);
+  // Mattresses to try. The visitor who comes from Compare finds its beds ticked
+  // already: the ones named in the address (?try=Dream,Studio%20Hybrid), or,
+  // when the address names none, the ones of a comparison that began on Shop
+  // by Feel, which is only ever in the page's memory.
+  //
+  // That second list follows from what the visitor said about their body. It
+  // is used for the ticks on screen and nothing else: it is not copied into an
+  // address, an event or the browser's storage. The booking itself carries
+  // whatever is ticked when the visitor sends the form, as it always has.
+  const inAddress = useBedsInAddress();
+  const fromShopByFeel = bedsHeld(useHeldComparison());
+  const arrivedWith = inAddress.length ? inAddress : fromShopByFeel;
+  // The visitor's own ticks, from the first box they touch. Null until then.
+  const [ownTicks, setOwnTicks] = useState<string[] | null>(null);
+  const toTry = ownTicks ?? arrivedWith;
 
   const fetchAvailability = async (forDate: string) => {
     if (!forDate) {
@@ -446,9 +481,13 @@ export default function ReserveForm({
                 name="mattresses"
                 value={m}
                 checked={toTry.includes(m)}
-                onChange={(e) =>
-                  setToTry((t) => (e.target.checked ? [...t, m] : t.filter((x) => x !== m)))
-                }
+                onChange={(e) => {
+                  const { checked } = e.target;
+                  setOwnTicks((own) => {
+                    const ticked = own ?? arrivedWith;
+                    return checked ? [...ticked, m] : ticked.filter((x) => x !== m);
+                  });
+                }}
                 className="peer sr-only"
               />
               <Check className="hidden w-4 h-4 peer-checked:inline-block" aria-hidden="true" />

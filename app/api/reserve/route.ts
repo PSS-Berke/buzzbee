@@ -15,7 +15,6 @@ import {
   reportBooking,
   serverOwnsLead,
   whoHoldsSlot,
-  withBrowserOptOut,
 } from '@/lib/booking-events';
 import { isVirtualSource, knownSource, modeFromSource, offerFromSource } from '@/lib/consult';
 import { requestContext, type RequestContext } from '@/lib/request-context';
@@ -48,7 +47,7 @@ interface ReservePayload {
   preferredTime?: string; // free-text "when works for you" on request-a-visit
   attribution?: unknown; // where the visitor came from (lib/attribution.ts); cleaned below
   bookingKey?: unknown; // random key made by the form, once per time it is shown
-  optedOut?: unknown; // true when the page itself treated the visitor as opted out
+  optedOut?: unknown; // the page's word that it treated the visitor as opted out; read by requestContext, nowhere else
   bb_check?: string; // honeypot
 }
 
@@ -57,10 +56,16 @@ interface ReservePayload {
  * a robot, and where they came from (lib/request-context.ts). Undefined if that
  * cannot be worked out. Then the booking is simply not reported: a booking must
  * never fail over its tracking.
+ *
+ * The whole of what the form sent is handed over. With it goes the page's word
+ * that it treated the visitor as opted out, which the server cannot always see
+ * for itself, and which is read there by the same rule as for a signup or a
+ * checkout. A plain form post carries no such word and is read from its
+ * headers alone.
  */
 function visitorBehind(req: NextRequest, payload: ReservePayload): RequestContext | undefined {
   try {
-    return withBrowserOptOut(requestContext(req, payload), payload.optedOut);
+    return requestContext(req, payload);
   } catch (err) {
     console.error('[reserve] could not read the visitor; this booking will not be reported', err);
     return undefined;

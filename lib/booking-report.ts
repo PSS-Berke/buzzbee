@@ -60,21 +60,6 @@ export function bookingMatch(c: BookingContact): UserMatch {
 // ── Who may be reported ─────────────────────────────────────────────────────
 
 /**
- * The browser can know the visitor is opted out when the server cannot: its
- * rule for Europe reads the device's time zone, the server's reads the
- * country of the connection, and a traveller or a VPN makes the two disagree.
- * The page loaded no Google or Meta tag for that visitor, so the server must
- * not report their booking instead. The form says so, and this makes the
- * request opted out, with every id taken off it.
- *
- * It only ever tightens: what the form says can switch reporting off, never on.
- */
-export function withBrowserOptOut(ctx: RequestContext, browserOptedOut: unknown): RequestContext {
-  if (browserOptedOut !== true || ctx.optedOut) return ctx;
-  return { ...ctx, optedOut: true, sendable: false, ga: {}, meta: { optedOut: true }, clickIds: {} };
-}
-
-/**
  * Why a booking on the live site is not reported, as the one word the send log
  * keeps. A staff booking is "internal" whatever else is true of it, so staff
  * tests never read as customers opting out.

@@ -3,7 +3,8 @@
 // email address, shows what it found, asks before deleting, then removes:
 //   - where each of those came from (ad click ids, Google and Meta browser ids)
 //   - what was recorded about their showroom visits (showed, bought, amount)
-//   - the lines about them in the log of what was sent to Google and Meta
+//   - the lines about them in the log of what was sent to Google and Meta,
+//     the ones for refunds on their orders included
 //   - the Google click id that bookings made before this release carry in
 //     their notes (the rest of the notes stays)
 //
@@ -68,7 +69,14 @@ for (const o of orders) console.log(`    ${o.order_number}  paid ${o.paid_on}`);
 console.log('\nTracking kept next to them, which this script removes:');
 console.log(`  ${plural(contexts.length, 'saved origin')} (ad click ids, Google and Meta browser ids)`);
 console.log(`  ${plural(outcomes.length, 'showroom outcome')} (showed, bought, amount)`);
-console.log(`  ${plural(sends.length, 'line')} in the log of sends to Google and Meta`);
+// Refunds are counted out by name. Their lines are found another way than the
+// rest (by the order's payment, not by a number of their own), and whoever
+// runs this should see that a refunded order's lines are among those to go.
+const refundLines = sends.filter((s) => s.event === 'refund').length;
+console.log(
+  `  ${plural(sends.length, 'line')} in the log of sends to Google and Meta` +
+    (refundLines ? ` (${plural(refundLines, 'of them for a refund', 'of them for refunds')})` : '')
+);
 console.log(`  ${plural(noteRefs.length, 'Google click id')} written in booking notes (the rest of the notes stays)`);
 if (reservations.length) {
   // Said before the question, not only after: the marker is a change too.

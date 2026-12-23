@@ -23,6 +23,7 @@ import {
   renderUserStartingSoonEmail,
 } from '../lib/email-templates';
 import { eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
+import { refundRef } from '../lib/order-shapes';
 import {
   BOOKING_SEND_EVENTS,
   identifierCoverage,
@@ -1022,13 +1023,18 @@ test.describe('erasing one person’s tracking', () => {
     return Object.fromEntries(rows.map((r) => [r.t, r.n]));
   }
 
-  async function order(email: string, number: string): Promise<void> {
+  /** A paid web order. `paymentId` is Stripe's id for its payment; null for an order a promo code made free. */
+  async function order(email: string, number: string, paymentId: string | null = `pi_${number}`): Promise<void> {
     await db.q`
       insert into web_orders (stripe_session_id, order_number, stripe_payment_intent_id, paid_at, fulfillment, email, currency,
                               subtotal_cents, discount_cents, shipping_cents, tax_cents, total_cents)
-      values (${`cs_${number}`}, ${number}, ${`pi_${number}`}, now() - interval '3 days', 'ship', ${email}, 'USD', 100000, 0, 0, 10000, 110000)
+      values (${`cs_${number}`}, ${number}, ${paymentId}, now() - interval '3 days', 'ship', ${email}, 'USD', 100000, 0, 0, 10000, 110000)
     `;
   }
+
+  /** A refund's line in the log of sends, filed as the site files it (lib/order-shapes.ts `refundRef`). */
+  const refundLine = (paymentId: string, totalCents: number, state: 'ok' | 'failed' | 'skipped' = 'ok') =>
+    logged({ platform: 'ga4', event: 'refund', ref: refundRef(paymentId, totalCents) }, state);
 
   /** Write a booking's notes, as the booking form once did. */
   async function note(id: string, notes: string | null): Promise<void> {
@@ -1044,7 +1050,7 @@ test.describe('erasing one person’s tracking', () => {
   test('finds everything under an address and removes only the tracking, only for that person', async () => {
     await clear();
 
-    // Pat: two bookings (one bought in the showroom), one signup, one order with a refund.
+    // Pat: two bookings (one bought in the showroom), one signup, one order refunded in two goes.
     const first = await booking('pat@example.com', '20 days');
     const second = await booking('Pat@Example.com', '2 days');
     // The first was made before this release, when the Google click id was written into the notes.
@@ -1063,7 +1069,9 @@ test.describe('erasing one person’s tracking', () => {
     await logged({ platform: 'meta', event: 'Schedule', ref: eid(2) }, 'failed');
     await logged({ platform: 'ga4', event: 'purchase', ref: 'BB-261220-PAT001' }, 'ok');
     await logged({ platform: 'meta', event: 'Purchase', ref: 'BB-261220-PAT001' }, 'ok');
-    await logged({ platform: 'ga4', event: 'refund', ref: 're_pat1' }, 'ok');
+    // $50 back, then the rest: each refund is filed under the payment and the total refunded by then.
+    await refundLine('pi_BB-261220-PAT001', 5000);
+    await refundLine('pi_BB-261220-PAT001', 110000, 'failed');
     await logged({ platform: 'meta', event: 'Lead', ref: `signup-${signup}` }, 'ok');
     await logged({ platform: 'meta', event: 'store_purchase', ref: first }, 'ok');
     await logged({ platform: 'ga4', event: 'close_convert_lead', ref: `sale-${first}` }, 'ok');
@@ -1081,6 +1089,7 @@ test.describe('erasing one person’s tracking', () => {
     await logged({ platform: 'meta', event: 'Purchase', ref: 'BB-261221-SAM001' }, 'ok');
     await logged({ platform: 'meta', event: 'Lead', ref: `signup-${samSignup}` }, 'ok');
     await logged({ platform: 'meta', event: 'store_purchase', ref: sams }, 'ok');
+    await refundLine('pi_BB-261221-SAM001', 2500);
 
     // Lines that only look like Pat's: filed under the same bare number as one
     // of Pat's bookings or signups, but for events that have nothing to do with
@@ -1088,8 +1097,20 @@ test.describe('erasing one person’s tracking', () => {
     await logged({ platform: 'ga4', event: 'some_future_event', ref: second }, 'ok');
     await logged({ platform: 'meta', event: 'Purchase', ref: first }, 'ok');
     await logged({ platform: 'ga4', event: 'generate_lead', ref: `signup-${signup}` }, 'ok');
+    // And refunds that only look like Pat's. Another payment whose id begins
+    // with all of Pat's. One whose id differs just where Pat's has an
+    // underscore, which a search pattern would read as "any letter". Pat's
+    // payment id with no colon after it. And a line filed like Pat's refund,
+    // but for some other event.
+    const notPats = [
+      { event: 'refund', ref: 'pi_BB-261220-PAT0019:5000' },
+      { event: 'refund', ref: 'piXBB-261220-PAT001:5000' },
+      { event: 'refund', ref: 'pi_BB-261220-PAT001' },
+      { event: 'some_future_event', ref: 'pi_BB-261220-PAT001:5000' },
+    ];
+    for (const line of notPats) await logged({ platform: 'ga4', ...line }, 'ok');
 
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 16 });
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 22 });
 
     // Found whatever the capitals or the spaces around the address.
     const found = await findPerson(db.q, '  PAT@example.COM ');
@@ -1100,22 +1121,27 @@ test.describe('erasing one person’s tracking', () => {
     expect(found.orders.map((o: { order_number: string }) => o.order_number)).toEqual(['BB-261220-PAT001']);
     expect(found.contexts).toHaveLength(4);
     expect(found.outcomes).toEqual([{ reservation_id: first, outcome: 'sold' }]);
-    expect(found.sends).toHaveLength(9);
+    expect(found.sends).toHaveLength(10);
     expect(found.sends.map((s: { event: string }) => s.event)).not.toContain('some_future_event');
+    // Both of Pat's refunds are among them, whatever became of the send, and nobody else's.
+    expect(found.sends.filter((s: { event: string }) => s.event === 'refund')).toEqual([
+      { platform: 'ga4', event: 'refund', ref: 'pi_BB-261220-PAT001:110000', state: 'failed' },
+      { platform: 'ga4', event: 'refund', ref: 'pi_BB-261220-PAT001:5000', state: 'ok' },
+    ]);
     // Only the first booking has a click id in its notes.
     expect(found.noteRefs).toEqual([first]);
     // Both bookings have a saved origin, which the marker will replace.
     expect(found.unmarked).toEqual([]);
 
     // Looking changes nothing (the script's --dry-run stops here).
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 16 });
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 22 });
     expect(await notesOf(first)).toBe('firm please [gclid: Cj0OLDNOTE] [came from: Google ad]');
 
-    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 4, outcomes: 1, sends: 9, notes: 1, markers: 2 });
+    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 4, outcomes: 1, sends: 10, notes: 1, markers: 2 });
 
     // The bookings, the signup and the order are still there: both people's.
     // Pat's four saved origins are gone; each of Pat's two bookings has its empty marker.
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 7 });
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 12 });
 
     // The click id is out of Pat's notes. What Pat wrote, and where the booking came from, stay.
     expect(await notesOf(first)).toBe('firm please [came from: Google ad]');
@@ -1136,8 +1162,15 @@ test.describe('erasing one person’s tracking', () => {
 
     // Sam is untouched, notes and all.
     const samFound = await findPerson(db.q, 'sam@example.com');
-    expect([samFound.contexts.length, samFound.outcomes.length, samFound.sends.length, samFound.noteRefs]).toEqual([3, 1, 4, [sams]]);
+    expect([samFound.contexts.length, samFound.outcomes.length, samFound.sends.length, samFound.noteRefs]).toEqual([3, 1, 5, [sams]]);
     expect(await notesOf(sams)).toBe('soft [gclid: Cj0SAM]');
+
+    // So are the four refund lines that only looked like Pat's. Not one line is left under Pat's payment and a colon.
+    const refundsLeft = await db.q<{ event: string; ref: string }>`
+      select event, ref from tracking_sends where ref like ${'pi%PAT%'}
+    `;
+    const inOrder = (lines: Array<{ event: string; ref: string }>) => lines.map((l) => `${l.event} ${l.ref}`).sort();
+    expect(inOrder(refundsLeft)).toEqual(inOrder(notPats));
 
     // So are the three lines that only looked like Pat's.
     const lookalikes = await db.q<{ event: string; ref: string }>`
@@ -1158,7 +1191,32 @@ test.describe('erasing one person’s tracking', () => {
     const again = await findPerson(db.q, 'pat@example.com');
     expect([again.reservations.length, again.contexts.length, again.outcomes.length, again.sends.length, again.noteRefs.length, again.unmarked.length]).toEqual([2, 0, 0, 0, 0, 0]);
     expect(await eraseTracking(db.q, again)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0 });
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 7 });
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 12 });
+  });
+
+  test('a refund is found by its payment, letter for letter, and an order with no payment finds none', async () => {
+    await clear();
+    // Robin's payment id is made up of the two characters a search pattern
+    // reads as "anything". Used as a pattern it would match every refund in the log.
+    await order('robin@example.com', 'BB-261222-ROB001', 'pi_%');
+    // A second order, which a promo code made free: Stripe made no payment for it.
+    await order('robin@example.com', 'BB-261222-ROB002', null);
+    await order('sam@example.com', 'BB-261221-SAM001');
+    await refundLine('pi_%', 700);
+    await refundLine('pi_BB-261221-SAM001', 2500);
+    await refundLine('pi_3OtherCustomer', 9900, 'skipped');
+    // Filed under no payment at all.
+    await logged({ platform: 'ga4', event: 'refund', ref: ':100' }, 'ok');
+
+    const found = await findPerson(db.q, 'robin@example.com');
+    expect(found.orders).toHaveLength(2);
+    expect(found.refundPayments).toEqual(['pi_%']);
+    expect(found.sends).toEqual([{ platform: 'ga4', event: 'refund', ref: 'pi_%:700', state: 'ok' }]);
+    expect((await eraseTracking(db.q, found)).sends).toBe(1);
+
+    const left = await db.q<{ ref: string }>`select ref from tracking_sends where event = 'refund' order by ref`;
+    expect(left.map((r) => r.ref)).toEqual([':100', 'pi_3OtherCustomer:9900', 'pi_BB-261221-SAM001:2500']);
+    expect((await findPerson(db.q, 'robin@example.com')).sends).toEqual([]);
   });
 
   test('a run that stops half way is finished by the next one', async () => {
@@ -1334,8 +1392,10 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     expect(out).toContain('  1 web order');
     expect(out).toContain('  4 saved origins (ad click ids, Google and Meta browser ids)');
     expect(out).toContain('  1 showroom outcome (showed, bought, amount)');
-    // Seven lines are Pat's. The eighth in the log is filed under Pat's booking number but is some other event.
-    expect(out).toContain('  7 lines in the log of sends to Google and Meta');
+    // Eight lines are Pat's, one of them a refund on Pat's order. Two more in the
+    // log only look like Pat's: another event under Pat's booking number, and a
+    // refund on a payment whose id begins like Pat's.
+    expect(out).toContain('  8 lines in the log of sends to Google and Meta (1 of them for a refund)');
     expect(out).toContain('  1 Google click id written in booking notes (the rest of the notes stays)');
     expect(out).not.toContain(QUESTION);
     expect(out.trimEnd().endsWith('Dry run: nothing was deleted.')).toBe(true);
@@ -1367,7 +1427,7 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     const done = out.slice(out.indexOf(QUESTION));
     expect(done).toContain('→ 4 saved origins deleted');
     expect(done).toContain('→ 1 showroom outcome deleted');
-    expect(done).toContain('→ 7 lines deleted from the log of sends');
+    expect(done).toContain('→ 8 lines deleted from the log of sends');
     expect(done).toContain('→ 1 Google click id removed from booking notes');
     expect(done).toContain('→ 2 bookings marked "do not report"');
     expect(done).toContain('2 bookings, 1 email signup and 1 web order. They are the business records.');

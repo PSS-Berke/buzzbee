@@ -1,9 +1,13 @@
 // What the server writes onto a Stripe checkout when it opens, and what it
 // decides once that checkout is paid or refunded: which order is reported to
 // Google and Meta, under which ids, and when the order counts as dealt with.
-// Also the two places where the page and the server must agree about one
-// visitor: an opt-out only the page can see, and which browser is handed a
-// paid order to count.
+// Also which browser is handed a paid order to count, and which refunds the
+// nightly check still has to report.
+//
+// Whether the buyer opted out is not decided here. It is read once, where the
+// request is read (lib/request-context.ts), and that reading also takes the
+// page's own word for it (lib/privacy.ts `optOutNote`). This file only keeps
+// to the answer.
 //
 // Kept apart from lib/order-tracking.ts, which hands these functions the live
 // senders and the live log of sends, so tests can run every decision with plain
@@ -11,73 +15,20 @@
 
 import type Stripe from 'stripe';
 import { itemFacts } from '../data/products';
-import { describeAttribution, type Attribution, type Touch } from './attribution';
+import { describeAttribution } from './attribution';
 import { gaPurchaseParams, gaRefundParams, metaItemsData, purchaseEventId, type TrackedOrder } from './event-shapes';
 import { metaContact, type OrderContact } from './order-events';
+import type { SavedRefund } from './order-queries';
 // Types only, so nothing from the server-only modules is loaded here.
 import type { RequestContext } from './request-context';
 import type { SendKey, SendOutcome, SendResult } from './send-once';
 import { syntheticClientId, type GaEventInput, type MetaEventInput } from './server-event-shapes';
 import { SITE_URL } from './site';
-import { CLICK_ID_KEYS } from './tracking-config';
 
 const HOUR_MS = 60 * 60 * 1000;
 const DAY_MS = 24 * HOUR_MS;
 
-// ── What the visitor's own browser says about sharing ───────────────────────
-
-function withoutClickIds(touch: Touch): Touch {
-  const out = { ...touch };
-  for (const key of CLICK_ID_KEYS) delete out[key];
-  return out;
-}
-
-function arrivalsWithoutClickIds(attr: Attribution): Attribution {
-  return {
-    ...(attr.first ? { first: withoutClickIds(attr.first) } : {}),
-    ...(attr.last ? { last: withoutClickIds(attr.last) } : {}),
-    ...(attr.path ? { path: attr.path.map(withoutClickIds) } : {}),
-  };
-}
-
-/**
- * The visitor behind `ctx`, as someone who has opted out: marked so, never to be
- * reported, and with every id of theirs taken away (Google's and Meta's browser
- * ids, the IP address and browser name, each ad click id, also the ones inside
- * the arrivals). Which ad brought them is kept. Which click, and whose, is not.
- */
-export function asOptedOut(ctx: RequestContext): RequestContext {
-  return {
-    ...ctx,
-    optedOut: true,
-    sendable: false,
-    ga: {},
-    meta: { optedOut: true },
-    clickIds: {},
-    ...(ctx.attribution ? { attribution: arrivalsWithoutClickIds(ctx.attribution) } : {}),
-    ...(ctx.credited ? { credited: withoutClickIds(ctx.credited) } : {}),
-  };
-}
-
-/**
- * Take the page's word that this visitor is opted out, when the request itself
- * does not show it.
- *
- * The page and the server do not see the same things. The page counts a visitor
- * as in Europe by the device's clock; the server can only go by where the
- * request comes from. A traveller, or anyone behind a VPN, can be in Europe by
- * the first and not by the second. A browser add-on can also switch on Global
- * Privacy Control for the page without adding its header to requests. In both
- * cases the page has told the visitor that sharing is off, so that is what must
- * hold: the page sends `optedOut: true` with the checkout (lib/track.ts
- * `trackBeginCheckout`) and the server treats the visitor as opted out.
- *
- * It only ever adds a "no". A request cannot use it to turn an opt-out off.
- */
-export function withBrowserChoice(ctx: RequestContext, body: unknown): RequestContext {
-  const said = body && typeof body === 'object' ? (body as { optedOut?: unknown }).optedOut : undefined;
-  return said === true ? asOptedOut(ctx) : ctx;
-}
+// ── Our own count of shopping steps ─────────────────────────────────────────
 
 /**
  * Does a product view, a cart add or a checkout started go into our own count
@@ -408,6 +359,9 @@ export function refundRef(paymentId: string, totalRefundedCents: number): string
   return `${paymentId}:${Math.round(totalRefundedCents)}`;
 }
 
+/** Where every refund is filed in the log of sends: Google Analytics, under "refund". */
+export const REFUND_SEND = { platform: 'ga4', event: 'refund' } as const;
+
 /**
  * Take a refund off Google Analytics' revenue, once. Meta has no refund event.
  * `newCents` is what this refund gave back, `totalCents` everything refunded on
@@ -429,8 +383,7 @@ export async function reportRefund(
   const order = toTrackedOrder(session);
   const paymentId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id;
   const key: SendKey = {
-    platform: 'ga4',
-    event: 'refund',
+    ...REFUND_SEND,
     ref: refundRef(paymentId ?? order.id, refund.totalCents),
     onClaimError: 'skip',
   };
@@ -479,6 +432,216 @@ export async function reportRefund(
  */
 export function refundSettled(state: string | null | undefined): boolean {
   return state === 'ok' || state === 'skipped' || state === 'unknown';
+}
+
+// ── Refunds the Stripe notice did not report ────────────────────────────────
+//
+// Google Analytics hears of a refund when Stripe tells the site about it (the
+// webhook, app/api/stripe/webhook). If that notice never comes, because the
+// webhook is down or was never set up, the sale stays in Google's revenue at
+// its full price. So the nightly order check looks through the refunds it has
+// just saved to our own tables and reports the ones the log of sends has no
+// finished line for, the same way the webhook would have (`reportRefund`).
+//
+// The two must agree on what a refund is called, or both would send it. The
+// webhook reads two numbers off Stripe's notice: what this refund gave back,
+// and the total refunded on the payment so far. The total is half of the
+// refund's name in the log (`refundRef`). Here the same two numbers are worked
+// out from the payment's refunds in the order they were made. A notice that
+// arrives after all, days late, then finds its refund under the same name and
+// sends nothing.
+
+/** One refund the nightly check may have to report, with the numbers the webhook would have had for it. */
+export interface DueRefund {
+  paymentId: string;
+  refundId: string;
+  /** What this refund gave back. */
+  newCents: number;
+  /** Everything refunded on the payment up to and including this refund. */
+  totalCents: number;
+  /** Its name in the log of sends (`refundRef`). */
+  ref: string;
+}
+
+/**
+ * Of the refunds saved for some payments (lib/order-queries.ts
+ * `refundsOfRefundedPayments`), the recent ones that can be reported tonight,
+ * oldest first, each with the webhook's two numbers.
+ *
+ * Only a refund Stripe has finished is reported. One still on its way
+ * (`waiting`) is looked at again on a later night, once it has gone through or
+ * failed. One that failed or was called off gave nothing back.
+ *
+ * A refund still on its way does count in the totals of the refunds made after
+ * it: Stripe adds a refund to the payment's total when it is made, not when the
+ * money arrives.
+ *
+ * A refund is left to the webhook (`unsure`) when its total cannot be known
+ * for certain, because a wrong total is a second name, and a second name is a
+ * second send:
+ * - another refund on the payment was made in the same second, so which came
+ *   first is not known
+ * - an earlier refund on the payment failed or was called off. Stripe takes
+ *   such a refund back out of the total, and whether it had done so yet when
+ *   this one was made is not known
+ * Both are rare. Google cannot tell a repeat of a refund from a second
+ * refund, so here, as in `reportRefund`, a refund is never sent on a guess.
+ */
+export function refundsDue(saved: SavedRefund[]): { due: DueRefund[]; waiting: number; unsure: number } {
+  const byPayment = new Map<string, SavedRefund[]>();
+  for (const refund of saved) {
+    const others = byPayment.get(refund.paymentId);
+    if (others) others.push(refund);
+    else byPayment.set(refund.paymentId, [refund]);
+  }
+
+  const gaveNothingBack = (r: SavedRefund) => r.status === 'failed' || r.status === 'canceled';
+  const found: Array<{ refund: DueRefund; madeAtSec: number }> = [];
+  let waiting = 0;
+  let unsure = 0;
+  for (const [paymentId, refunds] of byPayment) {
+    for (const refund of refunds) {
+      if (!refund.recent || gaveNothingBack(refund)) continue;
+      if (refund.status !== 'succeeded') {
+        waiting++;
+        continue;
+      }
+      const before = refunds.filter((r) => r !== refund && r.madeAtSec <= refund.madeAtSec);
+      if (before.some((r) => r.madeAtSec === refund.madeAtSec || gaveNothingBack(r))) {
+        unsure++;
+        continue;
+      }
+      const totalCents = before.reduce((sum, r) => sum + r.amountCents, refund.amountCents);
+      found.push({
+        refund: {
+          paymentId,
+          refundId: refund.refundId,
+          newCents: refund.amountCents,
+          totalCents,
+          ref: refundRef(paymentId, totalCents),
+        },
+        madeAtSec: refund.madeAtSec,
+      });
+    }
+  }
+  found.sort((a, b) => a.madeAtSec - b.madeAtSec || (a.refund.refundId < b.refund.refundId ? -1 : 1));
+  return { due: found.map((f) => f.refund), waiting, unsure };
+}
+
+/** What the nightly look at refunds works with, handed in so tests can swap each part. lib/order-alert.ts supplies the live ones. */
+export interface MissedRefundDeps {
+  /** Our own record of refunds (lib/order-queries.ts `refundsOfRefundedPayments`). */
+  savedRefunds(days: number): Promise<SavedRefund[]>;
+  /** How the log of sends has each of these refunds, by its name there. A refund with no line is left out. */
+  sendStates(refs: string[]): Promise<Record<string, string>>;
+  /**
+   * Report one refund the way the webhook does (lib/order-alert.ts
+   * `processRefund`). True when the refund is dealt with, false when another
+   * try may work.
+   */
+  report(paymentId: string, refund: { newCents: number; totalCents: number }): Promise<boolean>;
+  /** The time, passed in so tests can move the clock. */
+  nowMs?: () => number;
+}
+
+export interface MissedRefundLimits {
+  /** How many days back a refund is still looked at. */
+  days: number;
+  /** The most refunds reported in one night. */
+  atMost: number;
+  /** No refund is started once the look has taken this long, and none is waited on past it. */
+  capMs: number;
+}
+
+/** What one night's look at refunds came to, for the cron's log. */
+export interface MissedRefundsResult {
+  /** Recent refunds the log of sends had no finished line for. */
+  missed: number;
+  /** Of those, dealt with tonight: sent to Google, or deliberately not sent (a buyer who opted out, a staff order). */
+  done: number;
+  /** Tried and not sent. Tomorrow night tries again. */
+  notYet: number;
+  /** Not started tonight: over the nightly limit, or out of time. */
+  left: number;
+  /** Refunds Stripe has not finished yet. */
+  waiting: number;
+  /** Refunds left to the webhook, because their total is not certain (`refundsDue`). */
+  unsure: number;
+  /** Set when the look itself broke off (the database could not be read). */
+  failed?: true;
+}
+
+class OutOfTime extends Error {}
+
+async function inTime<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      work,
+      new Promise<T>((_, reject) => {
+        timer = setTimeout(() => reject(new OutOfTime(`gave up after ${Math.round(ms)} ms`)), Math.max(ms, 0));
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Report the recent refunds that the log of sends has no finished line for,
+ * oldest first, one at a time. Never throws.
+ *
+ * "Finished" is `refundSettled`: Google has it, it was deliberately not sent,
+ * or a send timed out and must not be repeated. A refund whose send failed, or
+ * that was never claimed at all, is reported here.
+ *
+ * It is safe to run this next to the webhook, and to run it again. Each refund
+ * goes through `reportRefund`, which claims the refund's line before it sends.
+ * Whoever comes second, tonight or days later, finds the line and sends
+ * nothing.
+ *
+ * The work is bounded, because it rides on the nightly order check: at most
+ * `atMost` refunds a night, and none started or waited on once `capMs` has
+ * passed. What is left over is picked up the next night.
+ */
+export async function reportMissedRefundsWith(
+  deps: MissedRefundDeps,
+  limits: MissedRefundLimits
+): Promise<MissedRefundsResult> {
+  const now = deps.nowMs ?? Date.now;
+  const stopAt = now() + limits.capMs;
+  const result: MissedRefundsResult = { missed: 0, done: 0, notYet: 0, left: 0, waiting: 0, unsure: 0 };
+  try {
+    const { due, waiting, unsure } = refundsDue(await inTime(stopAt - now(), deps.savedRefunds(limits.days)));
+    result.waiting = waiting;
+    result.unsure = unsure;
+    if (!due.length) return result;
+
+    const states = await inTime(stopAt - now(), deps.sendStates(due.map((r) => r.ref)));
+    const missed = due.filter((r) => !refundSettled(states[r.ref]));
+    result.missed = missed.length;
+
+    let started = 0;
+    for (const refund of missed.slice(0, Math.max(limits.atMost, 0))) {
+      const left = stopAt - now();
+      if (left <= 0) break;
+      started++;
+      let done = false;
+      try {
+        done = await inTime(left, deps.report(refund.paymentId, { newCents: refund.newCents, totalCents: refund.totalCents }));
+      } catch (err) {
+        // One refund that cannot be reported must not stop the ones after it.
+        console.error('[order-tracking] missed refund not reported', refund.ref, err instanceof Error ? err.name : 'error');
+      }
+      if (done) result.done++;
+      else result.notYet++;
+    }
+    result.left = missed.length - started;
+  } catch (err) {
+    console.error('[order-tracking] could not look for missed refunds', err instanceof Error ? err.message.slice(0, 200) : 'error');
+    result.failed = true;
+  }
+  return result;
 }
 
 // ── What the order-confirmed page is handed ─────────────────────────────────

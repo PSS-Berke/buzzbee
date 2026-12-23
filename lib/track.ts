@@ -9,7 +9,7 @@ import {
   type OrderItem,
   type TrackedOrder,
 } from './event-shapes';
-import { bbState } from './privacy';
+import { optOutNote } from './privacy';
 import { firstTime, google, googleUserData, isLiveSite, meta, newEventId, tagsAllowed } from './tracker';
 
 // Every shopping step the site reports from the browser, in one place, so
@@ -117,19 +117,20 @@ export interface CheckoutTrackingFields {
  * /api/checkout request: the event id, so the server's copy matches this one,
  * and where the visitor came from, so the paid order can be tied to its ad.
  *
- * For a visitor this page counts as opted out it also says so. The page can
- * know what the server cannot see: it places a visitor in Europe by the
- * device's clock, the server only by where the request comes from. The page has
- * told that visitor sharing is off, and the server keeps the promise on its
- * word: no id of theirs goes to Stripe, and the paid order is reported to
- * nobody. For everyone else the request is exactly as it was.
+ * For a visitor this page counts as opted out it also says so, the way every
+ * form on the site says it (lib/privacy.ts `optOutNote`). The page can know
+ * what the server cannot see: it places a visitor in Europe by the device's
+ * clock, the server only by where the request comes from. The page has told
+ * that visitor sharing is off, and the server keeps the promise on its word:
+ * no id of theirs goes to Stripe, and the paid order is reported to nobody.
+ * For everyone else the request is exactly as it was.
  */
 export function trackBeginCheckout(given: TrackItem[], extra: Params = {}): CheckoutTrackingFields {
   const items = given.map(described);
   const eventId = newEventId('checkout');
   google('begin_checkout', { ...googleCart(items), ...extra });
   meta('InitiateCheckout', metaItemsData(items), { eventId });
-  return { eventId, attribution: readAttribution(), ...(bbState().optedOut ? { optedOut: true as const } : {}) };
+  return { eventId, attribution: readAttribution(), ...optOutNote() };
 }
 
 /** What /api/checkout/confirm answers for a paid order. */
