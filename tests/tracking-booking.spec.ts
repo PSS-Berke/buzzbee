@@ -596,6 +596,56 @@ test.describe('beds compared before booking', () => {
     await expect.poll(() => ticked(form)).toEqual(['Studio 12']);
   });
 
+  test('only the form on /appointment takes its ticks from a Shop by Feel comparison: a landing page and the home pop-up do not', async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: 'reduce' });
+    await page.clock.install();
+    await stubAvailability(page);
+    await page.goto('/shop-by-feel');
+    await hydrated(page);
+    for (const card of FOUR_PICKS) await page.getByRole('button', { name: new RegExp(`^${card}`) }).click();
+    await page.getByRole('link', { name: 'Compare your top 4' }).click();
+    await page.waitForURL(`${LOCAL}/compare`);
+    const columns = page.locator('thead [data-track="compare_product_name"]');
+    await expect(columns).toHaveCount(4);
+    const compared = (await columns.allTextContents()).map((name) => name.replace(/^Busby /, ''));
+
+    // Every move from here is the site's own, with no full page load, so the
+    // list stays in the page's memory the whole way.
+    // A landing page first. Nothing on the site links to one, so the site's own router is asked to go there.
+    await page.evaluate(() => (window as unknown as { next: { router: { push(to: string): void } } }).next.router.push('/senior-booking'));
+    await page.waitForURL(`${LOCAL}/senior-booking`);
+    const offerForm = page.locator('#book form');
+    await expect(offerForm.locator('input[name="mattresses"]')).toHaveCount(9);
+    await settle(page);
+    expect(await ticked(offerForm)).toEqual([]);
+
+    // Then the home page, by the logo, and its pop-up when it opens.
+    await page.locator('header a[href="/"]').first().click();
+    await page.waitForURL(`${LOCAL}/`);
+    const dialog = page.getByRole('dialog', { name: /book a sleep guide/i });
+    await expect(async () => {
+      await page.clock.fastForward(60_000);
+      await expect(dialog).toBeVisible({ timeout: 1_000 });
+    }).toPass();
+    await expect(dialog.locator('input[name="mattresses"]')).toHaveCount(9);
+    await settle(page);
+    expect(await ticked(dialog)).toEqual([]);
+    await page.keyboard.press('Escape');
+    await expect(dialog).toBeHidden();
+
+    // The list was held all that time. The page Compare would have sent them
+    // to still shows it, reached here by the header's link.
+    await page.locator('header a[href="/appointment"]').first().click();
+    await page.waitForURL(`${LOCAL}/appointment`);
+    const form = page.locator('#book form');
+    const listed = await form.locator('input[name="mattresses"]').evaluateAll((boxes) => boxes.map((box) => (box as HTMLInputElement).value));
+    const expected = listed.filter((bed) => compared.includes(bed));
+    expect(expected.length).toBeGreaterThanOrEqual(2);
+    await expect.poll(() => ticked(form)).toEqual(expected);
+    // Still in no address on the way.
+    expect(bedWordsIn(readable(page.url()))).toEqual([]);
+  });
+
   test('with no comparison behind it, the form starts with nothing ticked', async ({ page }) => {
     await stubAvailability(page);
     await page.goto('/appointment');

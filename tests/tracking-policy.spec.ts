@@ -23,6 +23,7 @@ import {
   renderUserStartingSoonEmail,
 } from '../lib/email-templates';
 import { eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
+import { ordersMarkedDoNotReport } from '../lib/order-queries';
 import { refundRef } from '../lib/order-shapes';
 import {
   BOOKING_SEND_EVENTS,
@@ -1137,11 +1138,13 @@ test.describe('erasing one person’s tracking', () => {
     expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 7, booking_outcomes: 2, tracking_sends: 22 });
     expect(await notesOf(first)).toBe('firm please [gclid: Cj0OLDNOTE] [came from: Google ad]');
 
-    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 4, outcomes: 1, sends: 10, notes: 1, markers: 2 });
+    // Pat's order has a saved origin too, so it is not waiting for a marker of its own.
+    expect(found.unmarkedOrders).toEqual([]);
+    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 4, outcomes: 1, sends: 10, notes: 1, markers: 2, orderMarkers: 1 });
 
     // The bookings, the signup and the order are still there: both people's.
-    // Pat's four saved origins are gone; each of Pat's two bookings has its empty marker.
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 12 });
+    // Pat's four saved origins are gone; each of Pat's two bookings and Pat's order has its empty marker.
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 6, booking_outcomes: 1, tracking_sends: 12 });
 
     // The click id is out of Pat's notes. What Pat wrote, and where the booking came from, stay.
     expect(await notesOf(first)).toBe('firm please [came from: Google ad]');
@@ -1159,6 +1162,17 @@ test.describe('erasing one person’s tracking', () => {
         landing: null, page: null, device: null, region: null,
       }))
     );
+
+    // The order's marker is the same empty row, and it is what the site reads as "do not report".
+    const patsOrder = await db.q<Record<string, unknown>>`
+      select opted_out, internal, event_id, ga_client_id, fbp, click_ids, touches, channel, utm_source, page, value_cents
+        from tracking_context where kind = 'checkout' and ref = ${'BB-261220-PAT001'}
+    `;
+    expect(patsOrder).toEqual([
+      { opted_out: true, internal: false, event_id: null, ga_client_id: null, fbp: null, click_ids: {}, touches: [], channel: null, utm_source: null, page: null, value_cents: null },
+    ]);
+    // Sam's order is not marked: Sam's saved origin is still an origin.
+    expect(await ordersMarkedDoNotReport(db.q, ['BB-261220-PAT001', 'BB-261221-SAM001'])).toEqual(['BB-261220-PAT001']);
 
     // Sam is untouched, notes and all.
     const samFound = await findPerson(db.q, 'sam@example.com');
@@ -1189,9 +1203,9 @@ test.describe('erasing one person’s tracking', () => {
 
     // A second run finds nothing left to remove, and leaves the markers alone.
     const again = await findPerson(db.q, 'pat@example.com');
-    expect([again.reservations.length, again.contexts.length, again.outcomes.length, again.sends.length, again.noteRefs.length, again.unmarked.length]).toEqual([2, 0, 0, 0, 0, 0]);
-    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0 });
-    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 5, booking_outcomes: 1, tracking_sends: 12 });
+    expect([again.reservations.length, again.contexts.length, again.outcomes.length, again.sends.length, again.noteRefs.length, again.unmarked.length, again.unmarkedOrders.length]).toEqual([2, 0, 0, 0, 0, 0, 0]);
+    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0, orderMarkers: 0 });
+    expect(await counts()).toEqual({ reservations: 3, subscribes: 2, web_orders: 2, tracking_context: 6, booking_outcomes: 1, tracking_sends: 12 });
   });
 
   test('a refund is found by its payment, letter for letter, and an order with no payment finds none', async () => {
@@ -1243,11 +1257,101 @@ test.describe('erasing one person’s tracking', () => {
     // The next run sees what is left and finishes the job.
     const again = await findPerson(db.q, 'kim@example.com');
     expect([again.contexts.length, again.sends.length, again.outcomes.length]).toEqual([1, 0, 0]);
-    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 1, outcomes: 0, sends: 0, notes: 0, markers: 1 });
+    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 1, outcomes: 0, sends: 0, notes: 0, markers: 1, orderMarkers: 0 });
     const left = await db.q<{ opted_out: boolean; event_id: string | null; ga_client_id: string | null }>`
       select opted_out, event_id, ga_client_id from tracking_context where kind = 'booking' and ref = ${id}
     `;
     expect(left).toEqual([{ opted_out: true, event_id: null, ga_client_id: null }]);
+  });
+
+  test('an order is marked before its refund leaves the log, so a run that stops there leaves nothing for the nightly check to send', async () => {
+    await clear();
+    // Two orders. The first has its saved origin. The second has none: the
+    // database was slow as its checkout opened.
+    await order('lou@example.com', 'BB-261223-LOU001');
+    await order('lou@example.com', 'BB-261223-LOU002');
+    await insertContext(db.q, contextRow({ kind: 'checkout', ref: 'BB-261223-LOU001', ga_client_id: '9.9' }));
+    await refundLine('pi_BB-261223-LOU001', 5000);
+    await refundLine('pi_BB-261223-LOU002', 7000);
+
+    const found = await findPerson(db.q, 'lou@example.com');
+    expect([found.contexts.length, found.sends.length, found.unmarkedOrders]).toEqual([1, 2, ['BB-261223-LOU002']]);
+
+    // The connection drops just as the log of sends is about to be cleared.
+    const dropsAtLog: typeof db.q = (strings, ...values) =>
+      strings.join('?').includes('delete from tracking_sends')
+        ? Promise.reject(new Error('connection lost'))
+        : db.q(strings, ...values);
+    await expect(eraseTracking(dropsAtLog, found)).rejects.toThrow('connection lost');
+
+    // Both refund lines are still there, and both orders are already marked.
+    // At no point did an order have neither: that is the state in which the
+    // nightly check would take its refund for one nobody reported.
+    expect(await counts()).toMatchObject({ tracking_sends: 2, tracking_context: 2 });
+    expect(await ordersMarkedDoNotReport(db.q, ['BB-261223-LOU001', 'BB-261223-LOU002'])).toEqual(['BB-261223-LOU001', 'BB-261223-LOU002']);
+
+    // The next run removes the lines, and has no marker left to make.
+    const again = await findPerson(db.q, 'lou@example.com');
+    expect([again.contexts.length, again.sends.length, again.unmarkedOrders]).toEqual([0, 2, []]);
+    expect(await eraseTracking(db.q, again)).toEqual({ contexts: 0, outcomes: 0, sends: 2, notes: 0, markers: 0, orderMarkers: 0 });
+    expect(await counts()).toMatchObject({ tracking_sends: 0, tracking_context: 2 });
+  });
+
+  test('the site and the script read the same rows as an order\'s "do not report" marker', async () => {
+    await clear();
+    // One order per row: the marker as the script leaves it, and rows that
+    // differ from it in one place each. Every one of those still holds
+    // something about the order, so it is tracking, not a marker.
+    const EMPTY: TrackingContextInput = {
+      ...contextRow({ kind: 'checkout' }),
+      opted_out: true,
+      channel_group: null, channel: null, utm_source: null, utm_medium: null, utm_campaign: null,
+      landing: null, touches: [], page: null, device: null, region: null,
+    };
+    const notMarkers: Array<Partial<TrackingContextInput>> = [
+      { opted_out: false },
+      { event_id: 'checkout-0b0c7d0e-1111-4222-8333-000000000009' },
+      { ga_client_id: '1.2' },
+      { ga_session_id: '1798048000' },
+      { fbp: 'fb.1.1.1' },
+      { fbc: 'fb.1.1.click' },
+      { click_ids: { gclid: 'Cj0' } },
+      { touches: [{ utm_source: 'google', at: '2026-12-01T00:00:00.000Z' }] as TrackingContextInput['touches'] },
+      { channel: 'Direct visit' },
+      { channel_group: 'Direct' },
+      { utm_source: 'google' },
+      { referrer: 'https://www.google.com/' },
+      { landing: '/dream' },
+      { page: '/checkout' },
+      { device: 'phone' },
+      { region: 'US-IL' },
+    ];
+    const number = (i: number) => `BB-261224-ROW${String(i).padStart(3, '0')}`;
+    await order('rows@example.com', number(0));
+    await db.q`insert into tracking_context (kind, ref, opted_out) values ('checkout', ${number(0)}, true)`;
+    for (const [i, over] of notMarkers.entries()) {
+      await order('rows@example.com', number(i + 1));
+      await insertContext(db.q, { ...EMPTY, ref: number(i + 1), ...over });
+    }
+    // And one order with no row at all.
+    await order('rows@example.com', number(99));
+
+    const all = [number(0), ...notMarkers.map((_, i) => number(i + 1)), number(99)];
+    // The site: only the first is marked.
+    expect(await ordersMarkedDoNotReport(db.q, all)).toEqual([number(0)]);
+    // The script: every other row is tracking to remove, and the order with no row is still to be marked.
+    const found = await findPerson(db.q, 'rows@example.com');
+    expect(found.contexts.map((c: { ref: string }) => c.ref)).toEqual(notMarkers.map((_, i) => number(i + 1)));
+    expect(found.unmarkedOrders).toEqual([number(99)]);
+
+    // After the script has run, the site reads every one of them as marked, and the script finds nothing more.
+    expect(await eraseTracking(db.q, found)).toMatchObject({ contexts: notMarkers.length, orderMarkers: notMarkers.length + 1 });
+    expect((await ordersMarkedDoNotReport(db.q, all)).sort()).toEqual([...all].sort());
+    const again = await findPerson(db.q, 'rows@example.com');
+    expect([again.contexts, again.unmarkedOrders]).toEqual([[], []]);
+    // An order nobody asked about is not in the answer, and no orders asks nothing.
+    expect(await ordersMarkedDoNotReport(db.q, ['BB-261224-NOBODY', "x' or '1'='1"])).toEqual([]);
+    expect(await ordersMarkedDoNotReport(db.q, [])).toEqual([]);
   });
 
   test('the click id in old booking notes goes the way the nightly clean-up takes it', async () => {
@@ -1286,7 +1390,7 @@ test.describe('erasing one person’s tracking', () => {
     const old = await booking('lee@example.com', '300 days');
     const found = await findPerson(db.q, 'lee@example.com');
     expect([found.contexts, found.outcomes, found.sends, found.noteRefs, found.unmarked]).toEqual([[], [], [], [], [old]]);
-    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 1 });
+    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 1, orderMarkers: 0 });
     expect((await findPerson(db.q, 'lee@example.com')).unmarked).toEqual([]);
     const marker = await db.q<{ opted_out: boolean }>`select opted_out from tracking_context where kind = 'booking' and ref = ${old}`;
     expect(marker).toEqual([{ opted_out: true }]);
@@ -1296,8 +1400,8 @@ test.describe('erasing one person’s tracking', () => {
     await booking('sam@example.com', '5 days');
     const before = await counts();
     const found = await findPerson(db.q, 'nobody@example.com');
-    expect([found.reservations, found.subscribes, found.orders, found.contexts, found.outcomes, found.sends, found.noteRefs, found.unmarked]).toEqual([[], [], [], [], [], [], [], []]);
-    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0 });
+    expect([found.reservations, found.subscribes, found.orders, found.contexts, found.outcomes, found.sends, found.noteRefs, found.unmarked, found.unmarkedOrders]).toEqual([[], [], [], [], [], [], [], [], []]);
+    expect(await eraseTracking(db.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 0, markers: 0, orderMarkers: 0 });
     expect(await counts()).toEqual(before);
     // An address is matched whole: a piece of one, or a pattern, matches nobody.
     expect((await findPerson(db.q, 'sam@example.com')).reservations).toHaveLength(1);
@@ -1325,7 +1429,7 @@ test.describe('erasing one person’s tracking', () => {
       expect([found.orders, found.contexts, found.outcomes, found.sends]).toEqual([[], [], [], []]);
       // The one thing such a database can hold is the click id in the notes, and that still goes.
       expect(found.noteRefs).toEqual([id]);
-      expect(await eraseTracking(old.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 1, markers: 0 });
+      expect(await eraseTracking(old.q, found)).toEqual({ contexts: 0, outcomes: 0, sends: 0, notes: 1, markers: 0, orderMarkers: 0 });
       expect(await old.q`select notes from reservations`).toEqual([{ notes: 'soft' }]);
     } finally {
       await old.close();
@@ -1362,6 +1466,7 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
   test.describe.configure({ timeout: 180_000 });
 
   const QUESTION = 'Delete this tracking now? This cannot be undone. y/N';
+  const ORDER_MARKER = 'Each web order is also left marked "do not report", so no refund on it is sent to Google from now on.';
   const USAGE = 'Usage: node --env-file=.env.local scripts/erase-person.mjs <email> [--dry-run]';
 
   test('a mistyped flag stops it before it looks at anything', async () => {
@@ -1397,6 +1502,9 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     // refund on a payment whose id begins like Pat's.
     expect(out).toContain('  8 lines in the log of sends to Google and Meta (1 of them for a refund)');
     expect(out).toContain('  1 Google click id written in booking notes (the rest of the notes stays)');
+    // The markers it would leave are said here too.
+    expect(out).toContain('Each booking is also left marked "do not report"');
+    expect(out).toContain(ORDER_MARKER);
     expect(out).not.toContain(QUESTION);
     expect(out.trimEnd().endsWith('Dry run: nothing was deleted.')).toBe(true);
   });
@@ -1406,11 +1514,14 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     const { code, out, err } = await run(['pat@example.com'], { database: true });
     expect(err).toBe('');
     expect(code).toBe(0);
-    // The "do not report" marker is a change too, so it is said before the question.
+    // The "do not report" markers are a change too, so they are said before the
+    // question: the one on each booking, and the one on each web order.
     const marker = out.indexOf('Each booking is also left marked "do not report"');
+    const orderMarker = out.indexOf(ORDER_MARKER);
     const question = out.indexOf(QUESTION);
     expect(marker).toBeGreaterThan(-1);
-    expect(question).toBeGreaterThan(marker);
+    expect(orderMarker).toBeGreaterThan(marker);
+    expect(question).toBeGreaterThan(orderMarker);
     expect(out.trimEnd().endsWith('Nothing was deleted.')).toBe(true);
     expect(out).not.toContain('→');
 
@@ -1430,6 +1541,7 @@ test.describe('scripts/erase-person.mjs at the keyboard', () => {
     expect(done).toContain('→ 8 lines deleted from the log of sends');
     expect(done).toContain('→ 1 Google click id removed from booking notes');
     expect(done).toContain('→ 2 bookings marked "do not report"');
+    expect(done).toContain('→ 1 web order marked "do not report", so no refund on it is sent to Google from now on');
     expect(done).toContain('2 bookings, 1 email signup and 1 web order. They are the business records.');
     expect(done).toContain('Stripe keeps its own copy of each order');
     expect(done).toContain('BB-261220-PAT001  pi_BB-261220-PAT001');

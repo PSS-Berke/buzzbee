@@ -1,9 +1,11 @@
 // What the order code asks the database directly: how the log of sends
-// (`tracking_sends`) has one conversion, for lib/order-tracking.ts, and which
-// refunds our own tables hold, for the nightly check that reports the ones the
-// Stripe notice missed (lib/order-alert.ts). The database is the first argument
-// (`q`, see lib/sql-types.ts): on the site that is the live connection, in
-// tests/tracking.spec.ts a real Postgres inside the test.
+// (`tracking_sends`) has one conversion, for lib/order-tracking.ts, which
+// refunds our own tables hold and which lines the log has for them, for the
+// nightly check that reports the ones the Stripe notice missed
+// (lib/order-alert.ts), and which orders the erase script left marked "do not
+// report". The database is the first argument (`q`, see lib/sql-types.ts): on
+// the site that is the live connection, in tests/tracking.spec.ts a real
+// Postgres inside the test.
 
 // Types only, so nothing from the server-only modules is loaded here.
 import type { SendKey } from './send-once';
@@ -20,6 +22,42 @@ export async function sendStateOf(q: Q, key: Pick<SendKey, 'platform' | 'event' 
      where platform = ${key.platform} and event = ${key.event} and ref = ${key.ref}
   `;
   return rows[0]?.state ?? null;
+}
+
+/**
+ * Which of these orders are marked "do not report". The marker is the empty
+ * row scripts/erase-person.mjs leaves where an order's saved origin was, after
+ * its buyer asked to be forgotten (lib/erase-person-queries.mjs
+ * `eraseTracking`): it says "opted out" and holds nothing else.
+ *
+ * Why the refund code asks: that script also takes the buyer's lines out of
+ * the log of sends. With the lines gone, the log can no longer say that a
+ * refund on the order was reported, and the refund would be taken for one
+ * nobody reported and sent to Google a second time.
+ *
+ * The row of a buyer who opted out at the checkout is not such a marker: it
+ * still holds which page and which channel the order came from. Their refund
+ * is not sent either, but that is decided from the order's own notes and
+ * written down in the log (lib/order-shapes.ts `refundOutcome`).
+ *
+ * A test holds this to the same rows as the `marker` column in
+ * lib/erase-person-queries.mjs `findPerson`.
+ */
+export async function ordersMarkedDoNotReport(q: Q, orderNumbers: string[]): Promise<string[]> {
+  if (!orderNumbers.length) return [];
+  const rows = await q<{ ref: string }>`
+    select ref
+      from tracking_context
+     where kind = 'checkout' and ref = any(${orderNumbers}::text[])
+       and opted_out and event_id is null
+       and ga_client_id is null and ga_session_id is null and fbp is null and fbc is null
+       and click_ids = '{}'::jsonb and touches = '[]'::jsonb
+       and channel is null and channel_group is null and utm_source is null
+       and referrer is null and landing is null and page is null
+       and device is null and region is null
+     order by ref
+  `;
+  return rows.map((r) => r.ref);
 }
 
 /** One refund as our own tables hold it (lib/shop-tables.mjs), with the payment it was made on. */
@@ -57,9 +95,14 @@ export interface SavedRefund {
  * nothing to refund), and an order from before order numbers existed. That one
  * is saved under its payment id for want of a number, and was never reported
  * to Google, so there is nothing to take off.
+ *
+ * Also left out, with every refund on it: an order marked "do not report"
+ * (`ordersMarkedDoNotReport`). Its buyer's lines were taken out of the log of
+ * sends, so a refund that was reported long ago has no line to show for it.
  */
 export async function refundsOfRefundedPayments(q: Q, days: number): Promise<SavedRefund[]> {
   const rows = await q<{
+    order_number: string;
     payment_id: string;
     refund_id: string;
     amount_cents: number;
@@ -67,7 +110,8 @@ export async function refundsOfRefundedPayments(q: Q, days: number): Promise<Sav
     made_at_sec: number;
     recent: boolean;
   }>`
-    select o.stripe_payment_intent_id                    as payment_id,
+    select o.order_number,
+           o.stripe_payment_intent_id                    as payment_id,
            r.stripe_refund_id                            as refund_id,
            r.amount_cents,
            r.status,
@@ -89,29 +133,67 @@ export async function refundsOfRefundedPayments(q: Q, days: number): Promise<Sav
            )
      order by o.stripe_payment_intent_id, r.refunded_at, r.stripe_refund_id
   `;
-  return rows.map((r) => ({
-    paymentId: r.payment_id,
-    refundId: r.refund_id,
-    amountCents: Number(r.amount_cents),
-    status: r.status,
-    madeAtSec: Number(r.made_at_sec),
-    recent: r.recent === true,
-  }));
+  // A second question, so that what makes a row a marker is spelled out in one place only.
+  const marked = new Set(await ordersMarkedDoNotReport(q, [...new Set(rows.map((r) => r.order_number))]));
+  return rows
+    .filter((r) => !marked.has(r.order_number))
+    .map((r) => ({
+      paymentId: r.payment_id,
+      refundId: r.refund_id,
+      amountCents: Number(r.amount_cents),
+      status: r.status,
+      madeAtSec: Number(r.made_at_sec),
+      recent: r.recent === true,
+    }));
+}
+
+/** One refund's line in the log of sends, as the nightly check reads it. */
+export interface RefundLine {
+  /** The payment the refund was made on: the part of `ref` before the colon. */
+  paymentId: string;
+  /** What the line is filed under: "<payment id>:<total refunded, in cents>" (lib/order-shapes.ts `refundRef`). */
+  ref: string;
+  /** "pending", "ok", "failed", "unknown" or "skipped". */
+  state: string;
+  /** How many times the refund has been tried. */
+  attempts: number;
+  /** What Google answered the last time, when it answered: 204, 400... */
+  status: number | null;
 }
 
 /**
- * How the log of sends has each of these conversions of one kind, by ref. A
- * ref the log has no line for is simply not in the answer.
+ * Every line the log of sends holds for refunds on these payments.
+ *
+ * All of a payment's lines are read, not only the ones under the names the
+ * nightly check works out. A refund whose total is not certain has no name to
+ * look up, and whether the webhook reported it can only be told from the lines
+ * the payment has (lib/order-shapes.ts `refundsMissed`).
+ *
+ * A line is a payment's when it begins with the payment's id and a colon. The
+ * beginning is compared letter for letter with that text. It is never used as
+ * a search pattern: a payment id has an underscore in it, which in a pattern
+ * would stand for any letter.
  */
-export async function sendStatesByRef(
+export async function refundLinesOfPayments(
   q: Q,
   kind: Pick<SendKey, 'platform' | 'event'>,
-  refs: string[]
-): Promise<Record<string, string>> {
-  if (!refs.length) return {};
-  const rows = await q<{ ref: string; state: string }>`
-    select ref, state from tracking_sends
-     where platform = ${kind.platform} and event = ${kind.event} and ref = any(${refs}::text[])
+  paymentIds: string[]
+): Promise<RefundLine[]> {
+  const ids = [...new Set(paymentIds)];
+  if (!ids.length) return [];
+  const rows = await q<{ payment_id: string; ref: string; state: string; attempts: number; status: number | null }>`
+    select p.id as payment_id, s.ref, s.state, s.attempts::int as attempts, s.status::int as status
+      from unnest(${ids}::text[]) as p(id)
+      join tracking_sends s
+        on s.platform = ${kind.platform} and s.event = ${kind.event}
+       and left(s.ref, length(p.id) + 1) = p.id || ':'
+     order by p.id, s.ref
   `;
-  return Object.fromEntries(rows.map((r) => [r.ref, r.state]));
+  return rows.map((r) => ({
+    paymentId: r.payment_id,
+    ref: r.ref,
+    state: r.state,
+    attempts: Number(r.attempts),
+    status: r.status === null ? null : Number(r.status),
+  }));
 }

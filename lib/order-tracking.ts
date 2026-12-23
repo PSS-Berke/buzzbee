@@ -5,15 +5,16 @@ import { sendGa } from './ga-server';
 import { mq } from './marketing-db';
 import { sendMeta } from './meta-server';
 import { googleContact, newOrderNumber } from './order-events';
-import { sendStateOf } from './order-queries';
+import { ordersMarkedDoNotReport, sendStateOf } from './order-queries';
 import {
   adsContactAllowed,
   checkoutMetadata,
   contactOf,
+  refundOutcome,
   reportPurchase,
-  reportRefund,
   type CheckoutVisitor,
   type OrderSenders,
+  type RefundOutcome,
 } from './order-shapes';
 import { recordSkip, sendOnce } from './send-once';
 
@@ -64,8 +65,26 @@ export function untrackedCheckout(fulfillment?: 'pickup' | 'delivery'): Checkout
   return { orderNumber, metadata: { order_number: orderNumber, ads_opt_out: '1', ...(fulfillment ? { fulfillment } : {}) } };
 }
 
-/** The log of sends gets this long to answer. A slow database must not hold an order up. */
+/** The database gets this long to answer. A slow one must not hold an order up. */
 const LEDGER_MS = 4000;
+
+/** What a read of the database answers, or null when it fails or takes too long. Never throws. */
+async function readOrNull<T>(what: string, read: () => Promise<T>): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      read(),
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), LEDGER_MS);
+      }),
+    ]);
+  } catch (err) {
+    console.error(`[order-tracking] could not read ${what}`, err instanceof Error ? err.name : 'error');
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 /** The live senders and the live log of sends. */
 const live: OrderSenders = {
@@ -73,22 +92,14 @@ const live: OrderSenders = {
   recordSkip,
   sendGa,
   sendMeta,
-  async sendState(key) {
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      return await Promise.race([
-        sendStateOf(mq, key),
-        new Promise<null>((resolve) => {
-          timer = setTimeout(() => resolve(null), LEDGER_MS);
-        }),
-      ]);
-    } catch (err) {
-      // Not knowing reads as "still being sent": the order is looked at again later.
-      console.error('[order-tracking] could not read the log of sends', err instanceof Error ? err.name : 'error');
-      return null;
-    } finally {
-      clearTimeout(timer);
-    }
+  // Not knowing reads as "still being sent": the order is looked at again later.
+  sendState: (key) => readOrNull('the log of sends', () => sendStateOf(mq, key)),
+  async doNotReport(orderNumber) {
+    // Only the live site sends anything, so only there is there something to
+    // hold back. A preview is not made to wait on a database it may not have.
+    if (process.env.VERCEL_ENV !== 'production') return false;
+    const marked = await readOrNull('the do-not-report markers', () => ordersMarkedDoNotReport(mq, [orderNumber]));
+    return marked ? marked.length > 0 : null;
   },
 };
 
@@ -108,21 +119,33 @@ export async function trackPurchase(session: Stripe.Checkout.Session, paidAt: Da
 }
 
 /**
- * Take a refund off GA4's revenue, once. Meta has no refund event to send.
- * `newCents` is what this refund gave back; `totalCents` is everything refunded
- * on the payment so far, which is what tells one refund from a repeat of the
- * same notice. False when it was not sent and another try may work. Never throws.
+ * Take a refund off GA4's revenue, once, and say how the try ended. Meta has
+ * no refund event to send. `newCents` is what this refund gave back;
+ * `totalCents` is everything refunded on the payment so far, which is what
+ * tells one refund from a repeat of the same notice. Never throws: a try that
+ * broke reads as "not_yet".
+ */
+export async function tryRefund(
+  session: Stripe.Checkout.Session,
+  refund: { newCents: number; totalCents: number }
+): Promise<RefundOutcome> {
+  try {
+    return await refundOutcome(live, session, refund);
+  } catch (err) {
+    console.error('[order-tracking] refund not reported', session.id, err);
+    return 'not_yet';
+  }
+}
+
+/**
+ * `tryRefund` as the webhook needs it: false when the refund was not sent and
+ * another try may work, so Stripe is asked to send its notice again. Never throws.
  */
 export async function trackRefund(
   session: Stripe.Checkout.Session,
   refund: { newCents: number; totalCents: number }
 ): Promise<boolean> {
-  try {
-    return await reportRefund(live, session, refund);
-  } catch (err) {
-    console.error('[order-tracking] refund not reported', session.id, err);
-    return false;
-  }
+  return (await tryRefund(session, refund)) !== 'not_yet';
 }
 
 export interface GoogleAdsPurchase {

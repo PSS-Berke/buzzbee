@@ -28,8 +28,10 @@ const REFUND_DAYS = 30;
  * Then it tells Google Analytics about any of those refunds the Stripe webhook
  * did not report (lib/order-alert.ts `reportMissedRefunds`). Google otherwise
  * hears of a refund from the webhook alone, and with the webhook down or never
- * set up, a refunded sale would stay in its revenue. The count is in the answer
- * under `refunds`. Like the housekeeping below, it cannot fail the run.
+ * set up, a refunded sale would stay in its revenue. An order whose buyer had
+ * their tracking erased (scripts/erase-person.mjs) is left out. The count is
+ * in the answer under `refunds`. Like the housekeeping below, it cannot fail
+ * the run.
  *
  * Last comes the daily housekeeping for the marketing tables
  * (lib/marketing-jobs.ts), which rides on this run because the site has no

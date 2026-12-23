@@ -18,8 +18,9 @@ import { itemFacts } from '../data/products';
 import { describeAttribution } from './attribution';
 import { gaPurchaseParams, gaRefundParams, metaItemsData, purchaseEventId, type TrackedOrder } from './event-shapes';
 import { metaContact, type OrderContact } from './order-events';
-import type { SavedRefund } from './order-queries';
+import type { RefundLine, SavedRefund } from './order-queries';
 // Types only, so nothing from the server-only modules is loaded here.
+import type { RefundInput } from './db';
 import type { RequestContext } from './request-context';
 import type { SendKey, SendOutcome, SendResult } from './send-once';
 import { syntheticClientId, type GaEventInput, type MetaEventInput } from './server-event-shapes';
@@ -266,6 +267,15 @@ export interface OrderSenders {
   sendMeta(opts: MetaEventInput): Promise<SendResult>;
   /** The state of a conversion's row in the log of sends, or null when there is none or it cannot be read. */
   sendState(key: SendRef): Promise<string | null>;
+  /**
+   * Is this order marked "do not report" (lib/order-queries.ts
+   * `ordersMarkedDoNotReport`)? Null when that cannot be read.
+   *
+   * Only a refund asks. A paid order is noted as counted on its Stripe
+   * payment, which the erase script cannot reach, so it is not counted again.
+   * A refund has no such note: the log of sends is all that says it was sent.
+   */
+  doNotReport(orderNumber: string): Promise<boolean | null>;
 }
 
 async function sendAndSettle(
@@ -362,24 +372,47 @@ export function refundRef(paymentId: string, totalRefundedCents: number): string
 /** Where every refund is filed in the log of sends: Google Analytics, under "refund". */
 export const REFUND_SEND = { platform: 'ga4', event: 'refund' } as const;
 
+/** How one try at reporting a refund ended (`refundOutcome`). */
+export type RefundOutcome =
+  /** Dealt with for good: Google has it, or it is a refund that is never sent. */
+  | 'done'
+  /** Google itself refused it. The same refund sent again would be refused again. */
+  | 'refused'
+  /** Not sent, and another try may work. */
+  | 'not_yet';
+
 /**
  * Take a refund off Google Analytics' revenue, once. Meta has no refund event.
  * `newCents` is what this refund gave back, `totalCents` everything refunded on
  * the payment so far.
  *
- * Returns false when it could not be sent and trying again may work, so the
- * webhook can ask Stripe to send the notice again. Google cannot tell a repeat
- * of a refund from a second refund, so unlike an order a refund is never sent
- * on the off chance: when the log of sends cannot be reached it waits.
+ * Google cannot tell a repeat of a refund from a second refund, so unlike an
+ * order a refund is never sent on the off chance: when the log of sends cannot
+ * be reached it waits ("not_yet").
  */
-export async function reportRefund(
+export async function refundOutcome(
   deps: OrderSenders,
   session: Stripe.Checkout.Session,
   refund: { newCents: number; totalCents: number }
-): Promise<boolean> {
+): Promise<RefundOutcome> {
   const m = session.metadata ?? {};
   // An order from before this tracking existed was never counted, so there is nothing to take off.
-  if (!m.order_number) return true;
+  if (!m.order_number) return 'done';
+
+  // An order marked "do not report": its buyer asked to be forgotten, and the
+  // erase script took their lines out of the log of sends. The log can no
+  // longer say that this refund was sent, so a repeat of Stripe's notice would
+  // send it a second time, with the buyer's Google id from the order's notes.
+  // Nothing is sent. Nothing is written down either: a new line under the
+  // buyer's payment would be a line about them again.
+  const marked = await deps.doNotReport(m.order_number);
+  // Not knowing waits, like everything else about a refund.
+  if (marked === null) return 'not_yet';
+  if (marked) {
+    console.log(`[order-tracking] refund on order ${m.order_number} not sent: marked do not report`);
+    return 'done';
+  }
+
   const order = toTrackedOrder(session);
   const paymentId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id;
   const key: SendKey = {
@@ -393,9 +426,9 @@ export async function reportRefund(
   if (skip) {
     console.log(`[order-tracking] refund on order ${order.id} not sent: ${skip}`);
     await deps.recordSkip(key, skip);
-    return true;
+    return 'done';
   }
-  if (!(refund.newCents > 0)) return true;
+  if (!(refund.newCents > 0)) return 'done';
 
   let answer: SendResult | undefined;
   const { state } = await deps.sendOnce(key, async () => {
@@ -408,12 +441,25 @@ export async function reportRefund(
   });
   // Another delivery of this notice claimed the refund first. Whether that is
   // the end of it depends on how the other one fared, so the log is asked.
-  if (state === 'duplicate') return refundSettled(await deps.sendState(key));
-  if (state !== 'failed') return true;
-  // Not sent. Worth another try, unless Google itself refused it: the same
-  // refund sent again would be refused again.
+  if (state === 'duplicate') return refundSettled(await deps.sendState(key)) ? 'done' : 'not_yet';
+  if (state !== 'failed') return 'done';
+  // Not sent. Worth another try, unless Google itself refused it.
   const refusedByGoogle = answer?.status !== undefined && answer.status >= 400 && answer.status < 500;
-  return refusedByGoogle;
+  return refusedByGoogle ? 'refused' : 'not_yet';
+}
+
+/**
+ * `refundOutcome` as the webhook needs it: false when the refund could not be
+ * sent and trying again may work, so the webhook can ask Stripe to send the
+ * notice again. True for a refund Google refused: Stripe repeating its notice
+ * would only have it refused again.
+ */
+export async function reportRefund(
+  deps: OrderSenders,
+  session: Stripe.Checkout.Session,
+  refund: { newCents: number; totalCents: number }
+): Promise<boolean> {
+  return (await refundOutcome(deps, session, refund)) !== 'not_yet';
 }
 
 /**
@@ -441,7 +487,7 @@ export function refundSettled(state: string | null | undefined): boolean {
 // webhook is down or was never set up, the sale stays in Google's revenue at
 // its full price. So the nightly order check looks through the refunds it has
 // just saved to our own tables and reports the ones the log of sends has no
-// finished line for, the same way the webhook would have (`reportRefund`).
+// finished line for, the same way the webhook would have (`refundOutcome`).
 //
 // The two must agree on what a refund is called, or both would send it. The
 // webhook reads two numbers off Stripe's notice: what this refund gave back,
@@ -450,6 +496,53 @@ export function refundSettled(state: string | null | undefined): boolean {
 // out from the payment's refunds in the order they were made. A notice that
 // arrives after all, days late, then finds its refund under the same name and
 // sends nothing.
+
+/** One refund on Stripe's list, as far as saving it goes. */
+export interface ListedRefund {
+  id: string;
+  payment_intent: string | { id: string } | null;
+  amount: number;
+  status: string | null;
+  reason: string | null;
+  /** When Stripe made it, in seconds. */
+  created: number;
+}
+
+/**
+ * Save each refund on a list from Stripe (`save` answers whether it was
+ * saved), and say whether our record is now whole: the list was read to its
+ * end, and every refund on it was saved. A refund on no payment is not an
+ * order's, and is passed over.
+ *
+ * The answer matters to the nightly check below. It adds up a payment's
+ * refunds, and a sum with one refund missing is a wrong sum, so it only works
+ * from a whole record. Never throws: a list that breaks off reads as "not whole".
+ */
+export async function saveListedRefunds(
+  listed: AsyncIterable<ListedRefund>,
+  save: (row: RefundInput) => Promise<boolean>
+): Promise<boolean> {
+  let whole = true;
+  try {
+    for await (const refund of listed) {
+      const paymentId = typeof refund.payment_intent === 'string' ? refund.payment_intent : refund.payment_intent?.id;
+      if (!paymentId) continue;
+      const saved = await save({
+        stripe_refund_id: refund.id,
+        stripe_payment_intent_id: paymentId,
+        amount_cents: refund.amount,
+        status: refund.status ?? 'pending',
+        reason: refund.reason ?? null,
+        refunded_at: new Date(refund.created * 1000).toISOString(),
+      });
+      if (!saved) whole = false;
+    }
+  } catch (err) {
+    console.error('[shop-record] could not list refunds', err instanceof Error ? err.message.slice(0, 200) : 'error');
+    return false;
+  }
+  return whole;
+}
 
 /** One refund the nightly check may have to report, with the numbers the webhook would have had for it. */
 export interface DueRefund {
@@ -463,12 +556,28 @@ export interface DueRefund {
   ref: string;
 }
 
+/** What our own record says about the recent refunds, before the log of sends is asked (`refundsDue`). */
+export interface RefundsDue {
+  /** Finished at Stripe: to be reported tonight unless the log already has them. Oldest first. */
+  due: DueRefund[];
+  /** Still on their way at Stripe. Named all the same: the webhook may have reported them the moment they were made. */
+  waiting: DueRefund[];
+  /** Recent refunds whose total is not certain. They have no name, and are left to the webhook. */
+  unsure: Array<{ paymentId: string; refundId: string }>;
+  /**
+   * The name of every refund on these payments whose total is certain: old
+   * ones, and ones that later failed, too. A line in the log under any other
+   * name on one of these payments can only be a refund from `unsure`.
+   */
+  named: string[];
+}
+
 /**
  * Of the refunds saved for some payments (lib/order-queries.ts
- * `refundsOfRefundedPayments`), the recent ones that can be reported tonight,
- * oldest first, each with the webhook's two numbers.
+ * `refundsOfRefundedPayments`), the recent ones, each with the webhook's two
+ * numbers where those are certain.
  *
- * Only a refund Stripe has finished is reported. One still on its way
+ * Only a refund Stripe has finished is reported (`due`). One still on its way
  * (`waiting`) is looked at again on a later night, once it has gone through or
  * failed. One that failed or was called off gave nothing back.
  *
@@ -485,9 +594,9 @@ export interface DueRefund {
  *   such a refund back out of the total, and whether it had done so yet when
  *   this one was made is not known
  * Both are rare. Google cannot tell a repeat of a refund from a second
- * refund, so here, as in `reportRefund`, a refund is never sent on a guess.
+ * refund, so here, as in `refundOutcome`, a refund is never sent on a guess.
  */
-export function refundsDue(saved: SavedRefund[]): { due: DueRefund[]; waiting: number; unsure: number } {
+export function refundsDue(saved: SavedRefund[]): RefundsDue {
   const byPayment = new Map<string, SavedRefund[]>();
   for (const refund of saved) {
     const others = byPayment.get(refund.paymentId);
@@ -497,49 +606,118 @@ export function refundsDue(saved: SavedRefund[]): { due: DueRefund[]; waiting: n
 
   const gaveNothingBack = (r: SavedRefund) => r.status === 'failed' || r.status === 'canceled';
   const found: Array<{ refund: DueRefund; madeAtSec: number }> = [];
-  let waiting = 0;
-  let unsure = 0;
+  const waiting: DueRefund[] = [];
+  const unsure: RefundsDue['unsure'] = [];
+  const named: string[] = [];
   for (const [paymentId, refunds] of byPayment) {
     for (const refund of refunds) {
-      if (!refund.recent || gaveNothingBack(refund)) continue;
-      if (refund.status !== 'succeeded') {
-        waiting++;
-        continue;
-      }
       const before = refunds.filter((r) => r !== refund && r.madeAtSec <= refund.madeAtSec);
-      if (before.some((r) => r.madeAtSec === refund.madeAtSec || gaveNothingBack(r))) {
-        unsure++;
+      const certain = !before.some((r) => r.madeAtSec === refund.madeAtSec || gaveNothingBack(r));
+      const totalCents = before.reduce((sum, r) => sum + r.amountCents, refund.amountCents);
+      const ref = refundRef(paymentId, totalCents);
+      if (certain) named.push(ref);
+
+      if (!refund.recent || gaveNothingBack(refund)) continue;
+      if (!certain) {
+        unsure.push({ paymentId, refundId: refund.refundId });
         continue;
       }
-      const totalCents = before.reduce((sum, r) => sum + r.amountCents, refund.amountCents);
-      found.push({
-        refund: {
-          paymentId,
-          refundId: refund.refundId,
-          newCents: refund.amountCents,
-          totalCents,
-          ref: refundRef(paymentId, totalCents),
-        },
-        madeAtSec: refund.madeAtSec,
-      });
+      const due: DueRefund = { paymentId, refundId: refund.refundId, newCents: refund.amountCents, totalCents, ref };
+      if (refund.status === 'succeeded') found.push({ refund: due, madeAtSec: refund.madeAtSec });
+      else waiting.push(due);
     }
   }
   found.sort((a, b) => a.madeAtSec - b.madeAtSec || (a.refund.refundId < b.refund.refundId ? -1 : 1));
-  return { due: found.map((f) => f.refund), waiting, unsure };
+  return { due: found.map((f) => f.refund), waiting, unsure, named };
 }
 
-/** What the nightly look at refunds works with, handed in so tests can swap each part. lib/order-alert.ts supplies the live ones. */
-export interface MissedRefundDeps {
+/**
+ * A refund that has been tried this many times, and that Google refused the
+ * last time, is not tried again. Google refuses what it cannot read, and the
+ * same refund sent a fourth time would read the same. Without this stop, such
+ * a refund would be tried every night for a month, at the front of the queue
+ * (the oldest goes first), ahead of refunds that can be sent.
+ */
+export const REFUND_TRIES_WHEN_REFUSED = 3;
+
+function givenUpOn(line: RefundLine): boolean {
+  const refused = line.state === 'failed' && line.status !== null && line.status >= 400 && line.status < 500;
+  return refused && line.attempts >= REFUND_TRIES_WHEN_REFUSED;
+}
+
+/**
+ * The recent refunds set against the log of sends: which are still to be
+ * reported (`missed`, oldest first), and how many are not, by reason. `lines`
+ * is every line the log holds for refunds on these payments
+ * (lib/order-queries.ts `refundLinesOfPayments`).
+ *
+ * A refund the log has a finished line for (`refundSettled`) is nobody's
+ * business any more, and is counted nowhere. That goes for one Stripe has not
+ * finished, too: the webhook reported it when it was made.
+ *
+ * A refund whose total is not certain has no name to look up. But a finished
+ * line on its payment, under a name that none of the payment's other refunds
+ * goes by, is taken to be such a refund: reported by the webhook, which had
+ * the total from Stripe. So each such line takes one off the count of
+ * `unsure`. What is left is worth a look by hand, and no more than that is
+ * said about it.
+ *
+ * `gaveUp` counts the refunds Google keeps refusing
+ * (`REFUND_TRIES_WHEN_REFUSED`). Their line in the log stays "failed", where
+ * the tracking health page shows it.
+ */
+export function refundsMissed(
+  saved: SavedRefund[],
+  lines: RefundLine[]
+): { missed: DueRefund[]; waiting: number; unsure: number; gaveUp: number } {
+  const { due, waiting, unsure, named } = refundsDue(saved);
+  const byName = new Map(lines.map((line) => [line.ref, line]));
+  const finished = (refund: DueRefund) => refundSettled(byName.get(refund.ref)?.state);
+
+  const missed: DueRefund[] = [];
+  let gaveUp = 0;
+  for (const refund of due) {
+    if (finished(refund)) continue;
+    const line = byName.get(refund.ref);
+    if (line && givenUpOn(line)) gaveUp++;
+    else missed.push(refund);
+  }
+
+  const certainNames = new Set(named);
+  let stillUnsure = 0;
+  for (const paymentId of new Set(unsure.map((refund) => refund.paymentId))) {
+    const onPayment = unsure.filter((refund) => refund.paymentId === paymentId).length;
+    const accountedFor = lines.filter(
+      (line) => line.paymentId === paymentId && refundSettled(line.state) && !certainNames.has(line.ref)
+    ).length;
+    stillUnsure += Math.max(onPayment - accountedFor, 0);
+  }
+
+  return { missed, waiting: waiting.filter((refund) => !finished(refund)).length, unsure: stillUnsure, gaveUp };
+}
+
+/**
+ * What the nightly look at refunds works with, handed in so tests can swap
+ * each part. lib/order-alert.ts supplies the live ones. `Order` is the paid
+ * order as Stripe holds it.
+ */
+export interface MissedRefundDeps<Order = Stripe.Checkout.Session> {
   /** Our own record of refunds (lib/order-queries.ts `refundsOfRefundedPayments`). */
   savedRefunds(days: number): Promise<SavedRefund[]>;
-  /** How the log of sends has each of these refunds, by its name there. A refund with no line is left out. */
-  sendStates(refs: string[]): Promise<Record<string, string>>;
+  /** Every line the log of sends has for refunds on these payments (lib/order-queries.ts `refundLinesOfPayments`). */
+  refundLines(paymentIds: string[]): Promise<RefundLine[]>;
   /**
-   * Report one refund the way the webhook does (lib/order-alert.ts
-   * `processRefund`). True when the refund is dealt with, false when another
-   * try may work.
+   * The paid order behind a payment, read from Stripe. Null when Stripe has
+   * none. Reading claims nothing and sends nothing, so the look may stop
+   * waiting for it at any moment.
    */
-  report(paymentId: string, refund: { newCents: number; totalCents: number }): Promise<boolean>;
+  orderOf(paymentId: string): Promise<Order | null>;
+  /**
+   * Report one refund on that order the way the webhook does
+   * (`refundOutcome`). Once begun it is always waited for: see
+   * `reportMissedRefundsWith`.
+   */
+  report(order: Order, refund: { newCents: number; totalCents: number }): Promise<RefundOutcome>;
   /** The time, passed in so tests can move the clock. */
   nowMs?: () => number;
 }
@@ -549,24 +727,30 @@ export interface MissedRefundLimits {
   days: number;
   /** The most refunds reported in one night. */
   atMost: number;
-  /** No refund is started once the look has taken this long, and none is waited on past it. */
+  /** How long the look may take. What it decides is whether another refund is started. */
   capMs: number;
+  /** A refund is only started while at least this much of `capMs` is left: the time one send can take. */
+  roomMs: number;
+  /** How long reading one order from Stripe may take before that refund is left for tomorrow. */
+  readMs: number;
 }
 
 /** What one night's look at refunds came to, for the cron's log. */
 export interface MissedRefundsResult {
-  /** Recent refunds the log of sends had no finished line for. */
+  /** Recent refunds the log of sends had no finished line for, and that are still tried. */
   missed: number;
   /** Of those, dealt with tonight: sent to Google, or deliberately not sent (a buyer who opted out, a staff order). */
   done: number;
-  /** Tried and not sent. Tomorrow night tries again. */
+  /** Tried and not sent: Google refused it or could not be reached, or Stripe did not answer. Tomorrow night tries again. */
   notYet: number;
   /** Not started tonight: over the nightly limit, or out of time. */
   left: number;
-  /** Refunds Stripe has not finished yet. */
+  /** Refunds Stripe has not finished yet, and that nobody has reported. */
   waiting: number;
-  /** Refunds left to the webhook, because their total is not certain (`refundsDue`). */
+  /** Refunds left to the webhook because their total is not certain, and that the log does not account for (`refundsMissed`). */
   unsure: number;
+  /** Refunds Google has refused so often that they are not tried again (`REFUND_TRIES_WHEN_REFUSED`). */
+  gaveUp: number;
   /** Set when the look itself broke off (the database could not be read). */
   failed?: true;
 }
@@ -596,44 +780,55 @@ async function inTime<T>(ms: number, work: Promise<T>): Promise<T> {
  * that was never claimed at all, is reported here.
  *
  * It is safe to run this next to the webhook, and to run it again. Each refund
- * goes through `reportRefund`, which claims the refund's line before it sends.
- * Whoever comes second, tonight or days later, finds the line and sends
+ * goes through `refundOutcome`, which claims the refund's line before it
+ * sends. Whoever comes second, tonight or days later, finds the line and sends
  * nothing.
  *
  * The work is bounded, because it rides on the nightly order check: at most
- * `atMost` refunds a night, and none started or waited on once `capMs` has
- * passed. What is left over is picked up the next night.
+ * `atMost` refunds a night, and none started unless `roomMs` of `capMs` is
+ * still left. What is left over is picked up the next night.
+ *
+ * A refund has two halves, and they are timed differently:
+ * - Reading its order from Stripe is dropped after `readMs`. Nothing has been
+ *   claimed by then, so nothing is lost: tomorrow night starts it afresh.
+ * - The send is never dropped. By then the refund's line is claimed, and the
+ *   request may be with Google. Walking away, with the server free to stop,
+ *   could leave the line saying "being sent" for good, and the next night
+ *   would take it over and send the refund a second time. The send ends by
+ *   itself: the log and Google's sender each have a time limit of their own.
+ * So the look can outlast `capMs` by one refund, and never by more.
  */
-export async function reportMissedRefundsWith(
-  deps: MissedRefundDeps,
+export async function reportMissedRefundsWith<Order>(
+  deps: MissedRefundDeps<Order>,
   limits: MissedRefundLimits
 ): Promise<MissedRefundsResult> {
   const now = deps.nowMs ?? Date.now;
   const stopAt = now() + limits.capMs;
-  const result: MissedRefundsResult = { missed: 0, done: 0, notYet: 0, left: 0, waiting: 0, unsure: 0 };
+  const result: MissedRefundsResult = { missed: 0, done: 0, notYet: 0, left: 0, waiting: 0, unsure: 0, gaveUp: 0 };
   try {
-    const { due, waiting, unsure } = refundsDue(await inTime(stopAt - now(), deps.savedRefunds(limits.days)));
-    result.waiting = waiting;
-    result.unsure = unsure;
-    if (!due.length) return result;
+    const saved = await inTime(stopAt - now(), deps.savedRefunds(limits.days));
+    // No recent refund, so nothing to hold against the log.
+    if (!saved.some((refund) => refund.recent)) return result;
 
-    const states = await inTime(stopAt - now(), deps.sendStates(due.map((r) => r.ref)));
-    const missed = due.filter((r) => !refundSettled(states[r.ref]));
-    result.missed = missed.length;
+    const lines = await inTime(stopAt - now(), deps.refundLines(saved.map((refund) => refund.paymentId)));
+    const { missed, waiting, unsure, gaveUp } = refundsMissed(saved, lines);
+    Object.assign(result, { missed: missed.length, waiting, unsure, gaveUp });
 
     let started = 0;
     for (const refund of missed.slice(0, Math.max(limits.atMost, 0))) {
-      const left = stopAt - now();
-      if (left <= 0) break;
+      if (stopAt - now() < limits.roomMs) break;
       started++;
-      let done = false;
+      let outcome: RefundOutcome = 'not_yet';
       try {
-        done = await inTime(left, deps.report(refund.paymentId, { newCents: refund.newCents, totalCents: refund.totalCents }));
+        const order = await inTime(limits.readMs, deps.orderOf(refund.paymentId));
+        // A payment Stripe has no order for was never counted, so there is nothing to take off.
+        outcome = order ? await deps.report(order, { newCents: refund.newCents, totalCents: refund.totalCents }) : 'done';
       } catch (err) {
         // One refund that cannot be reported must not stop the ones after it.
         console.error('[order-tracking] missed refund not reported', refund.ref, err instanceof Error ? err.name : 'error');
       }
-      if (done) result.done++;
+      // Refused by Google is not sent, whatever the webhook makes of it.
+      if (outcome === 'done') result.done++;
       else result.notYet++;
     }
     result.left = missed.length - started;

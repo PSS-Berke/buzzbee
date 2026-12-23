@@ -3,7 +3,7 @@ import type Stripe from 'stripe';
 import { stripeClient } from './stripe';
 import { sendAdminOrderEmail, type OrderPayload } from './email';
 import { mq } from './marketing-db';
-import { refundsOfRefundedPayments, sendStatesByRef } from './order-queries';
+import { refundLinesOfPayments, refundsOfRefundedPayments } from './order-queries';
 import { REFUND_SEND, reportMissedRefundsWith, type MissedRefundsResult } from './order-shapes';
 import { saveOrder, saveRefunds } from './shop-record';
 import {
@@ -11,6 +11,7 @@ import {
   toTrackedOrder,
   trackPurchase,
   trackRefund,
+  tryRefund,
   type GoogleAdsPurchase,
 } from './order-tracking';
 import type { TrackedOrder } from './event-shapes';
@@ -35,7 +36,8 @@ import { isProduction } from './request-context';
 // A refund has two callers: the Stripe webhook, when Stripe says a refund was
 // made, and the nightly order check, for a refund the webhook never reported
 // (`reportMissedRefunds`). The log of sends lets one of them take it off
-// Google's revenue.
+// Google's revenue. Neither reports a refund on an order that
+// scripts/erase-person.mjs left marked "do not report".
 
 function toOrderPayload(session: Stripe.Checkout.Session): OrderPayload {
   const customer = session.customer_details;
@@ -203,6 +205,14 @@ export async function processOrder(sessionId: string): Promise<OrderResult> {
   return { status: 'done', livemode, order, ads, emailed, paidAt };
 }
 
+/** The paid order a payment belongs to, as Stripe holds it. Null when Stripe has no order for it. */
+async function orderOfPayment(paymentIntentId: string): Promise<Stripe.Checkout.Session | null> {
+  const stripe = stripeClient();
+  const { data } = await stripe.checkout.sessions.list({ payment_intent: paymentIntentId, limit: 1 });
+  if (!data[0]) return null;
+  return stripe.checkout.sessions.retrieve(data[0].id, { expand: ORDER_EXPAND });
+}
+
 /**
  * Take a refund (full or partial) made in Stripe off the reported revenue, and
  * save it. `newCents` is what this refund gave back, `totalCents` everything
@@ -214,11 +224,10 @@ export async function processRefund(
   paymentIntentId: string,
   refund: { newCents: number; totalCents: number }
 ): Promise<boolean> {
-  const stripe = stripeClient();
   await saveRefunds({ payment_intent: paymentIntentId });
-  const { data } = await stripe.checkout.sessions.list({ payment_intent: paymentIntentId, limit: 1 });
-  if (!data[0]) return true;
-  return trackRefund(await stripe.checkout.sessions.retrieve(data[0].id, { expand: ORDER_EXPAND }), refund);
+  const session = await orderOfPayment(paymentIntentId);
+  if (!session) return true;
+  return trackRefund(session, refund);
 }
 
 /**
@@ -255,11 +264,21 @@ export async function finishMissedOrders(days: number): Promise<{ checked: numbe
 /** The nightly check reports at most this many refunds a night. A shop this size refunds a handful a month. */
 const MISSED_REFUNDS_A_NIGHT = 20;
 /**
- * The nightly look at refunds stops after this long. It shares its minute with
- * the order check before it and the housekeeping after it, and each refund
- * means three questions to Stripe and one send to Google.
+ * How long the nightly look at refunds may take. It shares its minute with the
+ * order check before it and the housekeeping after it, and each refund means
+ * two questions to Stripe and one send to Google.
  */
 const MISSED_REFUNDS_MS = 15_000;
+/**
+ * No refund is started with less than this left of that time: what Google's
+ * sender allows itself for one send (lib/ga-server.ts). A send that has begun
+ * is always waited for, so this is what keeps the look near its time. With
+ * fifteen seconds in all, refunds are started in the first five, which is a
+ * handful a night. More than that are picked up over the following nights.
+ */
+const ROOM_FOR_ONE_MS = 10_000;
+/** How long Stripe gets to hand over one order. Past that, the refund is left for tomorrow night. */
+const READ_ORDER_MS = 4000;
 
 /** "This table does not exist": no order has been saved yet, so there is no refund to look at. */
 function isMissingTable(err: unknown): boolean {
@@ -273,14 +292,18 @@ function isMissingTable(err: unknown): boolean {
  *
  * Call it after `saveRefunds` for the same days, and only when that answered
  * that every refund was saved: it reads the refunds from our own tables and
- * adds them up. Each one goes through `processRefund`, the webhook's own path, so
- * an order from a buyer who opted out, a staff order and a test order are left
- * out exactly as the webhook leaves them out, and a refund both hear of is
- * sent once (lib/order-shapes.ts `reportMissedRefundsWith` has the rules).
+ * adds them up. Each one is reported the way `processRefund` reports the
+ * webhook's (the order read from Stripe, then `tryRefund`), so an order from a
+ * buyer who opted out, a staff order, a test order and an order marked "do not
+ * report" are left out exactly as the webhook leaves them out, and a refund
+ * both hear of is sent once (lib/order-shapes.ts `reportMissedRefundsWith` has
+ * the rules).
  *
  * Live site only: a preview may share the database and the Stripe account, and
- * reports nothing. Never throws, and never takes more than a few seconds over
- * its cap, so it cannot fail or stall the nightly run it rides on.
+ * reports nothing. Never throws. It stops starting refunds in time to end
+ * within its own time. A refund that is already being sent is seen through, so
+ * on a night when Stripe, the database and Google are all slow it can run
+ * over, by one refund at most.
  */
 export async function reportMissedRefunds(days: number): Promise<{ ran: false } | ({ ran: true } & MissedRefundsResult)> {
   if (!isProduction()) return { ran: false };
@@ -294,14 +317,16 @@ export async function reportMissedRefunds(days: number): Promise<{ ran: false } 
           throw err;
         }
       },
-      sendStates: (refs) => sendStatesByRef(mq, REFUND_SEND, refs),
-      report: processRefund,
+      refundLines: (paymentIds) => refundLinesOfPayments(mq, REFUND_SEND, paymentIds),
+      orderOf: orderOfPayment,
+      report: tryRefund,
     },
-    { days, atMost: MISSED_REFUNDS_A_NIGHT, capMs: MISSED_REFUNDS_MS }
+    { days, atMost: MISSED_REFUNDS_A_NIGHT, capMs: MISSED_REFUNDS_MS, roomMs: ROOM_FOR_ONE_MS, readMs: READ_ORDER_MS }
   );
-  // A quiet night says nothing. `unsure` is worth a line too: such a refund is
-  // not reported from here, and somebody may want to check it in Google by hand.
-  if (result.missed || result.unsure || result.failed) {
+  // A quiet night says nothing. `unsure` and `gaveUp` are worth a line too:
+  // such a refund is not reported from here, and somebody may want to check it
+  // in Google by hand. Both count only what the log of sends cannot account for.
+  if (result.missed || result.unsure || result.gaveUp || result.failed) {
     console.log('[order-alert] nightly look at refunds', JSON.stringify(result));
   }
   return { ran: true, ...result };

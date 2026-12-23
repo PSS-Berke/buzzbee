@@ -2,7 +2,7 @@ import 'server-only';
 import type Stripe from 'stripe';
 import type { ResolvedLineItem } from '@/data/products';
 import { insertRefund, insertShopEvent, insertWebOrder } from './db';
-import { stepIsRecorded } from './order-shapes';
+import { saveListedRefunds, stepIsRecorded } from './order-shapes';
 import type { RequestContext } from './request-context';
 import { stripeClient } from './stripe';
 
@@ -108,37 +108,22 @@ export async function saveOrder(session: Stripe.Checkout.Session, paidAt: Date):
  * payments that are not in our orders table are left out. Never throws.
  *
  * Returns whether our record is now whole for `which`: Stripe's list was read
- * to its end and every refund on it was saved. False when a part is missing,
- * and off the live site, where nothing is saved. The nightly check that reports
- * missed refunds only works from a whole record: it adds up a payment's refunds
- * (lib/order-shapes.ts `refundsDue`), and a sum with one refund missing is a
- * wrong sum.
+ * to its end and every refund on it was saved (lib/order-shapes.ts
+ * `saveListedRefunds`). False when a part is missing, and off the live site,
+ * where nothing is saved. The nightly check that reports missed refunds only
+ * works from a whole record.
  */
 export async function saveRefunds(which: Pick<Stripe.RefundListParams, 'payment_intent' | 'created'>): Promise<boolean> {
   if (process.env.VERCEL_ENV !== 'production') return false;
-  let whole = true;
+  let listed: AsyncIterable<Stripe.Refund>;
   try {
-    for await (const refund of stripeClient().refunds.list({ ...which, limit: 100 })) {
-      const paymentIntentId =
-        typeof refund.payment_intent === 'string' ? refund.payment_intent : refund.payment_intent?.id;
-      if (!paymentIntentId) continue;
-      const saved = await save(`refund ${refund.id}`, () =>
-        insertRefund({
-          stripe_refund_id: refund.id,
-          stripe_payment_intent_id: paymentIntentId,
-          amount_cents: refund.amount,
-          status: refund.status ?? 'pending',
-          reason: refund.reason ?? null,
-          refunded_at: new Date(refund.created * 1000).toISOString(),
-        })
-      );
-      if (!saved) whole = false;
-    }
+    listed = stripeClient().refunds.list({ ...which, limit: 100 });
   } catch (err) {
+    // No Stripe key, say. Nothing was read, so the record is not known to be whole.
     console.error('[shop-record] could not list refunds', err);
     return false;
   }
-  return whole;
+  return saveListedRefunds(listed, (row) => save(`refund ${row.stripe_refund_id}`, () => insertRefund(row)));
 }
 
 /**

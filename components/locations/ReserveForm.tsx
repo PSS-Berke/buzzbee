@@ -136,8 +136,18 @@ export default function ReserveForm({
   // is used for the ticks on screen and nothing else: it is not copied into an
   // address, an event or the browser's storage. The booking itself carries
   // whatever is ticked when the visitor sends the form, as it always has.
+  //
+  // Only the form on /appointment reads it, which is where Compare's "Try
+  // these in the showroom" leads. The list stays in memory for as long as the
+  // visitor moves about the site without a full page load, and the home page's
+  // pop-up or a landing page's form, opened later, must not come up with beds
+  // ticked that nobody asked that form to tick. A visitor who reaches
+  // /appointment another way while the list is held (the header's link, say)
+  // does find them ticked: it is the page they would have been sent to, the
+  // beds are the ones they were just comparing, and every tick is in plain sight.
   const inAddress = useBedsInAddress();
-  const fromShopByFeel = bedsHeld(useHeldComparison());
+  const held = useHeldComparison();
+  const fromShopByFeel = variant === 'standard' && !inPopup ? bedsHeld(held) : [];
   const arrivedWith = inAddress.length ? inAddress : fromShopByFeel;
   // The visitor's own ticks, from the first box they touch. Null until then.
   const [ownTicks, setOwnTicks] = useState<string[] | null>(null);

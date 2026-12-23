@@ -12,7 +12,11 @@
 // reach what Stripe holds. It says so at the end.
 //
 // Each of the person's bookings is left marked "do not report": if staff later
-// record a showroom sale for it, nothing is sent to Google or Meta.
+// record a showroom sale for it, nothing is sent to Google or Meta. So is each
+// of their web orders: no refund on it is sent to Google from now on. Without
+// that, the nightly order check would find a refund's line gone from the log
+// and report the refund a second time. It also means a refund made later on
+// such an order does not come off the revenue Google shows.
 //
 // See what it would do, changing nothing:
 //   node --env-file=.env.local scripts/erase-person.mjs someone@example.com --dry-run
@@ -78,9 +82,14 @@ console.log(
     (refundLines ? ` (${plural(refundLines, 'of them for a refund', 'of them for refunds')})` : '')
 );
 console.log(`  ${plural(noteRefs.length, 'Google click id')} written in booking notes (the rest of the notes stays)`);
+// Said before the question, not only after: the markers are a change too.
 if (reservations.length) {
-  // Said before the question, not only after: the marker is a change too.
   console.log('\nEach booking is also left marked "do not report", so a later showroom sale is never sent to Google or Meta.');
+}
+if (orders.length) {
+  console.log(
+    `${reservations.length ? '' : '\n'}Each web order is also left marked "do not report", so no refund on it is sent to Google from now on.`
+  );
 }
 
 if (reservations.length + subscribes.length + orders.length === 0) {
@@ -88,7 +97,8 @@ if (reservations.length + subscribes.length + orders.length === 0) {
   process.exit(0);
 }
 
-if (contexts.length + outcomes.length + sends.length + noteRefs.length + found.unmarked.length === 0) {
+const unmarked = found.unmarked.length + found.unmarkedOrders.length;
+if (contexts.length + outcomes.length + sends.length + noteRefs.length + unmarked === 0) {
   console.log('\nNothing left to remove: this tracking was erased before.');
   process.exit(0);
 }
@@ -134,6 +144,11 @@ console.log(`→ ${plural(gone.notes, 'Google click id')} removed from booking n
 if (gone.markers) {
   console.log(
     `→ ${plural(gone.markers, 'booking')} marked "do not report", so a later showroom sale is never sent to Google or Meta`
+  );
+}
+if (gone.orderMarkers) {
+  console.log(
+    `→ ${plural(gone.orderMarkers, 'web order')} marked "do not report", so no refund on ${gone.orderMarkers === 1 ? 'it' : 'them'} is sent to Google from now on`
   );
 }
 
