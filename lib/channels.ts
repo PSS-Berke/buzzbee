@@ -21,7 +21,8 @@ import { CLICK_ID_KEYS, PAYMENT_HOSTS, UTM_VOCAB } from './tracking-config';
  * - a medium that names its channel outright (email, text message, social ad)
  *   is believed before the site it names
  * - AI assistants are found by their address, because they rarely tag links
- * - a search engine's mail, documents and sign-in pages are not its search page
+ * - a search engine's mail, documents, chat, sign-in and help pages are not its
+ *   search page
  * - coming back from a payment page is not a visit from another site
  * And one of Google's rules is left out: a campaign with "shop" in its name is
  * not a shopping ad here. This business runs none, and the name alone would put
@@ -144,11 +145,32 @@ const TWO_PART_ENDINGS = new Set(['co', 'com', 'net', 'org', 'ne', 'or', 'ac', '
 
 /**
  * The parts of a search engine's site that are not its search page: mail,
- * documents, the sign-in page and the like, by the first part of their address
- * ("mail" in "mail.google.com"). A link opened from one of those was passed on
- * by somebody; nobody searched for it.
+ * documents, chat, notes, photos, the sign-in and account pages, the help pages
+ * and the like, by the first part of their address ("mail" in
+ * "mail.google.com"). A link opened from one of those was passed on by
+ * somebody; nobody searched for it.
+ *
+ * News, maps, images, scholar and the camera search are left off on purpose:
+ * people do search there.
  */
-const NOT_SEARCH_PARTS = new Set(['mail', 'docs', 'drive', 'sites', 'classroom', 'business', 'accounts', 'calendar', 'meet']);
+const NOT_SEARCH_PARTS = new Set([
+  'mail',
+  'docs',
+  'drive',
+  'sites',
+  'classroom',
+  'business',
+  'accounts',
+  'calendar',
+  'meet',
+  'chat',
+  'keep',
+  'forms',
+  'photos',
+  'contacts',
+  'myaccount',
+  'support',
+]);
 
 /** A search engine found by its name inside a longer address, unless the address is one of its other services. */
 function unlessOtherService(kind: SourceKind | undefined, partsInFront: string[]): SourceKind | undefined {

@@ -7,7 +7,7 @@
 // request, so tests can check every rule with plain values: no server, no
 // network. Pure functions: the same input always gives the same output.
 
-import { clickIds, creditedTouch, sanitizeAttribution, type Attribution, type Touch } from './attribution';
+import { clickIds, sanitizeAttribution, type Attribution, type Touch } from './attribution';
 import { channelGroup, channelLabel, standsBack } from './channels';
 // Types only, so nothing from the server-only modules is loaded here.
 import type { ContextKind, TrackingContextInput } from './marketing-db';
@@ -210,25 +210,46 @@ export interface RequestFacts {
   nowMs?: number;
 }
 
+function sameArrival(a: Touch, b: Touch): boolean {
+  return a.at === b.at && a.landing === b.landing;
+}
+
+/**
+ * The arrivals a conversion came with, oldest first: the full list when the
+ * browser sent one, else the first and the latest it remembers (a page opened
+ * before the list was kept sends only those two). The credit and the saved row
+ * both read this one list, so a report made from the row finds the credit where
+ * it was put.
+ */
+function arrivals(attr: Attribution | undefined): Touch[] {
+  if (attr?.path?.length) return attr.path;
+  const { first, last } = attr ?? {};
+  if (first && last) return sameArrival(first, last) ? [last] : [first, last];
+  return [first, last].filter((t): t is Touch => Boolean(t));
+}
+
 /**
  * The arrival a conversion is credited to: the latest one that came from
  * somewhere other than a bookmark, one of our own emails or a payment page
  * (lib/channels.ts `standsBack`). A visitor who found us through an ad and came
  * back by typing the address still belongs to the ad.
  *
- * When every arrival in the list stood back, the last of them is credited. That
- * is the arrival a report by "the last ad or link" picks from the same list
+ * When every arrival stood back, the last of them is credited. That is the
+ * arrival a report by "the last ad or link" picks from the same arrivals
  * (lib/attribution-models.ts `creditPath`), so the saved row and the report
- * agree. With no list at all (an older page in the browser), the plain rule of
- * lib/attribution.ts decides.
+ * agree.
+ *
+ * The same rule holds when the browser sent no list, only the first and the
+ * latest arrival: the latest is credited, unless it stood back and the first
+ * did not. A buyer whose latest stored arrival is a return from PayPal still
+ * belongs to the ad that came first.
  */
 export function creditedArrival(attr: Attribution | undefined): Touch | undefined {
-  const path = attr?.path ?? [];
-  for (let i = path.length - 1; i >= 0; i--) {
-    if (!standsBack(path[i])) return path[i];
+  const sent = arrivals(attr);
+  for (let i = sent.length - 1; i >= 0; i--) {
+    if (!standsBack(sent[i])) return sent[i];
   }
-  if (path.length) return path[path.length - 1];
-  return creditedTouch(attr);
+  return sent.length ? sent[sent.length - 1] : undefined;
 }
 
 /** The newest arrival that carries a Meta click id, so the stand-in `_fbc` gets that click's own time. */
@@ -349,18 +370,6 @@ const MAX_INT = 2_147_483_647;
 
 function cut(value: string | null | undefined, max: number): string | null {
   return value ? value.slice(0, max) : null;
-}
-
-function sameArrival(a: Touch, b: Touch): boolean {
-  return a.at === b.at && a.landing === b.landing;
-}
-
-/** The arrivals to save: the full list when the browser sent one, else the first and latest it remembers. */
-function arrivals(attr: Attribution | undefined): Touch[] {
-  if (attr?.path?.length) return attr.path;
-  const { first, last } = attr ?? {};
-  if (first && last) return sameArrival(first, last) ? [last] : [first, last];
-  return [first, last].filter((t): t is Touch => Boolean(t));
 }
 
 /**

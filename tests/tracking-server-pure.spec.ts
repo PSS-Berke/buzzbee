@@ -444,9 +444,16 @@ test.describe('the visitor behind a request', () => {
     expect(creditedArrival({ path: [DIRECT, OWN_EMAIL] })).toEqual(OWN_EMAIL);
     // The list is believed before the two arrivals sent beside it.
     expect(creditedArrival({ first: DIRECT, last: OWN_EMAIL, path: [DIRECT] })).toEqual(DIRECT);
-    // An older browser page that sends no list.
+    // A page opened before the list was kept sends only the first and the
+    // latest arrival. The same rule, over those two.
     expect(creditedArrival({ first: GOOGLE_AD, last: META_AD })).toEqual(META_AD);
     expect(creditedArrival({ first: GOOGLE_AD })).toEqual(GOOGLE_AD);
+    expect(creditedArrival({ first: GOOGLE_AD, last: DIRECT })).toEqual(GOOGLE_AD);
+    expect(creditedArrival({ first: GOOGLE_AD, last: OWN_EMAIL })).toEqual(GOOGLE_AD);
+    expect(creditedArrival({ first: DIRECT, last: META_AD })).toEqual(META_AD);
+    expect(creditedArrival({ first: DIRECT, last: OWN_EMAIL })).toEqual(OWN_EMAIL);
+    expect(creditedArrival({ first: OWN_EMAIL, last: DIRECT })).toEqual(DIRECT);
+    expect(creditedArrival({ last: DIRECT })).toEqual(DIRECT);
     expect(creditedArrival(undefined)).toBeUndefined();
     expect(creditedArrival({})).toBeUndefined();
 
@@ -479,6 +486,35 @@ test.describe('the visitor behind a request', () => {
       expect(creditedArrival({ first: path[0], path }), name).toBe(path[share.index]);
       expect(creditedArrival({ first: path[0], last: path[path.length - 1], path }), name).toBe(path[share.index]);
     }
+
+    // The same with no list, as a page opened before the list was kept sends
+    // it. The row then saves the first and the latest arrival, and a report
+    // made from that row must find the credit where the row put it.
+    const pairs: Array<[Touch | undefined, Touch | undefined]> = [
+      [GOOGLE_AD, paypal],
+      [GOOGLE_AD, DIRECT],
+      [GOOGLE_AD, OWN_EMAIL],
+      [GOOGLE_AD, META_AD],
+      [GOOGLE_AD, GOOGLE_AD],
+      [DIRECT, paypal],
+      [paypal, DIRECT],
+      [DIRECT, OWN_EMAIL],
+      [search, adNoClickId],
+      [adNoClickId, paypal],
+      [GOOGLE_AD, undefined],
+      [undefined, paypal],
+    ];
+    for (const [first, last] of pairs) {
+      const ctx = contextFrom(facts({ attribution: { first, last } }));
+      const row = contextRowFrom('checkout', 'BB-2', ctx);
+      const name = JSON.stringify(row.touches.map((t) => channelLabel(t)));
+      const [share] = creditPath(row.touches, 'last');
+      const reported = row.touches[share.index];
+      expect(ctx.credited, name).toEqual(reported);
+      expect(row.channel, name).toBe(channelLabel(reported));
+      expect(row.channel_group, name).toBe(channelGroup(reported));
+      expect(row.landing, name).toBe(reported.landing);
+    }
   });
 
   test('coming back from a payment page never takes the credit from the ad before it', () => {
@@ -499,11 +535,26 @@ test.describe('the visitor behind a request', () => {
         expect(creditPath([GOOGLE_AD, from, DIRECT], 'last'), from.referrer).toEqual([{ index: 0, weight: 1 }]);
         expect(creditPath([GOOGLE_AD, from], 'first'), from.referrer).toEqual([{ index: 0, weight: 1 }]);
         expect(creditedArrival({ first: GOOGLE_AD, last: from, path: [GOOGLE_AD, from] }), from.referrer).toEqual(GOOGLE_AD);
+        // A page opened before this release sends no list, only the two arrivals.
+        expect(creditedArrival({ first: GOOGLE_AD, last: from }), from.referrer).toEqual(GOOGLE_AD);
       }
     }
     // With nothing else in the path it is all there is to credit, and it reads as a direct visit.
     expect(creditedArrival({ last: paypal, path: [paypal] })).toEqual(paypal);
     expect(contextFrom(facts({ attribution: { last: paypal, path: [paypal] } })).channelGroup).toBe('Direct');
+
+    // The same buyer on a page opened before this release: no list, only the
+    // first and the latest arrival. The ad keeps the credit in the saved row,
+    // and a report made from that row says the same.
+    const noList = contextFrom(facts({ attribution: { first: GOOGLE_AD, last: paypal } }));
+    expect(noList).toMatchObject({ credited: GOOGLE_AD, channel: 'Google ad', channelGroup: 'Paid Search' });
+    const row = contextRowFrom('checkout', 'BB-3', noList);
+    expect(row).toMatchObject({ channel: 'Google ad', channel_group: 'Paid Search', utm_campaign: 'sale', touches: [GOOGLE_AD, paypal] });
+    expect(creditPath(row.touches, 'last')).toEqual([{ index: 0, weight: 1 }]);
+    // A return that is all the browser remembers is still all there is to credit.
+    expect(creditedArrival({ last: paypal })).toEqual(paypal);
+    expect(creditedArrival({ first: paypal, last: paypal })).toEqual(paypal);
+    expect(contextFrom(facts({ attribution: { first: paypal } })).channelGroup).toBe('Direct');
 
     // Only a bare return stands back. Anything else that says where the visit came from makes it an arrival.
     expect(standsBack({ ...paypal, utm_source: 'paypal', utm_medium: 'referral' })).toBe(false);
@@ -864,7 +915,22 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['came from the Google sign-in page in the UK', { referrer: 'https://accounts.google.co.uk/' }, 'Referral'],
   ['came from Google Calendar', { referrer: 'https://calendar.google.com/calendar/u/0/r' }, 'Referral'],
   ['came from Google Meet', { referrer: 'https://meet.google.com/abc-defg-hij' }, 'Referral'],
+  ['came from Google Chat', { referrer: 'https://chat.google.com/room/AAAA' }, 'Referral'],
+  ['came from Google Keep', { referrer: 'https://keep.google.com/' }, 'Referral'],
+  ['came from a Google Form', { referrer: 'https://forms.google.com/' }, 'Referral'],
+  ['came from a shared Google Photos album', { referrer: 'https://photos.google.com/share/1' }, 'Referral'],
+  ['came from Google Contacts', { referrer: 'https://contacts.google.com/' }, 'Referral'],
+  ['came from the Google account page', { referrer: 'https://myaccount.google.com/' }, 'Referral'],
+  ["came from Google's help pages", { referrer: 'https://support.google.com/business/answer/1' }, 'Referral'],
+  ['came from Yahoo Calendar', { referrer: 'https://calendar.yahoo.com/' }, 'Referral'],
   ['Gmail written into a link by hand', { utm_source: 'mail.google.com' }, 'Referral'],
+  // Where people do search stays search. Google's own list names its news,
+  // camera search and app store pages; maps and scholar go by Google's name.
+  ['came from Google News', { referrer: 'https://news.google.com/' }, 'Organic Search'],
+  ['came from Google Maps', { referrer: 'https://maps.google.com/maps' }, 'Organic Search'],
+  ['came from Google Scholar', { referrer: 'https://scholar.google.com/' }, 'Organic Search'],
+  ['came from Google Lens', { referrer: 'https://lens.google.com/' }, 'Organic Search'],
+  ['came from the Google Play store', { referrer: 'https://play.google.com/store' }, 'Organic Search'],
   // Google's own list files Google Sites, by its full address, under social.
   ['came from a Google Sites page', { referrer: 'https://sites.google.com/view/sleep-tips' }, 'Organic Social'],
   ['came from Instagram', { referrer: 'https://l.instagram.com/' }, 'Organic Social'],

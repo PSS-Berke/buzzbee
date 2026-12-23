@@ -72,8 +72,10 @@ export interface RequestContext {
   attribution?: Attribution;
   /**
    * The arrival this conversion is credited to: the latest that was not direct,
-   * not our own link and not a return from a payment page. For an opted-out
-   * visitor it holds no ad click id either.
+   * not our own link and not a return from a payment page (when every arrival
+   * was one of those, the last of them). The rule is the same whether the
+   * browser sent its whole list of arrivals or only the first and the latest.
+   * For an opted-out visitor it holds no ad click id either.
    */
   credited?: Touch;
   /** Plain name of that arrival, e.g. "Instagram ad". Right for an opted-out visitor too. */
