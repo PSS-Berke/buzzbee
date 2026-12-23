@@ -37,6 +37,7 @@ export default function DreamSlide({ active }: { active: boolean }) {
   return (
     <div
       data-slide="dream"
+      data-track-zone="hero_dream"
       data-scene
       data-active={on}
       className="relative w-full overflow-hidden bg-navy-dark text-white"
@@ -108,6 +109,7 @@ export default function DreamSlide({ active }: { active: boolean }) {
           <div className="scene-reveal mt-6 flex flex-col gap-3 sm:flex-row" style={order(5)}>
             <Link
               href={`/products/${dream.slug}`}
+              data-track="hero_see_dream"
               className="inline-flex min-h-11 items-center justify-center gap-2 rounded-full bg-gold px-7 py-3 font-semibold text-navy transition-colors hover:bg-gold-light"
             >
               See the Dream
@@ -115,6 +117,7 @@ export default function DreamSlide({ active }: { active: boolean }) {
             </Link>
             <a
               href="#quick-book"
+              data-track="hero_try_in_elmhurst"
               className="inline-flex min-h-11 items-center justify-center rounded-full border-2 border-white/40 px-7 py-3 font-semibold text-white transition-colors hover:border-gold"
             >
               Try it in Elmhurst

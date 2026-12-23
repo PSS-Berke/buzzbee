@@ -203,8 +203,11 @@ export default function ShopByFeelPage() {
       c.includes(slug) ? c.filter((s) => s !== slug) : c.length >= MAX_COMPARE ? c : [...c, slug],
     );
 
+  // Clicks on this page are counted by a fixed name per link and nothing else.
+  // What someone picked ("My back bothers me") and which beds it matched say
+  // something about their body, so neither is ever part of a name.
   return (
-    <div className="min-h-screen bg-[#faf8f5] linen-texture relative">
+    <div data-track-zone="shop_by_feel" className="min-h-screen bg-[#faf8f5] linen-texture relative">
       {/* Warm ambient glow - like soft lamplight */}
       <div
         className="fixed inset-0 pointer-events-none z-0"
@@ -326,6 +329,7 @@ export default function ShopByFeelPage() {
                         <div className="mt-auto flex gap-2 pt-5">
                           <Link
                             href={`/products/${p.slug}`}
+                            data-track="shop_by_feel_view"
                             className="inline-flex min-h-11 flex-1 items-center justify-center gap-1.5 rounded-full bg-navy px-4 text-sm font-medium text-white hover:bg-navy-light"
                           >
                             View<span className="sr-only"> {p.name}</span>
@@ -353,17 +357,23 @@ export default function ShopByFeelPage() {
               {matches.length > RESULTS_SHOWN && (
                 <p className="mt-4 text-sm text-gray-600">
                   {matches.length - RESULTS_SHOWN} more also fit.{' '}
-                  <Link href={compareHref(matches.slice(0, MAX_COMPARE).map((m) => m.product.slug))} className="font-semibold text-navy underline">
+                  <Link
+                    href={compareHref(matches.slice(0, MAX_COMPARE).map((m) => m.product.slug))}
+                    data-track="shop_by_feel_compare_top"
+                    className="font-semibold text-navy underline"
+                  >
                     Compare your top {MAX_COMPARE}
                   </Link>{' '}
                   or{' '}
-                  <Link href="/products" className="font-semibold text-navy underline">
+                  <Link href="/products" data-track="shop_by_feel_browse_all" className="font-semibold text-navy underline">
                     browse them all
                   </Link>
                   .
                 </p>
               )}
-              <StudioGoNudge className="mt-6" />
+              <div data-track="shop_by_feel_studio_go" className="mt-6">
+                <StudioGoNudge />
+              </div>
             </>
           )}
         </section>
@@ -374,6 +384,7 @@ export default function ShopByFeelPage() {
           <div className="flex flex-col sm:flex-row items-center justify-center gap-6">
             <Link
               href="/compare"
+              data-track="shop_by_feel_build_comparison"
               className="inline-flex items-center gap-2 px-6 py-3 bg-navy text-white rounded-full font-medium hover:bg-navy-light transition-colors"
             >
               Build your own comparison
@@ -381,6 +392,7 @@ export default function ShopByFeelPage() {
             </Link>
             <Link
               href="/quiz"
+              data-track="shop_by_feel_quiz"
               className="inline-flex items-center gap-2 text-gray-600 hover:text-navy transition-colors"
             >
               Or take our full sleep quiz
@@ -429,6 +441,7 @@ export default function ShopByFeelPage() {
             ) : (
               <Link
                 href={compareHref(compare)}
+                data-track="shop_by_feel_compare"
                 className="inline-flex min-h-11 items-center gap-2 rounded-full bg-navy px-6 text-sm font-semibold text-white hover:bg-navy-dark"
               >
                 Compare {compared.length}

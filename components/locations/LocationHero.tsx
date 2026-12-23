@@ -11,7 +11,7 @@ export default function LocationHero() {
   };
 
   return (
-    <section className="relative bg-navy text-white overflow-hidden">
+    <section data-track-zone="store_hero" className="relative bg-navy text-white overflow-hidden">
       <div className="absolute top-0 right-0 w-[400px] h-[400px] bg-gold/10 blur-3xl rounded-full -translate-y-1/3 translate-x-1/4" aria-hidden="true" />
 
       <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-16 pb-20 md:pt-24 md:pb-28">
@@ -91,7 +91,7 @@ export default function LocationHero() {
               <p className="text-xs text-gray-400 uppercase tracking-wide mb-1">Visits</p>
               <p className="text-sm text-white">
                 Walk-ins welcome ·{' '}
-                <Link href="/appointment" className="text-gold underline">
+                <Link href="/appointment" data-track="store_hero_book" className="text-gold underline">
                   Book a visit
                 </Link>
               </p>

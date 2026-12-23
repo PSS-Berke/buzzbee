@@ -3,7 +3,7 @@ import { Sparkles, Clock, CheckCircle } from 'lucide-react';
 
 export default function SleepQuizCTA() {
   return (
-    <section className="py-20 relative overflow-hidden">
+    <section data-track-zone="home_quiz" className="py-20 relative overflow-hidden">
       {/* Organic background shapes */}
       <div className="absolute top-0 left-0 w-[400px] h-[400px] bg-gold/10 blob-shape blur-3xl -translate-y-1/2 -translate-x-1/3" />
       <div className="absolute bottom-0 right-0 w-[300px] h-[300px] bg-navy/5 blob-shape-alt blur-3xl translate-y-1/2 translate-x-1/3" />
@@ -42,6 +42,7 @@ export default function SleepQuizCTA() {
 
             <Link
               href="/quiz"
+              data-track="home_quiz"
               className="inline-flex items-center gap-2 bg-navy hover:bg-navy-light text-white font-semibold px-8 py-4 rounded-full transition-all hover:scale-105"
             >
               Find Your Perfect Mattress

@@ -50,7 +50,7 @@ const content: WhyContent = {
     { label: 'Feels', value: 'Soft, medium or firm' },
     { label: 'Delivery', value: 'Free' },
   ],
-  button: { href: `/products/${product.slug}`, label: `See the ${product.name}` },
+  button: { href: `/products/${product.slug}`, label: `See the ${product.name}`, track: 'hero_see_studio_12' },
 };
 
 export default function Studio12WhySlide({ active }: { active: boolean }) {

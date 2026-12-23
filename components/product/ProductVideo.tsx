@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { Pause, Play } from 'lucide-react';
+import { trackVideo } from '@/lib/events';
 
 interface ProductVideoProps {
   src: string;
@@ -17,12 +18,20 @@ interface ProductVideoProps {
  * the file is never fetched for visitors who don't reach it
  * (`preload="none"`). Visitors who prefer reduced motion get the poster frame
  * and start it themselves. The pause button satisfies WCAG 2.2.2.
+ *
+ * A start is counted only when the visitor presses play, once per page view,
+ * under one name for every bed. The clip starting by itself is never counted:
+ * nobody chose to watch it. That is also why the site-wide video listener
+ * (components/analytics/SiteTracker.tsx) leaves every silent loop alone, and
+ * why the video carries no data-video-id for it: the listener cannot tell the
+ * visitor's press from the page's own start, and this component can.
  */
 export default function ProductVideo({ src, poster, productName }: ProductVideoProps) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const [playing, setPlaying] = useState(false);
   // Once the visitor pauses, scrolling back into view must not restart it
   const userPausedRef = useRef(false);
+  const startCountedRef = useRef(false);
 
   useEffect(() => {
     const video = videoRef.current;
@@ -56,6 +65,10 @@ export default function ProductVideo({ src, poster, productName }: ProductVideoP
     if (video.paused) {
       userPausedRef.current = false;
       void video.play();
+      if (!startCountedRef.current) {
+        startCountedRef.current = true;
+        trackVideo('start', { video_id: 'product_explainer', placement: 'product_page' });
+      }
     } else {
       userPausedRef.current = true;
       video.pause();
