@@ -176,7 +176,10 @@ test('cart purchase reports every step once, with products and value', async ({ 
   await expect.poll(() => names(sent)).toContain('google:view_cart');
 
   await page.goto('/checkout');
-  await page.locator('input[type="email"]').first().fill('shopper@example.com');
+  // The checkout's own box, by its name: until the cart has loaded, the only
+  // email box on the page is the newsletter's in the footer, and on a slow
+  // machine "the first one" typed there and the checkout never went through.
+  await page.getByLabel('Email Address', { exact: true }).fill('shopper@example.com');
   // One button for phones, one for desktop; press the one showing.
   await page.getByRole('button', { name: 'Proceed to Secure Payment' }).locator('visible=true').click();
   await page.waitForURL('**/checkout/success**');
