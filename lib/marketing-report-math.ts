@@ -1,0 +1,1392 @@
+// Every number on the marketing overview (/admin/marketing) is worked out here,
+// from the plain rows lib/marketing-report-queries.ts reads. One place, so the
+// tiles, the table and the charts cannot disagree, and nothing here needs a
+// database or a server, so tests/tracking-reports.spec.ts checks each rule with
+// plain values.
+//
+// What each number means:
+// - Bookings: bookings made in the period (by when the form was sent, not the
+//   day of the visit).
+// - Showed up: of those, the ones staff marked "showed" or "bought".
+// - Bought: the ones staff marked "bought".
+// - Showroom sales: what those buyers paid in the showroom. A booking that
+//   ended in a website order is left out here, because that order is already
+//   in Online sales.
+// - Online orders: website orders paid in the period.
+// - Online sales: the goods on those orders after discounts and refunds. No
+//   tax, no shipping, so the tax handed back with a refund is not taken off the
+//   goods either.
+// - Signups: email signups in the period.
+// - Ad spend: what the ad platforms' exports say was spent on those days.
+// - Cost per booking: ad spend divided by bookings, wherever there is spend.
+//
+// A day is a showroom day (Chicago). Money stays in whole cents until the
+// moment it is shown.
+
+import type { Touch } from './attribution';
+import { creditPath, type AttributionModel } from './attribution-models';
+import { CHANNEL_GROUPS, channelGroup, isDirect, type ChannelGroup } from './channels';
+// Types only, so nothing from the server-only module is loaded here.
+import type { AdSpendRow } from './marketing-db';
+import type { BookingReportRow, OrderReportRow, OriginColumns, SignupReportRow } from './marketing-report-queries';
+import { REPORT_TZ } from './tracking-config';
+
+// ── What the page's address may ask for ─────────────────────────────────────
+
+export const RANGES = [
+  { key: '7', label: '7 days', days: 7 },
+  { key: '30', label: '30 days', days: 30 },
+  { key: '90', label: '90 days', days: 90 },
+  { key: '365', label: '12 months', days: 365 },
+] as const;
+export type RangeKey = (typeof RANGES)[number]['key'];
+
+/** Which visit gets the credit for a booking or an order (lib/attribution-models.ts). */
+export const CREDITS = [
+  { key: 'last', label: 'Last ad or link' },
+  { key: 'first', label: 'First visit' },
+  { key: 'linear', label: 'Shared' },
+] as const satisfies ReadonlyArray<{ key: AttributionModel; label: string }>;
+
+/** What the table can be broken down by. */
+export const DIMENSIONS = [
+  { key: 'channel', label: 'Channel' },
+  { key: 'campaign', label: 'Campaign' },
+  { key: 'ad', label: 'Ad' },
+  { key: 'keyword', label: 'Keyword' },
+  { key: 'landing', label: 'Landing page' },
+  { key: 'page', label: 'Booking page' },
+  { key: 'device', label: 'Device' },
+  { key: 'state', label: 'State' },
+] as const;
+export type DimensionKey = (typeof DIMENSIONS)[number]['key'];
+
+/** The numbers on the tiles and in the table, in the order they are shown. */
+export const COLUMNS = [
+  { key: 'bookings', label: 'Bookings', money: false },
+  { key: 'showed', label: 'Showed up', money: false },
+  { key: 'bought', label: 'Bought', money: false },
+  { key: 'showroom', label: 'Showroom sales', money: true },
+  { key: 'orders', label: 'Online orders', money: false },
+  { key: 'online', label: 'Online sales', money: true },
+  { key: 'signups', label: 'Signups', money: false },
+  { key: 'spend', label: 'Ad spend', money: true },
+  { key: 'cost', label: 'Cost per booking', money: true },
+] as const;
+export type ColumnKey = (typeof COLUMNS)[number]['key'];
+export type SortKey = ColumnKey | 'name';
+
+export interface ReportParams {
+  range: RangeKey;
+  credit: AttributionModel;
+  by: DimensionKey;
+  sort: SortKey;
+  dir: 'asc' | 'desc';
+  /** The address asks for the sample. Whether it is shown is decided by lib/marketing-reports.ts. */
+  demo: boolean;
+}
+
+export const DEFAULT_PARAMS: ReportParams = {
+  range: '30',
+  credit: 'last',
+  by: 'channel',
+  sort: 'bookings',
+  dir: 'desc',
+  demo: false,
+};
+
+type RawParams = Record<string, string | string[] | undefined>;
+
+function oneOf<T extends string>(value: string | string[] | undefined, allowed: readonly T[], fallback: T): T {
+  const v = Array.isArray(value) ? value[0] : value;
+  return allowed.find((a) => a === v) ?? fallback;
+}
+
+/**
+ * The one reading of the page's address. Whatever is typed there, the answer
+ * is made only of the fixed words above: an unknown word becomes the default.
+ * Nothing from the address travels any further than this.
+ */
+export function parseReportParams(raw: RawParams | undefined): ReportParams {
+  const r = raw ?? {};
+  const sort = oneOf<SortKey>(r.sort, ['name', ...COLUMNS.map((c) => c.key)], DEFAULT_PARAMS.sort);
+  return {
+    range: oneOf(r.range, RANGES.map((x) => x.key), DEFAULT_PARAMS.range),
+    credit: oneOf(r.credit, CREDITS.map((x) => x.key), DEFAULT_PARAMS.credit),
+    by: oneOf(r.by, DIMENSIONS.map((x) => x.key), DEFAULT_PARAMS.by),
+    sort,
+    // A name reads best A to Z, a number biggest first.
+    dir: oneOf(r.dir, ['asc', 'desc'] as const, sort === 'name' ? 'asc' : 'desc'),
+    demo: (Array.isArray(r.demo) ? r.demo[0] : r.demo) === '1',
+  };
+}
+
+/**
+ * Whether the made-up sample may be shown, given Vercel's name for where the
+ * code is running. Anywhere but the live site: there, only real numbers belong.
+ */
+export function sampleAllowed(vercelEnv: string | undefined): boolean {
+  return vercelEnv !== 'production';
+}
+
+/** The address of the overview with these settings. Only fixed words go into it, and a default is left out. */
+export function reportHref(params: ReportParams, change: Partial<ReportParams> = {}): string {
+  const p = { ...params, ...change };
+  const query = new URLSearchParams();
+  if (p.range !== DEFAULT_PARAMS.range) query.set('range', p.range);
+  if (p.credit !== DEFAULT_PARAMS.credit) query.set('credit', p.credit);
+  if (p.by !== DEFAULT_PARAMS.by) query.set('by', p.by);
+  const usualDir = p.sort === 'name' ? 'asc' : 'desc';
+  if (p.sort !== DEFAULT_PARAMS.sort) query.set('sort', p.sort);
+  if (p.dir !== usualDir) query.set('dir', p.dir);
+  if (p.demo) query.set('demo', '1');
+  const text = query.toString();
+  return text ? `/admin/marketing?${text}` : '/admin/marketing';
+}
+
+// ── Showroom days ───────────────────────────────────────────────────────────
+
+const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'] as const;
+
+let chicagoClock: Intl.DateTimeFormat | undefined;
+
+/** The date, weekday and hour in Chicago at one moment. Made once: building the formatter is the slow part. */
+function clock(): Intl.DateTimeFormat {
+  chicagoClock ??= new Intl.DateTimeFormat('en-US', {
+    timeZone: REPORT_TZ,
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    weekday: 'short',
+    hour: '2-digit',
+    hourCycle: 'h23',
+  });
+  return chicagoClock;
+}
+
+export interface ShowroomTime {
+  /** YYYY-MM-DD. */
+  day: string;
+  /** 0 is Monday, 6 is Sunday. */
+  weekday: number;
+  /** 0 to 23. */
+  hour: number;
+}
+
+/**
+ * Where a moment falls on the showroom's own calendar and clock. A booking sent
+ * at 11:30 at night in Chicago belongs to that day, although the server's clock
+ * (UTC) already shows the next one. Undefined for a time that cannot be read.
+ */
+export function showroomTime(at: Date | string): ShowroomTime | undefined {
+  const date = at instanceof Date ? at : new Date(at);
+  if (Number.isNaN(date.getTime())) return undefined;
+  const parts: Record<string, string> = {};
+  for (const p of clock().formatToParts(date)) parts[p.type] = p.value;
+  const weekday = WEEKDAYS.findIndex((w) => w === parts.weekday);
+  return {
+    day: `${parts.year}-${parts.month}-${parts.day}`,
+    weekday: weekday < 0 ? 0 : weekday,
+    hour: Number(parts.hour) % 24,
+  };
+}
+
+/** The showroom day a moment falls on, YYYY-MM-DD. */
+export function showroomDay(at: Date | string): string | undefined {
+  return showroomTime(at)?.day;
+}
+
+function dayNumber(day: string): number {
+  const [y, m, d] = day.split('-').map(Number);
+  return Math.round(Date.UTC(y, m - 1, d) / 86_400_000);
+}
+
+/** The day `n` days after `day` (before it when `n` is negative). Calendar days, so a clock change cannot shift it. */
+export function addDays(day: string, n: number): string {
+  return new Date((dayNumber(day) + n) * 86_400_000).toISOString().slice(0, 10);
+}
+
+/**
+ * The same day of the month `n` months later (earlier when `n` is negative).
+ * In a shorter month it is that month's last day: a month before Mar 31 is
+ * Feb 28.
+ */
+export function addMonths(day: string, n: number): string {
+  const [y, m, d] = day.split('-').map(Number);
+  const first = new Date(Date.UTC(y, m - 1 + n, 1));
+  const length = new Date(Date.UTC(first.getUTCFullYear(), first.getUTCMonth() + 1, 0)).getUTCDate();
+  first.setUTCDate(Math.min(d, length));
+  return first.toISOString().slice(0, 10);
+}
+
+/** How many calendar days `to` is after `from`. */
+export function daysBetween(from: string, to: string): number {
+  return dayNumber(to) - dayNumber(from);
+}
+
+/** Every day from `from` to `to`, both included. */
+export function daysIn(from: string, to: string): string[] {
+  const out: string[] = [];
+  for (let n = 0, last = daysBetween(from, to); n <= last; n++) out.push(addDays(from, n));
+  return out;
+}
+
+export interface Periods {
+  /** First and last day of the period shown. Today is the last day, and is still filling up. */
+  from: string;
+  to: string;
+  /** The same number of days just before it, for "compared with". */
+  prevFrom: string;
+  prevTo: string;
+  days: number;
+}
+
+/** The period for a range ("30 days" is today and the 29 days before it) and the equally long period before that. */
+export function reportPeriods(range: RangeKey, now: Date): Periods {
+  const days = RANGES.find((r) => r.key === range)?.days ?? 30;
+  const to = showroomDay(now) ?? now.toISOString().slice(0, 10);
+  const from = addDays(to, -(days - 1));
+  const prevTo = addDays(from, -1);
+  return { from, to, prevFrom: addDays(prevTo, -(days - 1)), prevTo, days };
+}
+
+// ── One booking, order or signup, ready to count ────────────────────────────
+
+/** Bookings whose tracking record is missing, and anything made in a staff browser, get a row of their own. */
+export const UNKNOWN = 'Unknown';
+export const STAFF = 'Entered by staff';
+export type GroupName = ChannelGroup | typeof UNKNOWN | typeof STAFF;
+
+/**
+ * How a channel is named on screen. The site sorts visits into the buckets of
+ * lib/channels.ts, which carry Google Analytics' names so the numbers can be
+ * laid next to Google's. Most of those read plainly ("Paid Search", "Email").
+ * These six do not tell a shop owner what is in them, so they are spelled out.
+ */
+const GROUP_LABELS: Partial<Record<GroupName, string>> = {
+  Display: 'Banner ads',
+  'Paid Other': 'Other ads',
+  Referral: 'Link on another site',
+  Direct: 'Typed the address or a bookmark',
+  Offline: 'QR codes, mailers, TV',
+  Own: 'Our own emails and print',
+};
+
+/** The name a channel is shown under. */
+export function groupLabel(group: GroupName): string {
+  return GROUP_LABELS[group] ?? group;
+}
+
+/** Only the fields a report reads from an arrival. */
+type Origin = Pick<
+  Touch,
+  | 'utm_source'
+  | 'utm_medium'
+  | 'utm_campaign'
+  | 'utm_content'
+  | 'utm_term'
+  | 'utm_id'
+  | 'campaign_id'
+  | 'ad_id'
+  | 'referrer'
+  | 'landing'
+>;
+
+/**
+ * What is saved about the arrival the site credited: its ad tags, the site it
+ * came from and the page it landed on (the columns of `tracking_context`).
+ */
+const SAVED_FIELDS = [
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_content',
+  'utm_term',
+  'utm_id',
+  'campaign_id',
+  'ad_id',
+  'referrer',
+  'landing',
+] as const satisfies ReadonlyArray<keyof Origin>;
+/** Each of those columns holds at most this much of the arrival's own value (lib/request-shapes.ts). */
+const SAVED_CHARS = 200;
+
+export interface Conversion {
+  kind: 'booking' | 'order' | 'signup';
+  /** Showroom day, YYYY-MM-DD. */
+  day: string;
+  /** The exact moment, ISO. */
+  at: string;
+  /** known: we can say where it came from. staff: made in a staff browser. unknown: nothing was saved. */
+  origin: 'known' | 'staff' | 'unknown';
+  /** Every arrival, oldest first. May be empty. */
+  path: Touch[];
+  /** What was saved as the credited arrival. Used when there is no path. */
+  stored: Origin;
+  storedGroup: GroupName;
+  /** The plain name saved with it, e.g. "Google ad". */
+  storedChannel: string | null;
+  page: string | null;
+  device: string | null;
+  region: string | null;
+  /** A booking that staff marked "showed" or "bought". */
+  showed: boolean;
+  /** A booking that staff marked "bought". */
+  bought: boolean;
+  /** Cents paid in the showroom for it. */
+  showroomCents: number;
+  /** Cents of goods on an online order, after discounts and refunds. */
+  onlineCents: number;
+}
+
+function text(value: string | null | undefined): string | undefined {
+  const v = typeof value === 'string' ? value.trim() : '';
+  return v || undefined;
+}
+
+function storedOrigin(row: OriginColumns): Origin {
+  const out: Origin = {};
+  for (const f of SAVED_FIELDS) {
+    const v = text(row[f]);
+    if (v) out[f] = v;
+  }
+  return out;
+}
+
+const GROUP_NAMES = new Set<string>(CHANNEL_GROUPS);
+
+/**
+ * The broad channel of a plain name saved before the broad channel itself was
+ * (online orders kept only the name). The names are the ones `channelLabel` in
+ * lib/channels.ts gives out.
+ */
+export function groupFromChannelName(name: string | null | undefined, tags: Origin = {}): GroupName {
+  const n = text(name)?.toLowerCase();
+  const tagged = Boolean(tags.utm_source || tags.utm_medium);
+  // "source / medium" is the raw ad tags shown as a name. The tags saved next to it say more than its wording.
+  if (n && !(tagged && n.includes(' / '))) {
+    if (n === 'google ad' || n === 'microsoft (bing) ad') return 'Paid Search';
+    if (n.endsWith(' ad')) return 'Paid Social';
+    if (n.includes('search (not an ad)')) return 'Organic Search';
+    if (n.endsWith('(not an ad)')) return 'Organic Social';
+    if (n.includes('(ai assistant)') || n === 'ai assistant') return 'AI Assistant';
+    if (n === 'email') return 'Email';
+    if (n === 'text message') return 'SMS';
+    if (n === 'yelp' || n.startsWith('link on ')) return 'Referral';
+    if (n.startsWith('direct visit')) return 'Direct';
+  }
+  // Any other name is an offline piece ("QR code", "Mailer") or one this list
+  // does not know. The tags saved next to it say which.
+  if (tagged) return channelGroup(tags);
+  return n ? 'Referral' : UNKNOWN;
+}
+
+function baseConversion(kind: Conversion['kind'], row: OriginColumns & { day: string; at: string }): Conversion {
+  const stored = storedOrigin(row);
+  const hasOwnTags = Boolean(text(row.channel) || stored.utm_source || stored.utm_medium || stored.utm_campaign);
+  // A booking has no tags of its own to fall back on. An order and a signup do.
+  const origin = row.internal ? 'staff' : row.tracked || (kind !== 'booking' && hasOwnTags) ? 'known' : 'unknown';
+  const savedGroup = text(row.channel_group);
+  return {
+    kind,
+    day: row.day,
+    at: row.at,
+    origin,
+    path: origin === 'known' ? row.touches : [],
+    stored,
+    storedGroup:
+      origin === 'staff'
+        ? STAFF
+        : origin === 'unknown'
+          ? UNKNOWN
+          : savedGroup && GROUP_NAMES.has(savedGroup)
+            ? (savedGroup as ChannelGroup)
+            : groupFromChannelName(row.channel, stored),
+    storedChannel: text(row.channel) ?? null,
+    page: text(row.page) ?? null,
+    device: text(row.device) ?? null,
+    region: text(row.region) ?? null,
+    showed: false,
+    bought: false,
+    showroomCents: 0,
+    onlineCents: 0,
+  };
+}
+
+function wholeCents(value: number | null | undefined): number {
+  return typeof value === 'number' && Number.isFinite(value) ? Math.round(value) : 0;
+}
+
+/**
+ * The goods on one online order after its discount and refunds. No tax and no
+ * shipping.
+ *
+ * A refund is one amount of money, and part of it is the tax (and sometimes the
+ * shipping) that went back with it. Those were never counted as sales, so they
+ * are not taken off the goods: only the goods' share of the refund is, which is
+ * the same share the goods were of what the customer paid. Refunding the whole
+ * payment takes off all the goods. A refund is told to Google the same way
+ * (`gaRefundParams` in lib/event-shapes.ts).
+ *
+ * When what the customer paid is not known, the whole refund is taken off the
+ * goods, and never below nothing.
+ */
+export function onlineSaleCents(
+  order: Pick<OrderReportRow, 'subtotal_cents' | 'discount_cents' | 'refunded_cents'> & { total_cents?: number | null }
+): number {
+  const goods = Math.max(0, wholeCents(order.subtotal_cents) - wholeCents(order.discount_cents));
+  const refunded = Math.max(0, wholeCents(order.refunded_cents));
+  const paid = wholeCents(order.total_cents);
+  const goodsBack = paid > 0 ? Math.round(goods * Math.min(1, refunded / paid)) : refunded;
+  return Math.max(0, goods - goodsBack);
+}
+
+/** Turn the rows of the three tables into one list, each with the facts the numbers are built from. */
+export function toConversions(rows: {
+  bookings?: BookingReportRow[] | null;
+  orders?: OrderReportRow[] | null;
+  signups?: SignupReportRow[] | null;
+}): Conversion[] {
+  const out: Conversion[] = [];
+  for (const b of rows.bookings ?? []) {
+    const bought = b.outcome === 'sold';
+    out.push({
+      ...baseConversion('booking', b),
+      showed: bought || b.outcome === 'showed',
+      bought,
+      showroomCents: bought && b.paid_via === 'showroom' ? Math.max(0, wholeCents(b.sale_cents)) : 0,
+    });
+  }
+  for (const o of rows.orders ?? []) out.push({ ...baseConversion('order', o), onlineCents: onlineSaleCents(o) });
+  for (const s of rows.signups ?? []) out.push(baseConversion('signup', s));
+  return out;
+}
+
+// ── Who gets the credit ─────────────────────────────────────────────────────
+
+export interface Credit {
+  /** The share of the booking, order or signup this arrival gets. The shares of one add up to 1. */
+  weight: number;
+  group: GroupName;
+  /** The arrival that earned it. Missing for a staff entry and for one with no record. */
+  touch?: Touch;
+  /** This is the arrival the site itself credited when the booking was made, so the channel and name saved then describe it. */
+  saved?: boolean;
+}
+
+/**
+ * Where in a visitor's list of arrivals the one the site credited sits, or -1
+ * when none of them is it. The saved columns are a copy of that arrival's tags,
+ * referring site and landing page, so it is found by comparing them. When two
+ * arrivals look alike the later one is taken, because the site credits the
+ * latest arrival that came from somewhere.
+ */
+function savedArrival(conv: Conversion): number {
+  for (let i = conv.path.length - 1; i >= 0; i--) {
+    const touch = conv.path[i];
+    if (SAVED_FIELDS.every((f) => text(touch[f])?.slice(0, SAVED_CHARS) === conv.stored[f])) return i;
+  }
+  return -1;
+}
+
+/**
+ * Stands in for an ad click id that was removed from our records. Only ever
+ * shown to the credit rule, never counted, shown or sent anywhere.
+ */
+const CLICK_ID_REMOVED: Touch = { gclid: 'removed' };
+
+/**
+ * Share one booking, order or signup between the arrivals that led to it.
+ * - "last": the arrival the site itself credited when it happened, which is the
+ *   latest one that was not direct and not one of our own links
+ * - "first": the earliest such arrival
+ * - "linear": an equal share for each of them
+ * With no list of arrivals, all of it goes to the channel saved with it. A
+ * staff entry and one with no record at all are never shared out.
+ *
+ * The credited arrival's channel was saved at the time, while the ad click id
+ * was still there to go by. Click ids are removed from our records after 100
+ * days, and what is left of an ad visit can look like an ordinary link, or like
+ * a bookmark when the ad's link carried no tags. So the credited arrival is
+ * found in the list by the tags and landing page saved with it, it keeps its
+ * saved channel under every rule, and the rule is shown it as an arrival that
+ * came from somewhere. Any other arrival is sorted into its channel here, from
+ * what is left of it.
+ *
+ * When no arrival in the list is the saved one, the list cannot be trusted to
+ * be this booking's story. Then the saved record, which the site worked out
+ * with everything in hand, takes all of it under every rule.
+ */
+export function creditsFor(conv: Conversion, model: AttributionModel): Credit[] {
+  if (conv.origin !== 'known') return [{ weight: 1, group: conv.storedGroup }];
+  const whole: Credit[] = [{ weight: 1, group: conv.storedGroup, touch: conv.stored, saved: true }];
+  if (!conv.path.length) return whole;
+
+  const fromWhatIsLeft = (index: number, weight: number): Credit => ({
+    weight,
+    group: channelGroup(conv.path[index]),
+    touch: conv.path[index],
+  });
+  // Nothing usable was saved next to the list: every arrival is sorted here.
+  if (conv.storedGroup === UNKNOWN) return creditPath(conv.path, model).map((s) => fromWhatIsLeft(s.index, s.weight));
+
+  const at = savedArrival(conv);
+  if (at < 0) return whole;
+  const saved: Credit = { weight: 1, group: conv.storedGroup, touch: conv.path[at], saved: true };
+  if (model === 'last') return [saved];
+
+  // The rule lets a direct visit stand back behind every other arrival. The
+  // credited arrival must not be taken for one because its click id is gone.
+  const cameFromSomewhere = conv.storedGroup !== 'Direct' && conv.storedGroup !== 'Own';
+  const asTheSiteSawIt = conv.path.map((touch, i) =>
+    i === at && cameFromSomewhere && isDirect(touch) ? { ...touch, ...CLICK_ID_REMOVED } : touch
+  );
+  return creditPath(asTheSiteSawIt, model).map(({ index, weight }) =>
+    index === at ? { ...saved, weight } : fromWhatIsLeft(index, weight)
+  );
+}
+
+/**
+ * Split an amount of cents by shares so that every part is a whole cent and the
+ * parts add up to exactly the amount. Each part is rounded down, then the cents
+ * left over go one each to the parts that lost the most.
+ */
+export function splitCents(cents: number, weights: number[]): number[] {
+  const total = wholeCents(cents);
+  if (!weights.length) return [];
+  const sum = weights.reduce((a, b) => a + b, 0) || 1;
+  const exact = weights.map((w) => (total * w) / sum);
+  const parts = exact.map((x) => Math.floor(x + 1e-9));
+  let left = total - parts.reduce((a, b) => a + b, 0);
+  const order = exact
+    .map((x, i) => ({ i, lost: x - parts[i] }))
+    .sort((a, b) => b.lost - a.lost || a.i - b.i);
+  for (let k = 0; left > 0 && order.length; k = (k + 1) % order.length, left--) parts[order[k].i] += 1;
+  return parts;
+}
+
+// ── Ad platforms and campaigns ──────────────────────────────────────────────
+
+const PLATFORM_WORDS: Record<string, string> = {
+  google: 'google',
+  adwords: 'google',
+  gads: 'google',
+  youtube: 'google',
+  meta: 'meta',
+  facebook: 'meta',
+  fb: 'meta',
+  instagram: 'meta',
+  ig: 'meta',
+  an: 'meta',
+  msg: 'meta',
+  messenger: 'meta',
+  th: 'meta',
+  threads: 'meta',
+  bing: 'microsoft',
+  microsoft: 'microsoft',
+  msn: 'microsoft',
+  tiktok: 'tiktok',
+  x: 'x',
+  twitter: 'x',
+  linkedin: 'linkedin',
+  pinterest: 'pinterest',
+  snapchat: 'snapchat',
+  snap: 'snapchat',
+  reddit: 'reddit',
+  nextdoor: 'nextdoor',
+  yelp: 'yelp',
+};
+
+const PLATFORM_LABELS: Record<string, string> = {
+  google: 'Google Ads',
+  meta: 'Meta',
+  microsoft: 'Microsoft Ads',
+  tiktok: 'TikTok',
+  x: 'X',
+  linkedin: 'LinkedIn',
+  pinterest: 'Pinterest',
+  snapchat: 'Snapchat',
+  reddit: 'Reddit',
+  nextdoor: 'Nextdoor',
+  yelp: 'Yelp',
+};
+
+/** Where a platform's ads usually land, for spend no tracked visit can place. */
+const PLATFORM_GROUPS: Record<string, ChannelGroup> = {
+  google: 'Paid Search',
+  microsoft: 'Paid Search',
+  meta: 'Paid Social',
+  tiktok: 'Paid Social',
+  x: 'Paid Social',
+  linkedin: 'Paid Social',
+  pinterest: 'Paid Social',
+  snapchat: 'Paid Social',
+  reddit: 'Paid Social',
+  nextdoor: 'Paid Social',
+};
+
+const PAID_GROUPS = new Set<GroupName>(['Paid Search', 'Paid Social', 'Paid Shopping', 'Display', 'Paid Other']);
+
+/**
+ * One short name per ad platform, however it was written: "Google Ads",
+ * "google" and "adwords" are all `google`; "Facebook", "ig" and "Meta Ads" are
+ * all `meta`. A name this list does not know is kept, lower case.
+ */
+export function platformName(raw: string | null | undefined): string | undefined {
+  const words = text(raw)?.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+  if (!words) return undefined;
+  const whole = words.replace(/ /g, '');
+  const bare = whole.replace(/ads?$/, '') || whole;
+  return PLATFORM_WORDS[whole] ?? PLATFORM_WORDS[bare] ?? PLATFORM_WORDS[words.split(' ')[0]] ?? whole;
+}
+
+/** How a platform is shown on screen. */
+export function platformLabel(platform: string): string {
+  return PLATFORM_LABELS[platform] ?? platform;
+}
+
+/** The ad platform an arrival came through: by its click id when it has one, else by the name in its tags. */
+export function adPlatform(t: Touch | undefined): string | undefined {
+  if (!t) return undefined;
+  if (t.gclid || t.gbraid || t.wbraid || t.dclid || t.gad_source || t.gad_campaignid) return 'google';
+  if (t.msclkid) return 'microsoft';
+  if (t.fbclid) return 'meta';
+  if (t.ttclid) return 'tiktok';
+  if (t.twclid) return 'x';
+  if (t.li_fat_id) return 'linkedin';
+  if (t.epik) return 'pinterest';
+  if (t.sccid) return 'snapchat';
+  if (t.rdt_cid) return 'reddit';
+  return platformName(t.utm_source);
+}
+
+/** The same, for a saved plain name ("Google ad") when no arrival is left to read a click id from. */
+function platformFromChannelName(name: string | null): string | undefined {
+  const n = name?.toLowerCase() ?? '';
+  if (!n.endsWith(' ad')) return undefined;
+  return platformName(n.slice(0, -3).replace(/\(.*?\)/g, ' ').replace(/ or .*$/, ''));
+}
+
+function lower(value: string | null | undefined): string | undefined {
+  return text(value)?.toLowerCase();
+}
+
+/**
+ * What ties an arrival to a line of ad spend: the campaign's id when the link
+ * carried one (utm_id, Meta's campaign_id, Google's gad_campaignid), else the
+ * campaign's name. Lower case, as the spend table keeps it.
+ */
+export function campaignKey(t: Touch | undefined): string | undefined {
+  if (!t) return undefined;
+  return lower(t.utm_id) ?? lower(t.campaign_id) ?? lower(t.gad_campaignid) ?? lower(t.utm_campaign);
+}
+
+export interface SpendCampaign {
+  platform: string;
+  /** The campaign's id, else its name, lower case. */
+  key: string;
+  name: string | null;
+  cents: number;
+}
+
+/** Ad spend added up per campaign, with the two ways a visit can be matched to one. */
+export interface SpendBook {
+  campaigns: SpendCampaign[];
+  totalCents: number;
+  find(platform: string | undefined, t: Touch | undefined): SpendCampaign | undefined;
+}
+
+/**
+ * Add the daily spend rows up per campaign. A visit finds its campaign on the
+ * same platform by id first (any of the three ids its link may carry), then by
+ * name, so an export that lists the campaign by id and a link that only names
+ * it still meet.
+ */
+export function spendBook(rows: AdSpendRow[] | null | undefined): SpendBook {
+  const byKey = new Map<string, SpendCampaign>();
+  const byName = new Map<string, SpendCampaign>();
+  let totalCents = 0;
+  for (const row of rows ?? []) {
+    const platform = platformName(row.platform) ?? 'other';
+    const key = lower(row.campaign_key) ?? lower(row.campaign) ?? '';
+    const cents = wholeCents(row.cost_cents);
+    totalCents += cents;
+    const id = `${platform}|${key}`;
+    let campaign = byKey.get(id);
+    if (!campaign) {
+      campaign = { platform, key, name: null, cents: 0 };
+      byKey.set(id, campaign);
+    }
+    campaign.cents += cents;
+    const name = text(row.campaign);
+    // Rows arrive newest first, so the first name seen is the campaign's current one.
+    if (name && !campaign.name) campaign.name = name;
+    if (name && !byName.has(`${platform}|${name.toLowerCase()}`)) byName.set(`${platform}|${name.toLowerCase()}`, campaign);
+  }
+  return {
+    campaigns: [...byKey.values()],
+    totalCents,
+    find(platform, t) {
+      if (!platform || !t) return undefined;
+      for (const id of [lower(t.utm_id), lower(t.campaign_id), lower(t.gad_campaignid)]) {
+        const hit = id ? byKey.get(`${platform}|${id}`) : undefined;
+        if (hit) return hit;
+      }
+      const name = lower(t.utm_campaign);
+      return name ? (byKey.get(`${platform}|${name}`) ?? byName.get(`${platform}|${name}`)) : undefined;
+    },
+  };
+}
+
+function creditPlatform(conv: Conversion, credit: Credit): string | undefined {
+  return adPlatform(credit.touch) ?? (credit.saved ? platformFromChannelName(conv.storedChannel) : undefined);
+}
+
+/**
+ * The channel each campaign's spend belongs to. A campaign sits in the channel
+ * its own tracked visits came in under (a Google campaign tagged as banner ads
+ * is Display, not Paid Search). A campaign nobody arrived through yet sits
+ * where its platform's ads usually land.
+ */
+function spendGroups(convs: Conversion[], book: SpendBook): Map<SpendCampaign, ChannelGroup> {
+  const seen = new Map<SpendCampaign, Map<ChannelGroup, number>>();
+  for (const conv of convs) {
+    if (conv.origin !== 'known') continue;
+    for (const touch of conv.path) {
+      const campaign = book.find(adPlatform(touch), touch);
+      const group = channelGroup(touch);
+      if (!campaign || !PAID_GROUPS.has(group)) continue;
+      const counts = seen.get(campaign) ?? new Map<ChannelGroup, number>();
+      counts.set(group, (counts.get(group) ?? 0) + 1);
+      seen.set(campaign, counts);
+    }
+  }
+  const out = new Map<SpendCampaign, ChannelGroup>();
+  for (const campaign of book.campaigns) {
+    const usual = PLATFORM_GROUPS[campaign.platform] ?? 'Paid Other';
+    let best = usual;
+    let bestCount = 0;
+    for (const [group, count] of seen.get(campaign) ?? []) {
+      if (count > bestCount || (count === bestCount && group === usual)) {
+        best = group;
+        bestCount = count;
+      }
+    }
+    out.set(campaign, best);
+  }
+  return out;
+}
+
+// ── The numbers ─────────────────────────────────────────────────────────────
+
+/** One line of numbers. The four amounts of money are in cents. */
+export interface Metrics {
+  bookings: number;
+  showed: number;
+  bought: number;
+  showroom: number;
+  orders: number;
+  online: number;
+  signups: number;
+  /** Null where spend cannot be told apart at this level (the platforms report it per campaign, not per page or device). */
+  spend: number | null;
+  /** Null where there is no spend, or no booking to divide it by. */
+  cost: number | null;
+}
+
+export interface ReportRow extends Metrics {
+  key: string;
+  label: string;
+  /** A second, smaller line: a campaign's platform and id. */
+  detail?: string;
+}
+
+function emptyMetrics(): Metrics {
+  return { bookings: 0, showed: 0, bought: 0, showroom: 0, orders: 0, online: 0, signups: 0, spend: null, cost: null };
+}
+
+/** Shares like a third add up to 0.9999999 in a computer. This puts them back. */
+function tidy(n: number): number {
+  return Math.round(n * 1e6) / 1e6;
+}
+
+/** Ad spend divided by bookings. Null without spend, and null without a booking to divide by. */
+export function costPerBooking(spendCents: number | null, bookings: number): number | null {
+  if (!spendCents || spendCents <= 0 || bookings <= 0) return null;
+  return Math.round(spendCents / bookings);
+}
+
+function finish(m: Metrics): void {
+  m.bookings = tidy(m.bookings);
+  m.showed = tidy(m.showed);
+  m.bought = tidy(m.bought);
+  m.orders = tidy(m.orders);
+  m.signups = tidy(m.signups);
+  m.cost = costPerBooking(m.spend, m.bookings);
+}
+
+/**
+ * The totals of a period. `spendCents` is null when the spend could not be
+ * read. These do not depend on who gets the credit: every booking counts once.
+ */
+export function totals(convs: Conversion[], spendCents: number | null): Metrics {
+  const m = emptyMetrics();
+  for (const c of convs) {
+    if (c.kind === 'booking') {
+      m.bookings += 1;
+      if (c.showed) m.showed += 1;
+      if (c.bought) m.bought += 1;
+      m.showroom += c.showroomCents;
+    } else if (c.kind === 'order') {
+      m.orders += 1;
+      m.online += c.onlineCents;
+    } else {
+      m.signups += 1;
+    }
+  }
+  m.spend = spendCents;
+  finish(m);
+  return m;
+}
+
+const NOT_TAGGED = 'Not tagged';
+const NOT_RECORDED = 'Not recorded';
+
+const DEVICE_LABELS: Record<string, string> = { phone: 'Phone', tablet: 'Tablet', desktop: 'Desktop' };
+
+let countryNames: Intl.DisplayNames | undefined;
+
+/**
+ * A saved region ("US-IL") as the table shows it: the state for a visitor in
+ * the United States ("IL"), the country for anyone else ("Canada").
+ */
+export function stateLabel(region: string | null | undefined): string {
+  const m = /^([A-Z]{2})-([A-Z0-9]{1,3})$/.exec(text(region)?.toUpperCase() ?? '');
+  if (!m) return NOT_RECORDED;
+  if (m[1] === 'US') return m[2];
+  try {
+    countryNames ??= new Intl.DisplayNames(['en'], { type: 'region' });
+    return countryNames.of(m[1]) ?? m[1];
+  } catch {
+    return m[1];
+  }
+}
+
+interface RowId {
+  key: string;
+  label: string;
+  detail?: string;
+}
+
+/**
+ * The campaign row a share of credit lands in.
+ *
+ * Only an ad visit can belong to a campaign that was paid for. An ordinary
+ * post, an email or a mailer may carry the very same campaign name on the same
+ * platform ("spring sale" on Facebook), and it must not land on the ad
+ * campaign's row: it would be counted as bought with that row's spend and make
+ * its cost per booking look better than it is. So anything that is not an ad
+ * gets a row of its own, with its channel written under the name.
+ */
+function campaignRow(conv: Conversion, credit: Credit, book: SpendBook): RowId {
+  const t = credit.touch;
+  const key = campaignKey(t);
+  if (!key) return { key: 'none', label: NOT_TAGGED };
+  const name = text(t?.utm_campaign);
+  const id = text(t?.utm_id) ?? text(t?.campaign_id) ?? text(t?.gad_campaignid);
+  const label = name ?? id ?? key;
+  const withDetail = (rowKey: string, first: string | undefined): RowId => {
+    const detail = [first, name && id ? id : undefined].filter(Boolean).join(' · ');
+    return { key: rowKey, label, ...(detail ? { detail } : {}) };
+  };
+
+  if (!PAID_GROUPS.has(credit.group)) {
+    return withDetail(`n:${credit.group}|${key}`, credit.group === UNKNOWN ? undefined : groupLabel(credit.group));
+  }
+  const platform = creditPlatform(conv, credit);
+  const matched = book.find(platform, t);
+  if (matched) return spendCampaignRow(matched);
+  return withDetail(`c:${platform ?? ''}|${key}`, platform ? platformLabel(platform) : undefined);
+}
+
+function spendCampaignRow(c: SpendCampaign): RowId {
+  const detail = [platformLabel(c.platform), c.name && c.name.toLowerCase() !== c.key ? c.key : undefined]
+    .filter(Boolean)
+    .join(' · ');
+  return { key: `c:${c.platform}|${c.key}`, label: c.name ?? c.key, detail };
+}
+
+function channelRow(group: GroupName): RowId {
+  return { key: `g:${group}`, label: groupLabel(group) };
+}
+
+/** Which row of the table a share of credit lands in. */
+function rowFor(conv: Conversion, credit: Credit, by: DimensionKey, book: SpendBook): RowId {
+  if (conv.origin === 'staff') return { key: 'staff', label: STAFF };
+  if (conv.origin === 'unknown') return { key: 'unknown', label: UNKNOWN };
+  const t = credit.touch;
+  switch (by) {
+    case 'channel':
+      // An order that kept a campaign name but nothing to tell its channel by joins the other unknowns.
+      return credit.group === UNKNOWN ? { key: 'unknown', label: UNKNOWN } : channelRow(credit.group);
+    case 'campaign':
+      return campaignRow(conv, credit, book);
+    case 'ad': {
+      const name = text(t?.utm_content);
+      const id = text(t?.ad_id);
+      if (!name && !id) return { key: 'none', label: NOT_TAGGED };
+      return { key: `a:${name ?? ''}|${id ?? ''}`, label: name ?? id ?? '', ...(name && id ? { detail: id } : {}) };
+    }
+    case 'keyword': {
+      const term = text(t?.utm_term);
+      return term ? { key: `k:${term.toLowerCase()}`, label: term } : { key: 'none', label: NOT_TAGGED };
+    }
+    case 'landing': {
+      const landing = text(t?.landing);
+      return landing ? { key: `l:${landing}`, label: landing } : { key: 'none', label: NOT_RECORDED };
+    }
+    case 'page':
+      return conv.page ? { key: `p:${conv.page}`, label: conv.page } : { key: 'none', label: NOT_RECORDED };
+    case 'device': {
+      const device = conv.device?.toLowerCase();
+      return device && DEVICE_LABELS[device]
+        ? { key: `d:${device}`, label: DEVICE_LABELS[device] }
+        : { key: 'none', label: NOT_RECORDED };
+    }
+    case 'state': {
+      const label = stateLabel(conv.region);
+      return { key: label === NOT_RECORDED ? 'none' : `s:${label}`, label };
+    }
+  }
+}
+
+/** Spend can be placed per channel and per campaign. A page, a device or a keyword has no spend of its own. */
+export function spendSplitsBy(by: DimensionKey): boolean {
+  return by === 'channel' || by === 'campaign';
+}
+
+/**
+ * The table: one row per channel (or campaign, ad, keyword, page, device or
+ * state), with each booking, order and signup shared out by the credit rule.
+ * Ad spend joins its channel or its campaign, and a campaign that was paid for
+ * but brought nobody still gets a row, so no spend goes missing. `spend` is
+ * null when the spend could not be read: then no row has any, and the caller
+ * says so (`Overview.table.unread`).
+ */
+export function groupRows(
+  convs: Conversion[],
+  spend: AdSpendRow[] | null | undefined,
+  opts: { credit: AttributionModel; by: DimensionKey }
+): ReportRow[] {
+  const book = spendBook(spend);
+  const rows = new Map<string, ReportRow>();
+  const rowOf = (id: RowId): ReportRow => {
+    let row = rows.get(id.key);
+    if (!row) {
+      row = { ...id, ...emptyMetrics() };
+      rows.set(id.key, row);
+    }
+    return row;
+  };
+
+  for (const conv of convs) {
+    const credits = creditsFor(conv, opts.credit);
+    const weights = credits.map((c) => c.weight);
+    const showroom = splitCents(conv.showroomCents, weights);
+    const online = splitCents(conv.onlineCents, weights);
+    credits.forEach((credit, i) => {
+      const row = rowOf(rowFor(conv, credit, opts.by, book));
+      if (conv.kind === 'booking') {
+        row.bookings += credit.weight;
+        if (conv.showed) row.showed += credit.weight;
+        if (conv.bought) row.bought += credit.weight;
+        row.showroom += showroom[i];
+      } else if (conv.kind === 'order') {
+        row.orders += credit.weight;
+        row.online += online[i];
+      } else {
+        row.signups += credit.weight;
+      }
+    });
+  }
+
+  if (spend && spendSplitsBy(opts.by)) {
+    const groups = opts.by === 'channel' ? spendGroups(convs, book) : undefined;
+    for (const campaign of book.campaigns) {
+      const group = groups?.get(campaign);
+      const row = rowOf(group ? channelRow(group) : spendCampaignRow(campaign));
+      row.spend = (row.spend ?? 0) + campaign.cents;
+    }
+  }
+
+  const out = [...rows.values()];
+  out.forEach(finish);
+  return out;
+}
+
+/** Order the table by one column. A row with nothing in that column goes last either way, and equal rows go by name. */
+export function sortRows(rows: ReportRow[], sort: SortKey, dir: 'asc' | 'desc'): ReportRow[] {
+  const sign = dir === 'asc' ? 1 : -1;
+  const byName = (a: ReportRow, b: ReportRow) => a.label.localeCompare(b.label, 'en', { sensitivity: 'base' });
+  return [...rows].sort((a, b) => {
+    if (sort === 'name') return sign * byName(a, b) || a.key.localeCompare(b.key);
+    const x = a[sort];
+    const y = b[sort];
+    if (x === null || y === null) return x === y ? byName(a, b) : x === null ? 1 : -1;
+    return sign * (x - y) || byName(a, b) || a.key.localeCompare(b.key);
+  });
+}
+
+/**
+ * How much a number changed against the period before, as a share (0.25 is
+ * "up 25%"). Null when there is nothing to compare with: no earlier number, or
+ * an earlier number of zero.
+ */
+export function change(now: number | null | undefined, before: number | null | undefined): number | null {
+  if (typeof now !== 'number' || typeof before !== 'number' || !Number.isFinite(now) || !Number.isFinite(before)) {
+    return null;
+  }
+  if (before <= 0) return null;
+  return (now - before) / before;
+}
+
+// ── The charts ──────────────────────────────────────────────────────────────
+
+export interface DayCount {
+  day: string;
+  bookings: number;
+  orders: number;
+}
+
+/** Bookings and online orders per showroom day, with a zero for every quiet day in the range. */
+export function dailySeries(convs: Conversion[], from: string, to: string): DayCount[] {
+  const byDay = new Map<string, DayCount>(daysIn(from, to).map((day) => [day, { day, bookings: 0, orders: 0 }]));
+  for (const c of convs) {
+    const slot = byDay.get(c.day);
+    if (!slot) continue;
+    if (c.kind === 'booking') slot.bookings += 1;
+    else if (c.kind === 'order') slot.orders += 1;
+  }
+  return [...byDay.values()];
+}
+
+/** What one point of the trend chart adds up: a day, a week or a month. */
+export type Grain = 'day' | 'week' | 'month';
+
+/**
+ * How finely a range is drawn. A point per day is readable for a month. Past
+ * that the days are too many and too small (most hold 0 to 3 bookings) to show
+ * anything but a saw-tooth, so 90 days are added up by week and a year by month.
+ */
+export function trendGrain(days: number): Grain {
+  return days <= 31 ? 'day' : days <= 120 ? 'week' : 'month';
+}
+
+export interface TrendPoint {
+  /** First and last showroom day it adds up, both included. The same day twice for a single day. */
+  from: string;
+  to: string;
+  days: number;
+  /** The range began partway through this week or month, so it holds fewer days than the others. */
+  short: boolean;
+  bookings: number;
+  orders: number;
+}
+
+export interface Trend {
+  grain: Grain;
+  points: TrendPoint[];
+}
+
+/**
+ * Bookings and online orders over a range, per day, per week or per month.
+ *
+ * Weeks and months are counted back from the last day of the range, not by the
+ * calendar: a week is that day and the six before it, a month ends on the same
+ * day of the month as the range does. That way the newest point is always a
+ * whole week or month, where a calendar month would end the line on "the three
+ * days of this month so far" and make every chart look like a drop. Only the
+ * oldest point can come up short, where the range began.
+ */
+export function trendSeries(convs: Conversion[], from: string, to: string, grain: Grain = trendGrain(daysBetween(from, to) + 1)): Trend {
+  const daily = dailySeries(convs, from, to);
+  if (grain === 'day') {
+    return { grain, points: daily.map((d) => ({ from: d.day, to: d.day, days: 1, short: false, bookings: d.bookings, orders: d.orders })) };
+  }
+  const points: TrendPoint[] = [];
+  // The guard is only against a range no page asks for: 10 years of weeks.
+  for (let back = 0, end = to; end >= from && back < 520; back++) {
+    const before = grain === 'week' ? addDays(to, -7 * (back + 1)) : addMonths(to, -(back + 1));
+    const start = addDays(before, 1);
+    const short = start < from;
+    const first = short ? from : start;
+    const point: TrendPoint = { from: first, to: end, days: daysBetween(first, end) + 1, short, bookings: 0, orders: 0 };
+    for (const d of daily) {
+      if (d.day < first || d.day > end) continue;
+      point.bookings += d.bookings;
+      point.orders += d.orders;
+    }
+    points.unshift(point);
+    end = before;
+  }
+  return { grain, points };
+}
+
+export const WAIT_BUCKETS = [
+  { label: 'Same day', max: 0 },
+  { label: '1 day', max: 1 },
+  { label: '2 to 3 days', max: 3 },
+  { label: '4 to 7 days', max: 7 },
+  { label: '8 to 14 days', max: 14 },
+  { label: '15 to 30 days', max: 30 },
+  { label: '31 days or more', max: Infinity },
+] as const;
+
+export interface WaitChart {
+  buckets: Array<{ label: string; count: number }>;
+  /** Bookings the chart could place. */
+  counted: number;
+  /** Bookings in the period that are not a staff entry. The rest of them had no arrival on record. */
+  outOf: number;
+}
+
+/**
+ * How long people take from their first visit to booking, in showroom days. A
+ * first visit at 11 at night and a booking at 9 the next morning is "1 day".
+ * Staff entries are left out, and so is a booking with no arrival on record.
+ *
+ * "First visit" here is the earliest arrival saved with the booking, and only
+ * a visit through an ad, a link or another site is saved as an arrival. Someone
+ * who first typed the address, and clicked an ad ten days later, is counted
+ * from the ad. The page says "from the first ad or link" for that reason. It
+ * can be counted from the true first visit once that is saved with the booking.
+ */
+export function daysToBook(convs: Conversion[]): WaitChart {
+  const buckets = WAIT_BUCKETS.map((b) => ({ label: b.label as string, count: 0 }));
+  let counted = 0;
+  let outOf = 0;
+  for (const c of convs) {
+    if (c.kind !== 'booking' || c.origin === 'staff') continue;
+    outOf += 1;
+    let first: number | undefined;
+    for (const t of c.path) {
+      const at = t.at ? Date.parse(t.at) : NaN;
+      if (!Number.isNaN(at) && (first === undefined || at < first)) first = at;
+    }
+    const firstDay = first === undefined ? undefined : showroomDay(new Date(first));
+    if (!firstDay) continue;
+    // A device with a wrong clock can date its first visit after the booking. That is the same day.
+    const wait = Math.max(0, daysBetween(firstDay, c.day));
+    buckets[WAIT_BUCKETS.findIndex((b) => wait <= b.max)].count += 1;
+    counted += 1;
+  }
+  return { buckets, counted, outOf };
+}
+
+export interface TimeGrid {
+  /** Seven rows, Monday first, of 24 hours each: how many bookings were made in that hour of that weekday. */
+  cells: number[][];
+  max: number;
+  total: number;
+}
+
+export const WEEKDAY_NAMES = ['Monday', 'Tuesday', 'Wednesday', 'Thursday', 'Friday', 'Saturday', 'Sunday'] as const;
+
+/** When bookings are made, by weekday and hour on the showroom's clock. */
+export function bookingTimes(convs: Conversion[]): TimeGrid {
+  const cells = WEEKDAY_NAMES.map(() => new Array<number>(24).fill(0));
+  let max = 0;
+  let total = 0;
+  for (const c of convs) {
+    if (c.kind !== 'booking') continue;
+    const when = showroomTime(c.at);
+    if (!when) continue;
+    const n = (cells[when.weekday][when.hour] += 1);
+    if (n > max) max = n;
+    total += 1;
+  }
+  return { cells, max, total };
+}
+
+// ── The whole page ──────────────────────────────────────────────────────────
+
+/** What was read for one period. A part is null when it could not be read. */
+export interface PeriodRows {
+  bookings: BookingReportRow[] | null;
+  orders: OrderReportRow[] | null;
+  signups: SignupReportRow[] | null;
+  spend: AdSpendRow[] | null;
+}
+
+export interface Tile {
+  key: ColumnKey;
+  label: string;
+  money: boolean;
+  /** Null with `failed` false is "nothing to show" (no spend, so no cost per booking). */
+  value: number | null;
+  /** Against the period before, as a share. Null hides it: nothing to compare with, or a number that is not compared. */
+  change: number | null;
+  /** True when a rise is good news, false when it is bad news, null when it is neither (ad spend). */
+  upIsGood: boolean | null;
+  /** The numbers behind this tile could not be read. */
+  failed: boolean;
+}
+
+export interface Overview {
+  periods: Periods;
+  tiles: Tile[];
+  /** Each of these is null when what it needs could not be read. */
+  trend: Trend | null;
+  table: {
+    rows: ReportRow[];
+    total: Metrics;
+    /** Columns whose numbers could not be read, although the table could be built: the two built on ad spend. An empty cell there does not mean "none". */
+    unread: ColumnKey[];
+  } | null;
+  wait: WaitChart | null;
+  times: TimeGrid | null;
+}
+
+/** Which tables each tile's number is built from. */
+const TILE_NEEDS: Record<ColumnKey, Array<keyof PeriodRows>> = {
+  bookings: ['bookings'],
+  showed: ['bookings'],
+  bought: ['bookings'],
+  showroom: ['bookings'],
+  orders: ['orders'],
+  online: ['orders'],
+  signups: ['signups'],
+  spend: ['spend'],
+  cost: ['spend', 'bookings'],
+};
+
+const UP_IS_GOOD: Record<ColumnKey, boolean | null> = {
+  bookings: true,
+  showed: true,
+  bought: true,
+  showroom: true,
+  orders: true,
+  online: true,
+  signups: true,
+  spend: null,
+  cost: false,
+};
+
+/**
+ * Tiles that are not compared with the period before. These three are filled
+ * in by staff after the visit, days or weeks after the booking was made. Most
+ * bookings of the period on screen have not had their visit yet, while those of
+ * the period before have, so a comparison would show a drop nearly every week
+ * that is no drop at all.
+ */
+const NOT_COMPARED = new Set<ColumnKey>(['showed', 'bought', 'showroom']);
+
+function spendTotal(rows: AdSpendRow[] | null): number | null {
+  return rows ? spendBook(rows).totalCents : null;
+}
+
+/**
+ * Everything the overview shows, from the rows of the period and of the period
+ * before it. A part that could not be read takes down only the tiles and
+ * sections built from it.
+ */
+export function buildOverview(
+  current: PeriodRows,
+  previous: PeriodRows | null,
+  params: Pick<ReportParams, 'credit' | 'by' | 'sort' | 'dir'>,
+  periods: Periods
+): Overview {
+  const convs = toConversions(current);
+  const now = totals(convs, spendTotal(current.spend));
+  const before = previous ? totals(toConversions(previous), spendTotal(previous.spend)) : null;
+
+  const tiles: Tile[] = COLUMNS.map((col) => {
+    const needs = TILE_NEEDS[col.key];
+    const failed = needs.some((part) => current[part] === null);
+    const comparable =
+      !failed && !NOT_COMPARED.has(col.key) && previous !== null && needs.every((part) => previous[part] !== null);
+    return {
+      key: col.key,
+      label: col.label,
+      money: col.money,
+      value: failed ? null : now[col.key],
+      change: comparable && before ? change(now[col.key], before[col.key]) : null,
+      upIsGood: UP_IS_GOOD[col.key],
+      failed,
+    };
+  });
+
+  const conversionsRead = current.bookings !== null && current.orders !== null && current.signups !== null;
+  return {
+    periods,
+    tiles,
+    trend: current.bookings && current.orders ? trendSeries(convs, periods.from, periods.to) : null,
+    table: conversionsRead
+      ? {
+          rows: sortRows(groupRows(convs, current.spend, params), params.sort, params.dir),
+          total: now,
+          unread: current.spend === null ? ['spend', 'cost'] : [],
+        }
+      : null,
+    wait: current.bookings ? daysToBook(convs) : null,
+    times: current.bookings ? bookingTimes(convs) : null,
+  };
+}
+
+// ── Showing a number ────────────────────────────────────────────────────────
+
+/** Cents as whole dollars: 123456 is "$1,235". */
+export function fmtMoney(cents: number): string {
+  return (cents / 100).toLocaleString('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    minimumFractionDigits: 0,
+    maximumFractionDigits: 0,
+  });
+}
+
+/** A count. A shared booking can be a part of one ("2.5"), so one decimal is kept when there is one. */
+export function fmtCount(n: number): string {
+  const rounded = Math.round(n * 10) / 10;
+  return rounded.toLocaleString('en-US', { minimumFractionDigits: Number.isInteger(rounded) ? 0 : 1, maximumFractionDigits: 1 });
+}
+
+/** A change as people say it: "25%", "8%". The direction is shown by the arrow next to it. */
+export function fmtChange(share: number): string {
+  const percent = Math.abs(share) * 100;
+  if (percent >= 1000) return 'over 999%';
+  if (percent > 0 && percent < 1) return 'under 1%';
+  return `${Math.round(percent)}%`;
+}
+
+const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+const DAY_NAMES = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+
+/** "Dec 3" from "2026-12-03". With `year`, "Dec 3, 2026". With `weekday`, "Thu, Dec 3". */
+export function fmtDay(day: string, opts: { year?: boolean; weekday?: boolean } = {}): string {
+  const [y, m, d] = day.split('-').map(Number);
+  if (!y || !m || !d) return day;
+  const base = `${MONTHS[m - 1]} ${d}${opts.year ? `, ${y}` : ''}`;
+  return opts.weekday ? `${DAY_NAMES[new Date(Date.UTC(y, m - 1, d)).getUTCDay()]}, ${base}` : base;
+}
+
+/**
+ * A run of days: "Nov 27 to Dec 3", and with `year` "Nov 27 to Dec 3, 2026".
+ * With `short`, as it fits under a chart: "Nov 27–Dec 3", or "Dec 1–7" inside
+ * one month. A single day is written as that day.
+ */
+export function fmtSpan(from: string, to: string, opts: { year?: boolean; short?: boolean } = {}): string {
+  if (from === to) return fmtDay(to, { year: opts.year });
+  if (opts.short) {
+    const sameMonth = from.slice(0, 7) === to.slice(0, 7);
+    return `${fmtDay(from)}–${sameMonth ? Number(to.slice(8, 10)) : fmtDay(to)}`;
+  }
+  const twoYears = from.slice(0, 4) !== to.slice(0, 4);
+  return `${fmtDay(from, { year: opts.year && twoYears })} to ${fmtDay(to, { year: opts.year })}`;
+}
+
+/** An hour of the day as a clock shows it: 0 is "12 AM", 13 is "1 PM". */
+export function fmtHour(hour: number): string {
+  const h = ((hour % 24) + 24) % 24;
+  return `${h % 12 === 0 ? 12 : h % 12} ${h < 12 ? 'AM' : 'PM'}`;
+}
