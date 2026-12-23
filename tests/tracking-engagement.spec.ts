@@ -848,8 +848,13 @@ test.describe('the Instagram bio page', () => {
         const choices = page.getByRole('button', { name: 'Your privacy choices' });
         const instagram = page.getByRole('link', { name: /^Busby on Instagram/ });
 
-        // As far down as the page goes, the way a thumb would take it.
-        await page.evaluate(() => window.scrollTo(0, document.documentElement.scrollHeight));
+        // As far down as the page goes, the way a thumb would take it. The site
+        // scrolls smoothly, so the jump is made at once and then waited for:
+        // measuring half way through a glide says nothing about where it ends.
+        await page.evaluate(() => window.scrollTo({ top: document.documentElement.scrollHeight, behavior: 'instant' }));
+        await expect
+          .poll(() => page.evaluate(() => Math.ceil(window.scrollY + window.innerHeight) >= document.documentElement.scrollHeight))
+          .toBe(true);
         const pill = (await notice.boundingBox())!;
         expect(pill.y + pill.height).toBeLessThanOrEqual(height - 16 - strip);
         for (const row of [instagram, choices]) {
