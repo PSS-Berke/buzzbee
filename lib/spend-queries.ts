@@ -10,19 +10,11 @@
 // the driver hands over as text, so each one is cast in the SQL.
 
 // Types only, so nothing from the other modules is loaded here.
-import type { SpendPlatform, SpendRow } from './link-shapes';
+import type { SpendPlatform, SpendRow, SpendRowKey } from './link-shapes';
 import type { Q } from './sql-types';
 
 /** How many rows go to the database in one statement. Keeps each request small. */
 const BATCH = 1000;
-
-/** A row that was not saved, by what names it in the table. */
-export interface SpendHeldRow {
-  /** YYYY-MM-DD. */
-  day: string;
-  platform: string;
-  campaign_key: string;
-}
 
 /** How saving spend rows went. */
 export interface SpendSaveResult {
@@ -34,7 +26,15 @@ export interface SpendSaveResult {
    * Rows left out: they name their campaign by name only, and their day already
    * holds that campaign saved under its id. Saving them would count the day twice.
    */
-  held: SpendHeldRow[];
+  held: SpendRowKey[];
+  /**
+   * Rows written whose day held another amount for that campaign, also when it
+   * was filed under its name before. Usually the platform has corrected a day.
+   * But a list typed by hand can hold the same campaign once as Facebook and
+   * once as Instagram, which are both Meta. Imported one after the other, the
+   * second takes the place of the first, and only this says so.
+   */
+  changed: SpendRowKey[];
 }
 
 /** One row on its way to the database, with what `upsertSpend` worked out about it. */
@@ -45,6 +45,10 @@ interface SpendRowOut extends SpendRow {
   hold: boolean;
 }
 
+/** The driver hands jsonb over already read. Text is read here, in case another driver does not. */
+const readKeys = (value: SpendRowKey[] | string | undefined): SpendRowKey[] =>
+  typeof value === 'string' ? (JSON.parse(value) as SpendRowKey[]) : (value ?? []);
+
 /** The same day, platform and campaign key. */
 const sameSpot = (row: { day: string; platform: string }, key: string) => `${row.day}\u0001${row.platform}\u0001${key}`;
 
@@ -54,7 +58,7 @@ const sameSpot = (row: { day: string; platform: string }, key: string) => `${row
  * cost counted once:
  *
  * - A row for a day, platform and campaign that is already there is replaced,
- *   never added to.
+ *   never added to. When its cost was another one, the row is listed (`changed`).
  * - The same campaign can arrive under two keys. An export with the "Campaign
  *   ID" column files it under the id, one without files it under the name. So
  *   a row that carries an id and a name first removes that day's row filed
@@ -96,14 +100,14 @@ export async function upsertSpend(q: Q, rows: readonly SpendRow[]): Promise<Spen
     };
   });
 
-  const result: SpendSaveResult = { written: 0, replaced: 0, held: [] };
+  const result: SpendSaveResult = { written: 0, replaced: 0, held: [], changed: [] };
   for (let i = 0; i < out.length; i += BATCH) {
     const batch = out.slice(i, i + BATCH);
     // The rows travel as one value and are unpacked by the database, so the
     // statement is the same whether there is one row or a thousand. One
     // statement also means the old row goes and the new one comes together or
-    // not at all.
-    const done = await q<{ written: number; replaced: number; held: SpendHeldRow[] | string }>`
+    // not at all, and that every part of it sees the table as it was before.
+    const done = await q<{ written: number; replaced: number; held: SpendRowKey[] | string; changed: SpendRowKey[] | string }>`
       with incoming as (
         select r.day, r.platform, r.campaign_key, r.campaign, r.cost_cents, r.clicks, r.impressions, r.name_key, r.hold
           from jsonb_to_recordset(${JSON.stringify(batch)}::jsonb)
@@ -128,7 +132,27 @@ export async function upsertSpend(q: Q, rows: readonly SpendRow[]): Promise<Spen
              select 1 from incoming k
               where k.day = a.day and k.platform = a.platform and k.campaign_key = a.campaign_key
            )
-        returning 1
+        returning a.day, a.platform, a.campaign_key, a.cost_cents
+      ), changed as (
+        select i.day, i.platform, i.campaign_key
+          from incoming i
+         where not exists (
+           select 1 from held h
+            where h.day = i.day and h.platform = i.platform and h.campaign_key = i.campaign_key
+         ) and (
+           exists (
+             select 1 from ad_spend a
+              where a.day = i.day and a.platform = i.platform and a.campaign_key = i.campaign_key
+                and a.cost_cents <> i.cost_cents
+           ) or exists (
+             select 1 from gone g
+              where g.day = i.day and g.platform = i.platform and g.campaign_key = i.name_key
+                and g.cost_cents <> (
+                  select sum(k.cost_cents) from incoming k
+                   where k.day = g.day and k.platform = g.platform and k.name_key = g.campaign_key
+                )
+           )
+         )
       ), done as (
         insert into ad_spend (day, platform, campaign_key, campaign, cost_cents, clicks, impressions)
         select i.day, i.platform, i.campaign_key, i.campaign, i.cost_cents, i.clicks, i.impressions
@@ -147,14 +171,17 @@ export async function upsertSpend(q: Q, rows: readonly SpendRow[]): Promise<Spen
              (select coalesce(jsonb_agg(jsonb_build_object(
                        'day', to_char(h.day, 'YYYY-MM-DD'), 'platform', h.platform, 'campaign_key', h.campaign_key)
                        order by h.day, h.platform, h.campaign_key), '[]'::jsonb)
-                from held h) as held
+                from held h) as held,
+             (select coalesce(jsonb_agg(jsonb_build_object(
+                       'day', to_char(c.day, 'YYYY-MM-DD'), 'platform', c.platform, 'campaign_key', c.campaign_key)
+                       order by c.day, c.platform, c.campaign_key), '[]'::jsonb)
+                from changed c) as changed
     `;
     const answer = done[0];
     result.written += Number(answer?.written ?? 0);
     result.replaced += Number(answer?.replaced ?? 0);
-    // The driver hands jsonb over already read. Text is read here, in case another driver does not.
-    const held = typeof answer?.held === 'string' ? (JSON.parse(answer.held) as SpendHeldRow[]) : (answer?.held ?? []);
-    result.held.push(...held);
+    result.held.push(...readKeys(answer?.held));
+    result.changed.push(...readKeys(answer?.changed));
   }
   return result;
 }
@@ -193,15 +220,23 @@ export interface SpendCoverageRow {
   /** YYYY-MM-DD. */
   first_day: string;
   last_day: string;
+  /**
+   * The day with spend before the last one, null when there is only one. By it
+   * the overview tells a platform's file, which has a line for nearly every
+   * day, from a bill that comes once a month (`PlatformReach.bill` in
+   * lib/marketing-report-math.ts). Left out where nothing asks for it.
+   */
+  before_last_day?: string | null;
 }
 
 /** The first and last day with spend, per platform, so the page can say when the next import is due. */
 export async function spendCoverage(q: Q): Promise<SpendCoverageRow[]> {
   return q<SpendCoverageRow>`
     select platform,
-           to_char(min(day), 'YYYY-MM-DD') as first_day,
-           to_char(max(day), 'YYYY-MM-DD') as last_day
-      from ad_spend
+           to_char(min(day), 'YYYY-MM-DD')                         as first_day,
+           to_char(max(day), 'YYYY-MM-DD')                         as last_day,
+           to_char(max(day) filter (where day < last), 'YYYY-MM-DD') as before_last_day
+      from (select platform, day, max(day) over (partition by platform) as last from ad_spend) spend
      group by platform
      order by platform
   `;

@@ -1332,6 +1332,11 @@ const GROUP_CASES: Array<[string, Touch | undefined, ChannelGroup]> = [
   ['an AI assistant, tagged as paid', { utm_source: 'chatgpt.com', utm_medium: 'cpc' }, 'Paid Other'],
   ['google / display', { utm_source: 'google', utm_medium: 'display' }, 'Display'],
   ['partner / banner', { utm_source: 'partner', utm_medium: 'banner' }, 'Display'],
+  // Ours: a banner on one of Meta's sites is a social ad before anybody has clicked it, as it is with Meta's click id.
+  // Google calls it a banner ad, and so did these.
+  ['facebook / display', { utm_source: 'facebook', utm_medium: 'display' }, 'Paid Social'],
+  ['ig / banner', { utm_source: 'ig', utm_medium: 'banner' }, 'Paid Social'],
+  ['facebook_ads / cpm', { utm_source: 'facebook_ads', utm_medium: 'cpm' }, 'Paid Social'],
   // Ours: a medium that says "social ad" is believed over the site it names.
   ['google / paid_social', { utm_source: 'google', utm_medium: 'paid_social' }, 'Paid Social'],
   ['partner / paid-social', { utm_source: 'partner', utm_medium: 'paid-social' }, 'Paid Social'],
@@ -1508,6 +1513,8 @@ test.describe('the bucket a visit belongs in', () => {
     const expected = (source: string, medium: string): ChannelGroup => {
       if (source === UTM_VOCAB.ownedSource) return 'Own';
       if (offline.includes(medium)) return 'Offline';
+      // A banner on one of Meta's sites is a social ad, clicked there or not.
+      if (medium === 'display' && (source === 'facebook' || source === 'instagram')) return 'Paid Social';
       if (SAYS[medium]) return SAYS[medium];
       return BY_KIND[medium][KIND[source]];
     };
@@ -1600,6 +1607,8 @@ const META_NAMES_BEFORE = new Map([
   ['msg', 'Messenger'],
   ['messenger', 'Messenger'],
 ]);
+/** The names a Meta site gives a visit now: the same, and Threads by the short form Meta's own ad links write. */
+const META_NAMES_NOW = new Map([...META_NAMES_BEFORE, ['th', 'Threads']]);
 const PAID_MEDIUMS_BEFORE = new Set(['paid', 'cpc', 'ppc', 'paidsocial', 'paid_social', 'paid-social', 'ads', 'ad', 'display']);
 
 /**
@@ -1681,6 +1690,10 @@ const OLD_LABELS: Array<[Touch, string]> = [
   [{ utm_source: 'an', utm_medium: 'paid' }, 'Meta Audience Network ad'],
   [{ utm_source: 'msg' }, 'Messenger (not an ad)'],
   [{ utm_source: 'messenger', utm_medium: 'ad' }, 'Messenger ad'],
+  // Changed on purpose, both. "th" is what Meta's ad links write for Threads. They were
+  // "th / paid_social" and "Facebook or Instagram ad", beside a proper name for every other place Meta shows an ad.
+  [{ utm_source: 'th', utm_medium: 'paid_social' }, 'Threads ad'],
+  [{ utm_source: 'th', utm_medium: 'paid_social', utm_id: '120212345', fbclid: 'xyz' }, 'Threads ad'],
   // Changed on purpose, all six. Meta's click id with no tags and no ad ids
   // cannot be told from a post or a profile link. Each of these was a
   // "Facebook or Instagram ad", an "Instagram ad" or a "Facebook ad".
@@ -1748,6 +1761,8 @@ const OLD_LABELS: Array<[Touch, string]> = [
 const OLD_LABELS_CHANGED: Array<[Touch, string]> = [
   [{ utm_source: 'facebook', fbclid: 'xyz' }, 'Facebook ad'],
   [{ utm_source: 'facebook', utm_medium: 'email' }, 'Facebook (not an ad)'],
+  [{ utm_source: 'th', utm_medium: 'paid_social' }, 'th / paid_social'],
+  [{ utm_source: 'th', utm_medium: 'paid_social', utm_id: '120212345', fbclid: 'xyz' }, 'Facebook or Instagram ad'],
   [{ fbclid: 'xyz' }, 'Facebook or Instagram ad'],
   [{ fbclid: 'xyz', referrer: 'https://l.instagram.com/' }, 'Instagram ad'],
   [{ fbclid: 'xyz', referrer: 'https://m.facebook.com/' }, 'Facebook ad'],
@@ -1997,6 +2012,7 @@ const KEPT_FROM_BEFORE: Array<[Touch, string, ChannelGroup]> = [
   [{ utm_medium: 'social' }, 'Direct visit, typed the address or a bookmark', 'Organic Social'],
   // A paid medium the old rules did not know as one.
   [{ utm_source: 'instagram', utm_medium: 'cpm' }, 'Instagram (not an ad)', 'Paid Social'],
+  [{ utm_source: 'facebook', utm_medium: 'banner' }, 'Facebook (not an ad)', 'Paid Social'],
   // A bare return from a payment page. It stands back for every other arrival,
   // so it is credited, and shown, only when it is all a browser remembers.
   [{ referrer: 'https://checkout.stripe.com/c/pay' }, 'Link on checkout.stripe.com', 'Direct'],
@@ -2060,7 +2076,7 @@ function bucketsFor(name: string): ChannelGroup[] | undefined {
   // Unless it says so itself.
   if (name.endsWith(' social ad')) return ['Paid Social'];
   // An ad on a social network can be a social ad or a banner. It is never a search ad.
-  if (/^(Facebook|Instagram|Meta|Messenger|Meta Audience Network|Facebook or Instagram|TikTok|X|LinkedIn|Pinterest|Snapchat|Reddit|YouTube|Nextdoor|Yelp) ad$/.test(name)) return ['Paid Social', 'Display'];
+  if (/^(Facebook|Instagram|Meta|Messenger|Threads|Meta Audience Network|Facebook or Instagram|TikTok|X|LinkedIn|Pinterest|Snapchat|Reddit|YouTube|Nextdoor|Yelp) ad$/.test(name)) return ['Paid Social', 'Display'];
   if (name.endsWith(' ad')) return paid;
   if (name.endsWith('search (not an ad)')) return ['Organic Search'];
   if (name.endsWith('(not an ad)')) return ['Organic Social'];
@@ -2105,7 +2121,7 @@ test.describe('the plain name of a visit', () => {
   });
 
   test('run beside the old rules over thousands of visits, every name that differs is a change that was meant', () => {
-    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), 'ig', 'fb', 'meta', 'an', 'msg', 'messenger', 'microsoft', 'newsletter', 'klaviyo', 'chatgpt.com', 'Google', 'Facebook', 'facebook_ads', 'google_ads'];
+    const sources = [undefined, ...UTM_VOCAB.sources.map((s) => s.value), 'ig', 'fb', 'meta', 'an', 'msg', 'messenger', 'th', 'microsoft', 'newsletter', 'klaviyo', 'chatgpt.com', 'Google', 'Facebook', 'facebook_ads', 'google_ads'];
     const offered: readonly string[] = UTM_VOCAB.mediums.map((m) => m.value);
     const mediums = [undefined, ...new Set([...offered, ...UTM_VOCAB.offlineMediums]), 'text', 'e-mail', 'ai-assistant', 'paid-social', 'paid social', 'paidsocial', 'ppc', 'paid', 'ads', 'ad', 'organic', 'banner', 'cpm', 'video', 'affiliate', 'Email', 'CPC'];
     const referrers = [
@@ -2149,6 +2165,7 @@ test.describe('the plain name of a visit', () => {
       if (byMedium && t.fbclid && META_AD_NAMES.includes(was) && (now === byMedium || anAssistant)) return 'a medium that names its channel, with a Meta click id';
       if (medium && socialAdWords.includes(medium) && (was === 'Google ad' || was === 'Microsoft (Bing) ad') && now === (builderNameFor(source, medium) ?? rawTags)) return 'a search engine tagged as a social ad';
       if (medium === 'paid social' && metaSource && was === `${metaSource} (not an ad)` && now === `${metaSource} ad`) return '"paid social" with a space';
+      if (source === 'th' && (was === rawTags || META_AD_NAMES.includes(was)) && (now === 'Threads ad' || now === 'Threads (not an ad)')) return '"th" for Threads';
       // Meta's click id no longer makes an ad by itself.
       if (t.fbclid && wasAMetaAd && !t.utm_source && !t.utm_medium && now === was.replace(/ ad$/, ' (untagged link)')) return "Meta's click id on a link with no tags";
       if (t.fbclid && wasAMetaAd && !t.utm_source && t.utm_medium && !t.referrer && now === 'Link on Facebook or Instagram') return "Meta's click id on a link that is not a Meta ad";
@@ -2184,6 +2201,7 @@ test.describe('the plain name of a visit', () => {
     // Every kind of change in the list does happen, so the list holds nothing that is not so.
     expect([...found.keys()].sort()).toEqual([
       '"paid social" with a space',
+      '"th" for Threads',
       'Gemini',
       "Meta's click id on a link that is not a Meta ad",
       "Meta's click id on a link with no tags",
@@ -2239,7 +2257,7 @@ test.describe('the plain name of a visit', () => {
               const visit: Touch = { ...ids, ...metaId, ...(utm_source ? { utm_source } : {}), ...(utm_medium ? { utm_medium } : {}), ...(referrer ? { referrer } : {}), landing: '/' };
               const without = withoutMetaId(visit);
               const got = `"${channelLabel(visit)}" in ${channelGroup(visit)}`;
-              const metaName = utm_source ? META_NAMES_BEFORE.get(utm_source.toLowerCase()) : undefined;
+              const metaName = utm_source ? META_NAMES_NOW.get(utm_source.toLowerCase()) : undefined;
               let want: string;
               if (utm_source?.toLowerCase() === UTM_VOCAB.ownedSource) {
                 // Our own link first, whatever else its address carries.
@@ -2423,12 +2441,10 @@ test.describe('the plain name of a visit', () => {
           for (const metaId of [{ fbclid: 'x' }, { click_kinds: 'fbclid' }] as Touch[]) {
             const clicked = { name: channelLabel({ ...typed, ...metaId }), group: channelGroup({ ...typed, ...metaId }) };
             judge(`${what} with a Meta click id`, source, clicked, !isOffered);
-            // The id changes nothing about a link that says what it is. One thing it does add: on a Meta
-            // site's own banner it proves the ad, and the bucket for a Meta ad is Paid Social.
-            const metaBanner = (source === 'facebook' || source === 'instagram') && medium === 'display';
-            const want = metaBanner ? { name: saved.name, group: 'Paid Social' } : saved;
-            if (clicked.name !== want.name || clicked.group !== want.group) {
-              contradictions.push(`${what} with a Meta click id: "${clicked.name}" in ${clicked.group}, not "${want.name}" in ${want.group}`);
+            // The id changes nothing about a link that says what it is, so the visit is saved under what the builder
+            // showed. (A banner on Facebook or Instagram was "Display" in the builder and "Paid Social" once clicked.)
+            if (clicked.name !== saved.name || clicked.group !== saved.group) {
+              contradictions.push(`${what} with a Meta click id: "${clicked.name}" in ${clicked.group}, not "${saved.name}" in ${saved.group}`);
             }
           }
           checked += 1;

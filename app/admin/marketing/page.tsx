@@ -12,6 +12,7 @@ import {
   fmtCount,
   fmtDay,
   fmtMoney,
+  fmtSpendDays,
   parseReportParams,
   reportHref,
   trendGrain,
@@ -159,7 +160,7 @@ function headLines(label: string): [string, string | undefined] {
  * Over a number column the arrow sits before the heading and never leaves it,
  * and the heading breaks in one place only (`headLines`). Both lines then end
  * where the numbers under them end. `note` is a smaller line under the heading
- * and part of it: how far the ad spend reaches ("through Dec 20").
+ * and part of it: the days the ad spend is known for ("through Dec 20").
  */
 function SortHead({
   params,
@@ -235,14 +236,10 @@ export default async function MarketingOverviewPage({
   // A breakdown that spend cannot be split by has no spend columns.
   const columns = columnsFor(params.by);
   const twoYears = periods.from.slice(0, 4) !== periods.to.slice(0, 4);
-  /**
-   * How far the ad spend reaches, in words, when its newest days are still to
-   * be imported. It stands beside every name of a number built on that spend,
-   * and is all the page says about it: the number under it is for those days.
-   */
-  const through = (day: string | null) =>
-    day ? `through ${fmtDay(day, { year: day.slice(0, 4) !== periods.to.slice(0, 4) })}` : undefined;
-  const spendNote = through(overview.spendThrough);
+  // The days the ad spend is known for, in words, when those are not the whole
+  // period. They stand beside every name of a number built on that spend, and
+  // are all the page says about it: the number under it is for those days.
+  const spendNote = fmtSpendDays({ since: overview.spendSince, through: overview.spendThrough }, periods.to);
   const trendEmpty = trend ? trend.points.every((p) => p.bookings === 0 && p.orders === 0) : false;
   const trendTitle = TREND_TITLES[trend?.grain ?? trendGrain(periods.days)];
 
@@ -274,10 +271,10 @@ export default async function MarketingOverviewPage({
               <dt className="text-sm text-gray-600">
                 {tile.label}
                 {/* On a line of its own under the name, as over the table's two spend columns. The space keeps the two apart when read out. */}
-                {tile.through && (
+                {(tile.since || tile.through) && (
                   <>
                     {' '}
-                    <span className="block text-xs">{through(tile.through)}</span>
+                    <span className="block text-xs">{fmtSpendDays(tile, periods.to)}</span>
                   </>
                 )}
               </dt>

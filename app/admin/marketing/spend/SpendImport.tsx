@@ -15,7 +15,7 @@ import {
 // The import form of the "Ad spend" page: paste a spend file or choose one,
 // press Import, and see what happened to every line of it: how many rows were
 // read and saved, which were skipped and why, which were read differently from
-// how they were written, and the days covered.
+// how they were written or replaced another amount, and the days covered.
 
 const SHAPES: Record<SpendShape, string> = {
   simple: 'Simple list',
@@ -38,6 +38,7 @@ const REASONS: Record<SpendSkipReason, string> = {
 
 const NOTES: Record<SpendNoteReason, string> = {
   rounded_id: 'Campaign id damaged by a spreadsheet: matched by campaign name instead',
+  new_amount: 'Replaced a different amount already saved',
 };
 
 const MAX_KB = Math.floor(SPEND_MAX_CHARS / 1000);

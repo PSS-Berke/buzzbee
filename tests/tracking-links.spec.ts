@@ -1163,13 +1163,13 @@ test.describe('reading ad spend files', () => {
       noted: [],
     });
     // Everything saved.
-    expect(savedSpendReport(parsed, { written: 3, held: [] })).toEqual({ ...before, status: 'saved', written: 3 });
+    expect(savedSpendReport(parsed, { written: 3, held: [], changed: [] })).toEqual({ ...before, status: 'saved', written: 3 });
     // Two days already hold this campaign under its id: those rows were not saved, and the report names their lines.
     const held = [
       { day: '2026-12-05', platform: 'google', campaign_key: 'brand search' },
       { day: '2026-12-06', platform: 'google', campaign_key: 'brand search' },
     ];
-    expect(savedSpendReport(parsed, { written: 1, held })).toEqual({
+    expect(savedSpendReport(parsed, { written: 1, held, changed: [] })).toEqual({
       ...before,
       status: 'saved',
       read: 1,
@@ -1181,7 +1181,27 @@ test.describe('reading ad spend files', () => {
     });
     // Every row left out: nothing was imported, and the report does not say "saved".
     const all = [...held, { day: '2026-12-07', platform: 'google', campaign_key: 'brand search' }];
-    expect(savedSpendReport(parsed, { written: 0, held: all })).toMatchObject({ status: 'no_rows', read: 0, written: 0 });
+    expect(savedSpendReport(parsed, { written: 0, held: all, changed: [] })).toMatchObject({ status: 'no_rows', read: 0, written: 0 });
+  });
+
+  test('the report of an import: rows that replaced a different amount are saved like any other, and noted with their lines', () => {
+    const parsed = parseSpendCsv(
+      [
+        'Day,Campaign name,Amount spent (USD),Impressions,Link clicks,Campaign ID',
+        '2026-12-05,Sale Booking,100.00,1000,10,1.20216E+17',
+        '2026-12-06,Sale Booking,30.00,300,3,120215550000010001',
+        '2026-12-07,Sale Booking,20.00,200,2,120215550000010001',
+      ].join('\n')
+    );
+    // In the order of the file, whatever order the database names them in.
+    const changed = parsed.rows.slice(1).reverse().map(({ day, platform, campaign_key }) => ({ day, platform, campaign_key }));
+    const report = savedSpendReport(parsed, { written: 3, held: [], changed });
+    expect(report).toMatchObject({ status: 'saved', read: 3, written: 3, skipped: [] });
+    expect(report.noted).toEqual([
+      { reason: 'new_amount', count: 2, lines: [3, 4] },
+      // What was noted when the file was read is still there.
+      { reason: 'rounded_id', count: 1, lines: [2] },
+    ]);
   });
 
   test('line ends of any kind, old Mac files included', () => {
@@ -1248,6 +1268,8 @@ test.describe('reading ad spend files', () => {
     // YouTube keeps its own name. The report looks for its campaigns under Google too, where its ads are bought.
     expect(['YouTube', 'You Tube', 'YouTube Ads'].map(spendPlatform)).toEqual(['youtube', 'youtube', 'youtube']);
     expect(['Meta', 'facebook', 'Instagram', 'fb', 'IG'].map(spendPlatform)).toEqual(['meta', 'meta', 'meta', 'meta', 'meta']);
+    // Two more of Meta's own places. A cost typed under them was filed apart from the visits its ads brought.
+    expect(['Threads', 'threads', 'Threads Ads', 'Messenger', 'Facebook Messenger', 'messenger_ads'].map(spendPlatform)).toEqual(new Array(6).fill('meta'));
     expect(['Microsoft Advertising', 'bing', 'MSN'].map(spendPlatform)).toEqual(['microsoft', 'microsoft', 'microsoft']);
     // Every other platform the report looks spend up under keeps its own name. All of these
     // used to be filed as "other", where the report never found them.
@@ -1275,7 +1297,7 @@ test.describe('reading ad spend files', () => {
     // A single letter names a platform only at the start of the cell.
     onNoList(['Brand X', 'Radio X', 'Option X mailer']);
     // Meta's short words for where an ad ran belong to its ad links. In a file they are parts of ordinary words.
-    onNoList(['an', 'msg', 'th', 'audience_network', 'messenger', 'threads']);
+    onNoList(['an', 'msg', 'th', 'audience_network', 'Threadless']);
   });
 
   test('spend that names no platform on the list is shown under its own name', () => {
@@ -1346,17 +1368,32 @@ test.describe('reading ad spend files', () => {
         expect(unmatchedSpend(convs, spend), where).toEqual([]);
       }
     }
+    // Meta's other places, typed by name. Under "Threads" the $80 sat on a row of its own, with nobody.
+    for (const [name, source] of [['Threads', 'threads'], ['Threads', 'th'], ['Messenger', 'messenger'], ['Messenger', 'msg']]) {
+      const { rows: spend } = parseSpendCsv(['date,platform,campaign,cost', `2026-12-05,${name},Winter,80.00`].join('\n'));
+      const convs = toConversions({ bookings: [booked({ utm_source: source, utm_medium: 'paid_social', utm_campaign: 'winter' }, 1)] });
+      const rows = groupRows(convs, spend, { credit: 'last', by: 'campaign' });
+      expect(rows.map((r) => [r.detail, r.bookings, r.spend, r.cost]), `${name}, tagged ${source}`).toEqual([['Meta', 1, 8_000, 8_000]]);
+      expect(unmatchedSpend(convs, spend), name).toEqual([]);
+    }
     // The link builder's printed and broadcast pieces: their cost is typed in under a word that
-    // names no platform, and meets the bookings of the piece's own link.
+    // names no platform, and meets the bookings of the piece's own link. The word may be a name
+    // that says no kind of piece ("Valpak"), or the piece as a link has it or the builder shows
+    // it. (A bill for another kind of piece does not: tests/tracking-reports.spec.ts.)
+    const printAd = UTM_VOCAB.sources.find((s) => s.value === 'print_ad')!;
     for (const medium of UTM_VOCAB.offlineMediums) {
-      const { rows: spend } = parseSpendCsv(['date,platform,campaign,cost', '2026-12-05,Mailer,Winter,500.00'].join('\n'));
-      expect(spend[0].platform).toBe('other:mailer');
-      for (const source of [UTM_VOCAB.ownedSource, 'showroom', 'partner']) {
-        const touch: Touch = { utm_source: source, utm_medium: medium, utm_campaign: 'winter' };
-        const convs = toConversions({ bookings: [booked(touch, 1)] });
-        for (const by of ['channel', 'campaign'] as const) {
-          const rows = groupRows(convs, spend, { credit: 'last', by });
-          expect(rows.map((r) => [r.bookings, r.spend, r.cost]), `${source} / ${medium}, by ${by}`).toEqual([[1, 50_000, 50_000]]);
+      const label = UTM_VOCAB.mediums.find((m) => m.value === medium)?.label ?? medium;
+      for (const source of [UTM_VOCAB.ownedSource, 'showroom', 'partner', printAd.value]) {
+        // The name the builder has for paid print, mail, TV and radio says several kinds of piece, and its own source.
+        for (const name of ['Valpak', medium, label, ...(source === printAd.value ? [printAd.label] : [])]) {
+          const { rows: spend } = parseSpendCsv(['date,platform,campaign,cost', `2026-12-05,"${name}",Winter,500.00`].join('\n'));
+          expect(isOtherPlatform(spend[0].platform), name).toBe(true);
+          const touch: Touch = { utm_source: source, utm_medium: medium, utm_campaign: 'winter' };
+          const convs = toConversions({ bookings: [booked(touch, 1)] });
+          for (const by of ['channel', 'campaign'] as const) {
+            const rows = groupRows(convs, spend, { credit: 'last', by });
+            expect(rows.map((r) => [r.bookings, r.spend, r.cost]), `${source} / ${medium}, billed as ${name}, by ${by}`).toEqual([[1, 50_000, 50_000]]);
+          }
         }
       }
     }
@@ -1518,9 +1555,9 @@ test.describe('links and spend in the database', () => {
 
   test('imported spend is saved, and importing the same file again changes nothing', async () => {
     const { rows } = parseSpendCsv(GOOGLE_EXPORT);
-    expect(await upsertSpend(db.q, rows)).toEqual({ written: 4, replaced: 0, held: [] });
-    expect(await upsertSpend(db.q, rows)).toEqual({ written: 4, replaced: 0, held: [] });
-    expect(await upsertSpend(db.q, [])).toEqual({ written: 0, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, rows)).toEqual({ written: 4, replaced: 0, held: [], changed: [] });
+    expect(await upsertSpend(db.q, rows)).toEqual({ written: 4, replaced: 0, held: [], changed: [] });
+    expect(await upsertSpend(db.q, [])).toEqual({ written: 0, replaced: 0, held: [], changed: [] });
 
     const saved = await spendRows(db.q, '2026-12-01', '2026-12-31');
     expect(saved).toEqual([...GOOGLE_ROWS].sort((a, b) => b.day.localeCompare(a.day) || a.campaign_key.localeCompare(b.campaign_key)));
@@ -1534,7 +1571,16 @@ test.describe('links and spend in the database', () => {
       { ...GOOGLE_ROWS[0], cost_cents: 4000, clicks: 28, impressions: null, campaign: 'Search | Mattress (renamed)' },
       { day: '2026-12-03', platform: 'google', campaign_key: '21500000001', campaign: 'Search | Mattress (renamed)', cost_cents: 2500, clicks: 9, impressions: 400 },
     ];
-    expect((await upsertSpend(db.q, corrected)).written).toBe(2);
+    expect(await upsertSpend(db.q, corrected)).toEqual({
+      written: 2,
+      replaced: 0,
+      held: [],
+      // The corrected day held $45.12. The new day held nothing, so nothing was replaced there.
+      changed: [{ day: '2026-12-01', platform: 'google', campaign_key: '21500000001' }],
+    });
+    // Once more: the amounts are the same now. A changed count of clicks is not a changed amount.
+    expect((await upsertSpend(db.q, [{ ...corrected[0], clicks: 27 }, corrected[1]])).changed).toEqual([]);
+    await upsertSpend(db.q, corrected);
 
     const saved = await spendRows(db.q, '2026-12-01', '2026-12-03');
     expect(saved).toHaveLength(5);
@@ -1570,8 +1616,8 @@ test.describe('links and spend in the database', () => {
       clicks: i,
       impressions: null,
     }));
-    expect(await upsertSpend(db.q, many)).toEqual({ written: 1250, replaced: 0, held: [] });
-    expect(await upsertSpend(db.q, many)).toEqual({ written: 1250, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, many)).toEqual({ written: 1250, replaced: 0, held: [], changed: [] });
+    expect(await upsertSpend(db.q, many)).toEqual({ written: 1250, replaced: 0, held: [], changed: [] });
     const sum = await db.q<{ n: number; cents: number }>`
       select count(*)::int as n, sum(cost_cents)::int as cents from ad_spend where platform = 'microsoft'
     `;
@@ -1602,9 +1648,14 @@ test.describe('links and spend in the database', () => {
     ]);
 
     expect(await spendCoverage(db.q)).toEqual([
-      { platform: 'google', first_day: '2026-11-30', last_day: '2026-12-03' },
-      { platform: 'meta', first_day: '2026-11-15', last_day: '2026-12-02' },
+      { platform: 'google', first_day: '2026-11-30', last_day: '2026-12-03', before_last_day: '2026-12-02' },
+      // Two campaigns on its last day are one day of spend.
+      { platform: 'meta', first_day: '2026-11-15', last_day: '2026-12-02', before_last_day: '2026-11-15' },
     ]);
+    // A single day has none before it.
+    await upsertSpend(db.q, [{ day: '2026-11-20', platform: 'yelp', campaign_key: 'local', campaign: 'Local', cost_cents: 300, clicks: null, impressions: null }]);
+    expect((await spendCoverage(db.q)).at(-1)).toEqual({ platform: 'yelp', first_day: '2026-11-20', last_day: '2026-11-20', before_last_day: null });
+    await db.q`delete from ad_spend where platform = 'yelp'`;
   });
 
   // Which campaigns brought nobody is decided by the overview's own rule
@@ -1810,7 +1861,7 @@ test.describe('links and spend in the database', () => {
     for (const order of [['TikTok', 'Pinterest'], ['Pinterest', 'TikTok']]) {
       await db.q`delete from ad_spend`;
       for (const platform of order) {
-        expect(await upsertSpend(db.q, file(platform, platform === 'TikTok' ? '100.00' : '50.00'))).toEqual({ written: 1, replaced: 0, held: [] });
+        expect(await upsertSpend(db.q, file(platform, platform === 'TikTok' ? '100.00' : '50.00'))).toEqual({ written: 1, replaced: 0, held: [], changed: [] });
       }
       // Both were saved as "other" once, and the second file wrote over the first: $100 of spend was gone.
       expect(await inTable(day, day)).toEqual([
@@ -1834,7 +1885,7 @@ test.describe('links and spend in the database', () => {
     // The second import used to write over the first and say so nowhere: $300 of spend was gone.
     for (const imports of [[file('Valpak'), file('Radio')], [file('Radio'), file('Valpak')], [file('Valpak', 'Radio')]]) {
       await db.q`delete from ad_spend`;
-      for (const rows of imports) expect(await upsertSpend(db.q, rows)).toEqual({ written: rows.length, replaced: 0, held: [] });
+      for (const rows of imports) expect(await upsertSpend(db.q, rows)).toEqual({ written: rows.length, replaced: 0, held: [], changed: [] });
       expect(await inTable(day, day)).toEqual(apart);
     }
     // A corrected amount for one of them replaces that one, however its name is written this time.
@@ -1851,6 +1902,42 @@ test.describe('links and spend in the database', () => {
     await db.q`delete from reservations`;
   });
 
+  test('one campaign typed once as Facebook and once as Instagram, both Meta: the import says that the second amount replaced the first', async () => {
+    const day = '2026-12-01';
+    const list = (...lines: string[]) => parseSpendCsv(['date,platform,campaign,cost', ...lines].join('\n'));
+    const facebook = list(`${day},Facebook,Summer,100`);
+    const instagram = list('2026-11-30,Instagram,Summer,50', `${day},Instagram,Summer,50`);
+    const spot = { day, platform: 'meta', campaign_key: 'summer' };
+
+    await db.q`delete from ad_spend`;
+    expect(await upsertSpend(db.q, facebook.rows)).toEqual({ written: 1, replaced: 0, held: [], changed: [] });
+    // $100 is gone. It used to be gone without a word: "Imported 2 rows", and nothing else.
+    const saved = await upsertSpend(db.q, instagram.rows);
+    expect(saved).toEqual({ written: 2, replaced: 0, held: [], changed: [spot] });
+    expect(savedSpendReport(instagram, saved).noted).toEqual([{ reason: 'new_amount', count: 1, lines: [3] }]);
+    expect(await inTable(day, day)).toEqual([[day, 'meta', 'summer', 5000]]);
+    // In one file they are added up, and nothing is replaced but that sum.
+    const both = list(`${day},Facebook,Summer,100`, `${day},Instagram,Summer,50`);
+    expect((await upsertSpend(db.q, both.rows)).changed).toEqual([spot]);
+    expect((await upsertSpend(db.q, both.rows)).changed).toEqual([]);
+
+    // The same for a day that was filed under the campaign's name and now comes with its id.
+    const withIds = (...costs: number[]): SpendRow[] =>
+      costs.map((cost_cents, i) => ({ day, platform: 'meta', campaign_key: `12021555000001000${i + 1}`, campaign: 'Summer', cost_cents, clicks: null, impressions: null }));
+    expect(await upsertSpend(db.q, withIds(18000))).toEqual({
+      written: 1,
+      replaced: 1,
+      held: [],
+      changed: [{ ...spot, campaign_key: '120215550000010001' }],
+    });
+    // Two campaigns of that name that come to the amount filed under it changed nothing.
+    await db.q`delete from ad_spend`;
+    await upsertSpend(db.q, both.rows);
+    expect(await upsertSpend(db.q, withIds(9000, 6000))).toEqual({ written: 2, replaced: 1, held: [], changed: [] });
+    // A row that is left out replaces nothing, whatever amount it names.
+    expect(await upsertSpend(db.q, facebook.rows)).toEqual({ written: 0, replaced: 0, held: [spot], changed: [] });
+  });
+
   test('a Google export without campaign ids, then the same days with them: each day is counted once', async () => {
     await db.q`delete from ad_spend`;
     const days = ['2026-12-05', '2026-12-06'];
@@ -1858,9 +1945,9 @@ test.describe('links and spend in the database', () => {
     await upsertSpend(db.q, [{ day: '2026-12-05', platform: 'meta', campaign_key: 'brand search', campaign: 'Brand Search', cost_cents: 700, clicks: null, impressions: null }]);
 
     expect(googleByName(days).map((r) => r.campaign_key)).toEqual(['brand search', 'brand search']);
-    expect(await upsertSpend(db.q, googleByName(days))).toEqual({ written: 2, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, googleByName(days))).toEqual({ written: 2, replaced: 0, held: [], changed: [] });
     // The rows filed under the name give way to the same campaign under its id.
-    expect(await upsertSpend(db.q, googleById(days))).toEqual({ written: 2, replaced: 2, held: [] });
+    expect(await upsertSpend(db.q, googleById(days))).toEqual({ written: 2, replaced: 2, held: [], changed: [] });
     const once: Array<[string, string, string, number]> = [
       ['2026-12-05', 'google', '215001', 4512],
       ['2026-12-05', 'meta', 'brand search', 700],
@@ -1869,7 +1956,7 @@ test.describe('links and spend in the database', () => {
     expect(await inTable('2026-12-01', '2026-12-31')).toEqual(once);
 
     // Importing either file again, in any order, changes nothing.
-    expect(await upsertSpend(db.q, googleById(days))).toEqual({ written: 2, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, googleById(days))).toEqual({ written: 2, replaced: 0, held: [], changed: [] });
     expect(await upsertSpend(db.q, googleByName(days))).toEqual({
       written: 0,
       replaced: 0,
@@ -1877,13 +1964,14 @@ test.describe('links and spend in the database', () => {
         { day: '2026-12-05', platform: 'google', campaign_key: 'brand search' },
         { day: '2026-12-06', platform: 'google', campaign_key: 'brand search' },
       ],
+      changed: [],
     });
     expect(await inTable('2026-12-01', '2026-12-31')).toEqual(once);
   });
 
   test('the other way round: with ids first, a later file without them adds only the days that are new', async () => {
     await db.q`delete from ad_spend`;
-    expect(await upsertSpend(db.q, googleById(['2026-12-05', '2026-12-06']))).toEqual({ written: 2, replaced: 0, held: [] });
+    expect(await upsertSpend(db.q, googleById(['2026-12-05', '2026-12-06']))).toEqual({ written: 2, replaced: 0, held: [], changed: [] });
     // The campaign's name in other capitals is still the same campaign.
     const later = googleByName(['2026-12-05', '2026-12-06', '2026-12-07']).map((r) => ({ ...r, campaign: 'BRAND SEARCH' }));
     expect(await upsertSpend(db.q, later)).toEqual({
@@ -1893,6 +1981,7 @@ test.describe('links and spend in the database', () => {
         { day: '2026-12-05', platform: 'google', campaign_key: 'brand search' },
         { day: '2026-12-06', platform: 'google', campaign_key: 'brand search' },
       ],
+      changed: [],
     });
     expect(await inTable('2026-12-01', '2026-12-31')).toEqual([
       ['2026-12-05', 'google', '215001', 4512],
@@ -1914,7 +2003,7 @@ test.describe('links and spend in the database', () => {
       // No name: nothing to look for, nothing removed.
       { day, platform: 'google', campaign_key: '215003', campaign: null, cost_cents: 100, clicks: null, impressions: null },
     ];
-    expect(await upsertSpend(db.q, apart)).toEqual({ written: 3, replaced: 1, held: [] });
+    expect(await upsertSpend(db.q, apart)).toEqual({ written: 3, replaced: 1, held: [], changed: [] });
     expect(await inTable(day, day)).toEqual([
       [day, 'google', '215001', 4500],
       [day, 'google', '215002', 2500],
@@ -1935,7 +2024,7 @@ test.describe('links and spend in the database', () => {
     ).rows;
     for (const order of [[split, plain], [plain, split]]) {
       await db.q`delete from ad_spend`;
-      for (const rows of order) expect(await upsertSpend(db.q, rows)).toEqual({ written: 1, replaced: 0, held: [] });
+      for (const rows of order) expect(await upsertSpend(db.q, rows)).toEqual({ written: 1, replaced: 0, held: [], changed: [] });
       expect(await inTable('2026-12-01', '2026-12-31')).toEqual([['2026-12-05', 'meta', '120215550000010001', 14000]]);
     }
   });
@@ -1963,7 +2052,7 @@ test.describe('links and spend in the database', () => {
     for (const rows of [[withId, noId], [noId, ...filler(1000), withId], [withId, ...filler(1000), noId]]) {
       // Twice: the second run must not let one push the other out either.
       for (let run = 0; run < 2; run++) {
-        expect(await upsertSpend(db.q, rows), `${rows.length} rows, run ${run}`).toEqual({ written: rows.length, replaced: 0, held: [] });
+        expect(await upsertSpend(db.q, rows), `${rows.length} rows, run ${run}`).toEqual({ written: rows.length, replaced: 0, held: [], changed: [] });
         expect(await inTable(day, day), `${rows.length} rows, run ${run}`).toEqual(both);
       }
     }
@@ -2581,6 +2670,29 @@ test.describe('the Ad spend page', () => {
     ]);
     const noted = report.getByRole('table', { name: 'Rows read with a change, by reason' }).locator('tbody tr');
     await expect(noted).toHaveText(['Campaign id damaged by a spreadsheet: matched by campaign name instead24, 5']);
+    await expectNoSevereViolations(page, SPEND_TITLE);
+  });
+
+  test('an import that replaced a different amount says so, in one line of the report', async ({ page }) => {
+    await page.goto('/admin/marketing/spend');
+    await hydrated(page);
+    // Only the live site saves, so the test server's answer is made into that of an import that was saved:
+    // two rows, the second in the place of another amount.
+    await page.route('**/admin/marketing/spend', async (route) => {
+      if (route.request().method() !== 'POST') return route.continue();
+      const response = await route.fetch();
+      const body = (await response.text())
+        .replace('"status":"not_live"', '"status":"saved"')
+        .replace('"written":null', '"written":2')
+        .replace('"noted":[]', '"noted":[{"reason":"new_amount","count":1,"lines":[3]}]');
+      return route.fulfill({ response, body });
+    });
+    await page.getByLabel(PASTE_BOX).fill('date,platform,campaign,cost\n2026-11-30,Instagram,Summer,50\n2026-12-01,Instagram,Summer,50');
+    await pressAndWait(page, page.getByRole('button', { name: 'Import' }));
+
+    const report = page.getByTestId('import-report');
+    await expect(report.getByRole('status')).toHaveText('Imported 2 rows');
+    await expect(report.locator('tbody tr')).toHaveText(['Replaced a different amount already saved13']);
     await expectNoSevereViolations(page, SPEND_TITLE);
   });
 
