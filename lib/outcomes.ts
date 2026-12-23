@@ -37,6 +37,8 @@ import type { Q } from './sql-types';
 // A report a platform refused is tried again: by the next press of that
 // booking's button, and every night without anyone pressing (the retry in
 // lib/marketing-jobs.ts), until the platform takes it or the window closes.
+// The same retry picks up a report that never went out at all, because the
+// database could not be reached in the moment after the outcome was saved.
 //
 // The rules are in lib/outcome-shapes.ts, the SQL in lib/outcome-queries.ts and
 // the steps of one report in lib/outcome-steps.ts, all tested. This file hands

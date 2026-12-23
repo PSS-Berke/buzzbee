@@ -1,15 +1,27 @@
-// Removes the tracking the site keeps about one person, for when someone asks
-// us to delete their data. Finds their bookings, email signups and web orders by
-// email address, shows what it found, asks before deleting, then removes:
-//   - where each of those came from (ad click ids, Google and Meta browser ids)
+// Removes the tracking the site keeps about one person, and every note of where
+// they came from, for when someone asks us to delete their data. Finds their
+// bookings, email signups and web orders by email address, shows what it found,
+// asks before deleting, then removes:
+//   - the saved origin of each of those (ad click ids, Google and Meta browser
+//     ids, and the channel, ad tags and pages kept with them)
 //   - what was recorded about their showroom visits (showed, bought, amount)
 //   - the lines about them in the log of what was sent to Google and Meta,
 //     the ones for refunds on their orders included
 //   - the Google click id that bookings made before this release carry in
-//     their notes (the rest of the notes stays)
+//     their notes
+//   - the "[came from: ...]" line at the end of a booking's notes (what the
+//     customer wrote stays)
+//   - the ad tags on their email signups (source, medium, campaign)
+//   - the source on their web orders (channel, ad tags, the "came from" words)
+//   - the source on the checkout steps of those orders in the shopping record
+//     (channel, ad tags, referring site, landing page)
 //
-// It does NOT delete the bookings, signups or orders themselves, and it cannot
-// reach what Stripe holds. It says so at the end.
+// After that, nothing in our database says where the person came from. Their
+// bookings, signups and orders all read as "unknown source" from then on.
+//
+// It does NOT delete the bookings, signups or orders themselves. And it cannot
+// reach what Stripe holds, or the emails the team got about each booking and
+// order, which have a "Came from" line of their own. It says so at the end.
 //
 // Each of the person's bookings is left marked "do not report": if staff later
 // record a showroom sale for it, nothing is sent to Google or Meta. So is each
@@ -27,7 +39,7 @@
 
 import { createInterface } from 'node:readline';
 import { neon } from '@neondatabase/serverless';
-import { eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
+import { eraseOrigins, eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
 
 const USAGE = 'Usage: node --env-file=.env.local scripts/erase-person.mjs <email> [--dry-run]';
 
@@ -57,6 +69,7 @@ const sql = neon(process.env.DATABASE_URL);
 
 const found = await findPerson(sql, addresses[0]);
 const { reservations, subscribes, orders, contexts, outcomes, sends, noteRefs } = found;
+const { cameFromRefs, taggedSignups, sourcedOrders, sourcedSteps } = found;
 
 const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
 
@@ -82,6 +95,14 @@ console.log(
     (refundLines ? ` (${plural(refundLines, 'of them for a refund', 'of them for refunds')})` : '')
 );
 console.log(`  ${plural(noteRefs.length, 'Google click id')} written in booking notes (the rest of the notes stays)`);
+
+// The same story in plain words on the records themselves. Listed apart, so
+// whoever runs this sees that the bookings, signups and orders are changed too.
+console.log('\nWhere they came from, written on the records themselves, which this script removes too:');
+console.log(`  ${plural(cameFromRefs.length, '"came from" line')} at the end of booking notes (what the customer wrote stays)`);
+console.log(`  ${plural(taggedSignups.length, 'email signup')} with ad tags (source, medium, campaign)`);
+console.log(`  ${plural(sourcedOrders.length, 'web order')} with a source (channel, ad tags, "came from")`);
+console.log(`  ${plural(sourcedSteps.length, 'checkout step')} in the shopping record with a source (channel, ad tags, referring site, landing page)`);
 // Said before the question, not only after: the markers are a change too.
 if (reservations.length) {
   console.log('\nEach booking is also left marked "do not report", so a later showroom sale is never sent to Google or Meta.');
@@ -98,7 +119,9 @@ if (reservations.length + subscribes.length + orders.length === 0) {
 }
 
 const unmarked = found.unmarked.length + found.unmarkedOrders.length;
-if (contexts.length + outcomes.length + sends.length + noteRefs.length + unmarked === 0) {
+const tracking = contexts.length + outcomes.length + sends.length + noteRefs.length;
+const origins = cameFromRefs.length + taggedSignups.length + sourcedOrders.length + sourcedSteps.length;
+if (tracking + origins + unmarked === 0) {
   console.log('\nNothing left to remove: this tracking was erased before.');
   process.exit(0);
 }
@@ -136,11 +159,18 @@ if (answer !== 'y' && answer !== 'yes') {
   process.exit(0);
 }
 
+// The tracking first, then the words on the records: the click id has to be
+// out of a booking's notes before the "came from" line behind it is cut.
 const gone = await eraseTracking(sql, found);
+const words = await eraseOrigins(sql, found);
 console.log(`\n→ ${plural(gone.contexts, 'saved origin')} deleted`);
 console.log(`→ ${plural(gone.outcomes, 'showroom outcome')} deleted`);
 console.log(`→ ${plural(gone.sends, 'line')} deleted from the log of sends`);
 console.log(`→ ${plural(gone.notes, 'Google click id')} removed from booking notes`);
+console.log(`→ ${plural(words.cameFrom, '"came from" line')} removed from booking notes`);
+console.log(`→ ${plural(words.signupTags, 'email signup')} cleared of ad tags`);
+console.log(`→ ${plural(words.orderSources, 'web order')} cleared of ${words.orderSources === 1 ? 'its' : 'their'} source`);
+console.log(`→ ${plural(words.stepSources, 'checkout step')} in the shopping record cleared of ${words.stepSources === 1 ? 'its' : 'their'} source`);
 if (gone.markers) {
   console.log(
     `→ ${plural(gone.markers, 'booking')} marked "do not report", so a later showroom sale is never sent to Google or Meta`
@@ -152,11 +182,14 @@ if (gone.orderMarkers) {
   );
 }
 
+// Only what really is left, named piece by piece, so nobody has to go and look.
 console.log('\nLeft in place, on purpose:');
 console.log(
-  `  ${plural(reservations.length, 'booking')}, ${plural(subscribes.length, 'email signup')} and ${plural(orders.length, 'web order')}. ` +
-    'They are the business records. Delete them by hand if the person asked for that too.'
+  `  ${plural(reservations.length, 'booking')}, ${plural(subscribes.length, 'email signup')} and ${plural(orders.length, 'web order')}: ` +
+    'names and contact details, dates, which of our forms each was made on, the mattresses picked, what the customer wrote and what was ordered.'
 );
+if (orders.length) console.log('  The checkout steps of those orders in the shopping record: what was in the cart, and when.');
+console.log('  Where the person came from is no longer on any of them. Delete them by hand if the person asked for that too.');
 console.log('\nStill to do by hand:');
 if (orders.length) {
   console.log('  Stripe keeps its own copy of each order, with the tracking details saved at checkout:');
@@ -164,5 +197,8 @@ if (orders.length) {
   console.log('  Remove or redact them in the Stripe dashboard.');
 } else {
   console.log('  Stripe: search the dashboard for this address. A checkout that was started and never paid is kept there too.');
+}
+if (reservations.length + orders.length) {
+  console.log('  The emails the team got about each booking and order have a "Came from" line. Delete them from the team\'s inboxes.');
 }
 console.log('  What was already sent to Google and Meta is not recalled by this script.');

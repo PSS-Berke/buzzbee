@@ -3,7 +3,7 @@
 // (lib/outcome-shapes.ts `planReport`), send each report through the log of
 // sends, and write the reported amount on the booking. Last come the steps of
 // the nightly retry, which runs a report again for the bookings a platform
-// refused.
+// refused, and for the ones whose report never got as far as the log of sends.
 //
 // lib/outcomes.ts is the door the admin screen uses; it hands these steps the
 // live database and the real senders. They live here, with both passed in, so
@@ -24,6 +24,7 @@ import {
 } from './outcome-queries';
 import {
   REPORT_WINDOW_DAYS,
+  RETRY_UNLOGGED_DAYS,
   SWEEP_MAX_BOOKINGS,
   planReport,
   sweepList,
@@ -107,7 +108,8 @@ export interface ReportTools {
 function runSend(tools: ReportTools, reservationId: number, send: PlannedSend): Promise<SendOutcome> {
   // If the log of sends cannot be reached there is no telling whether this
   // already went out, and a sale counted twice is worse than one counted late:
-  // skip, and let a later press try again.
+  // skip. Nothing is written down then, and the nightly retry finds the report
+  // by exactly that: an outcome that calls for it, and no line (`sweepSteps`).
   const key = { platform: send.platform, event: send.event, ref: String(reservationId), onClaimError: 'skip' as const };
   return send.platform === 'ga4'
     ? tools.sendOnce(key, () => tools.sendGa(send.ga))
@@ -185,7 +187,7 @@ export async function reportSteps(tools: ReportTools, reservationId: number): Pr
     } catch (err) {
       // "Could not look" must never pass for "nothing there": the row says
       // whether this visitor opted out. Nothing is sent. The outcome stays
-      // saved, so pressing the button again later reports it.
+      // saved, so the nightly retry reports it, or the next press of the button.
       console.error(`${TAG} booking ${reservationId}: the visitor's record could not be read, nothing sent`, why(err));
       return { ...result, stopped: 'context_unreadable' };
     }
@@ -238,10 +240,10 @@ export async function reportSteps(tools: ReportTools, reservationId: number): Pr
 // ── The nightly retry ───────────────────────────────────────────────────────
 
 /**
- * How many refused reports are read at most. A booking has up to three, and
- * some have nothing left to send (lib/outcome-shapes.ts `sweepList` drops the
- * ones it can tell, `sweepTurn` passes over the rest), so this is well above
- * the number of bookings put to a platform in a night.
+ * How many reports that did not arrive are read at most. A booking has up to
+ * three, and some have nothing left to send (lib/outcome-shapes.ts `sweepList`
+ * drops the ones it can tell, `sweepTurn` passes over the rest), so this is
+ * well above the number of bookings put to a platform in a night.
  */
 export const SWEEP_READ_LIMIT = SWEEP_MAX_BOOKINGS * 10;
 
@@ -268,7 +270,7 @@ export interface SweepTools {
 export interface SweepResult {
   /** Why nothing was looked at, when nothing was. */
   stopped?: 'switch_off' | 'not_live' | 'error';
-  /** Bookings with a refused report worth another try. */
+  /** Bookings with a report worth another try: one a platform refused, or one that never left a line in the log of sends. */
   found: number;
   /** Bookings put to a platform again in this run, or whose run broke off. Twenty at most. */
   tried: number;
@@ -286,6 +288,13 @@ export interface SweepResult {
  * Report again the bookings that have a report Google or Meta refused, so a
  * showroom sale is not lost because nobody pressed its button a second time.
  * Run once a night by lib/marketing-jobs.ts.
+ *
+ * It also picks up a report that never left a line in the log of sends: the
+ * log could not be reached when the button was pressed, the visitor's record
+ * could not be read, or the run was cut off before it began. Such a booking
+ * looks finished on the screen, so nobody would press it again. Only outcomes
+ * saved in the last few days are picked up this way
+ * (lib/outcome-shapes.ts RETRY_UNLOGGED_DAYS says why).
  *
  * It sends nothing itself. Each booking goes through `tools.report`, the same
  * run a press of its button starts: planned afresh from the saved row, sent
@@ -312,7 +321,16 @@ export async function sweepSteps(tools: SweepTools): Promise<SweepResult> {
   const started = clock();
   let ids: number[];
   try {
-    const failed = await failedReports(tools.read, { windowDays: REPORT_WINDOW_DAYS, limit: SWEEP_READ_LIMIT });
+    // A platform with no password set is left out of the question. No line is
+    // ever written for it, so it would otherwise be asked about for every
+    // recent outcome.
+    const platforms = [...(tools.gaReady ? ['ga4'] : []), ...(tools.metaReady ? ['meta'] : [])];
+    const failed = await failedReports(tools.read, {
+      windowDays: REPORT_WINDOW_DAYS,
+      unloggedDays: RETRY_UNLOGGED_DAYS,
+      limit: SWEEP_READ_LIMIT,
+      platforms,
+    });
     ids = sweepList({
       switchOn: tools.switchOn,
       production: tools.production,
@@ -347,7 +365,8 @@ export async function sweepSteps(tools: SweepTools): Promise<SweepResult> {
     }
     result.tried += 1;
     // Everything a platform already had comes back as "duplicate", so a
-    // delivery here is a report that was refused before and has now arrived.
+    // delivery here is a report that was refused before, or never went out,
+    // and has now arrived.
     if (turn === 'delivered') result.delivered += 1;
     if (turn === 'broke_off') result.errors += 1;
   }

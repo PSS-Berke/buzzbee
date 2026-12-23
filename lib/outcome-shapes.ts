@@ -8,7 +8,8 @@
 // - what staff may type (the amount, the sale date)
 // - when a sale happened, as a moment in time (showroom clocks, Chicago)
 // - which reports go out for one booking, and which must not
-// - which bookings the nightly job reports again after a platform refused them
+// - which bookings the nightly job reports again, after a platform refused
+//   them or their report never got as far as the log of sends
 // - what the screen says about where sales are being reported
 //
 // lib/outcome-queries.ts holds the SQL, lib/outcome-steps.ts the steps of one
@@ -183,6 +184,26 @@ function showroomOffset(ms: number): number {
   return Date.UTC(c.y, c.mo - 1, c.d, c.h, c.mi, c.s) - Math.floor(ms / 1000) * 1000;
 }
 
+/**
+ * The showroom's date and time at one moment with how far its clock is from
+ * UTC written after it: "2026-12-20T14:30:00-06:00" in winter,
+ * "2026-07-04T14:30:00-05:00" in summer.
+ *
+ * For a file whose reader is not told which time zone the times are in
+ * (Google's Data Manager). A time written this way is one moment whoever reads
+ * it, so nothing has to be chosen at upload, and no wrong choice can shift
+ * every sale by hours. It also tells apart the two 1:30 AMs of the night the
+ * clocks go back.
+ */
+export function chicagoOffsetStamp(at: Date): string {
+  const ms = at.getTime();
+  const c = showroomClock(ms);
+  const minutes = Math.round(showroomOffset(ms) / 60_000);
+  const away = Math.abs(minutes);
+  const offset = `${minutes < 0 ? '-' : '+'}${two(Math.floor(away / 60))}:${two(away % 60)}`;
+  return `${c.y}-${two(c.mo)}-${two(c.d)}T${two(c.h)}:${two(c.mi)}:${two(c.s)}${offset}`;
+}
+
 /** When nothing says what time of day it was: the middle of the showroom's day. */
 const MIDDAY = '12:00';
 
@@ -261,8 +282,74 @@ export interface ReportOutcome {
   outcome_at: Date;
 }
 
-/** What was saved about the visitor when they booked (lib/marketing-db.ts). */
-export type ReportContext = Pick<TrackingContextRow, 'opted_out' | 'internal' | 'ga_client_id' | 'fbp' | 'fbc' | 'event_id'>;
+/**
+ * What was saved about the visitor when they booked (lib/marketing-db.ts): the
+ * parts a report is made from, and the parts that tell an erased person's
+ * marker from a visitor's own record (`isEraseMarker`).
+ */
+export type ReportContext = Pick<
+  TrackingContextRow,
+  | 'opted_out'
+  | 'internal'
+  | 'ga_client_id'
+  | 'fbp'
+  | 'fbc'
+  | 'event_id'
+  | 'ga_session_id'
+  | 'click_ids'
+  | 'touches'
+  | 'channel'
+  | 'channel_group'
+  | 'utm_source'
+  | 'referrer'
+  | 'landing'
+  | 'page'
+  | 'device'
+  | 'region'
+>;
+
+/**
+ * True for the row scripts/erase-person.mjs leaves on the booking of a person
+ * who asked to be forgotten: marked "opted out", and empty otherwise. No id
+ * shared with Google or Meta, no browser id, no ad click, no arrival, and
+ * nothing of where the booking came from.
+ *
+ * The record of a visitor who opted out by themselves is not such a row: it
+ * still holds the page they booked on and the channel. The difference matters
+ * to `planReport`. For the visitor, a report that is not sent is written down
+ * as skipped. For the erased person nothing is written at all: a new line in
+ * the log of sends would be a line about them again.
+ *
+ * The same test, column for column, as the `marker` in
+ * lib/erase-person-queries.mjs `findPerson`, as lib/order-queries.ts
+ * `ordersMarkedDoNotReport`, and as the "Needs an outcome" list in
+ * lib/outcome-queries.ts. A test holds them to the same rows.
+ */
+export function isEraseMarker(c: ReportContext): boolean {
+  // The two that are lists must be there and hold nothing. A part that is
+  // missing altogether proves nothing, so a row without it is not a marker.
+  const clicks: unknown = c.click_ids;
+  const noClicks = typeof clicks === 'object' && clicks !== null && !Array.isArray(clicks) && Object.keys(clicks).length === 0;
+  const noArrivals = Array.isArray(c.touches) && c.touches.length === 0;
+  return (
+    c.opted_out === true &&
+    c.event_id === null &&
+    c.ga_client_id === null &&
+    c.ga_session_id === null &&
+    c.fbp === null &&
+    c.fbc === null &&
+    noClicks &&
+    noArrivals &&
+    c.channel === null &&
+    c.channel_group === null &&
+    c.utm_source === null &&
+    c.referrer === null &&
+    c.landing === null &&
+    c.page === null &&
+    c.device === null &&
+    c.region === null
+  );
+}
 
 export interface ReportFacts {
   /** TRACK_STORE_SALES is "on". */
@@ -346,6 +433,10 @@ export function saleOrderId(reservationId: number): string {
  *   does not, nothing more is sent for the booking.
  * - Nothing for a visitor who opted out, for a staff booking, or when no record
  *   of the visitor was saved with the booking: we could not know they agreed.
+ *   Each report that is not sent for one of these reasons is written down as
+ *   skipped. Not so for a person who was erased on request (`isEraseMarker`):
+ *   nothing is sent and nothing is written, so the log of sends stays free of
+ *   lines about them.
  * - Google Analytics: "showed" (qualify_lead), and for a showroom sale the sale
  *   with its amount (close_convert_lead). Both under the visitor's own
  *   Analytics id from the day they booked. No id saved, nothing sent.
@@ -393,6 +484,10 @@ export function planReport(f: ReportFacts): ReportPlan {
     );
   const c = f.context;
   if (!c) return refuse('no_context');
+  // The erased person's marker says "opted out" too, and stops the report the
+  // same way. But it leaves no line: scripts/erase-person.mjs took this
+  // person's lines out of the log, and promises a second run finds none.
+  if (isEraseMarker(c)) return stop('opted_out');
   if (c.opted_out) return refuse('opted_out');
   if (c.internal) return refuse('internal');
 
@@ -457,9 +552,11 @@ export function planReport(f: ReportFacts): ReportPlan {
   return plan;
 }
 
-// ── Trying a refused report again ───────────────────────────────────────────
+// ── Trying a report again ───────────────────────────────────────────────────
 // A report Google or Meta refused (a password that ran out, a bad hour at the
-// platform) is tried again when staff press that booking's button again. Nobody
+// platform) is tried again when staff press that booking's button again. So is
+// one that never got as far as the log of sends: the database dropped out
+// just after the outcome was saved, or the run ended before it began. Nobody
 // presses a finished booking twice, so the nightly job (lib/marketing-jobs.ts)
 // does it for them. This part decides which bookings it tries.
 
@@ -470,16 +567,33 @@ export function planReport(f: ReportFacts): ReportPlan {
  */
 export const SWEEP_MAX_BOOKINGS = 20;
 
-/** One report a platform refused, with what its booking says now (lib/outcome-queries.ts `failedReports`). */
+/**
+ * For how many days after an outcome was last saved a report of it that has
+ * no line at all in the log of sends is still tried by the nightly job.
+ *
+ * A report normally leaves its line within seconds of the press. One with no
+ * line never ran to the end, and the nights right after are the time to catch
+ * it. The limit is there for the day the owner switches TRACK_STORE_SALES on:
+ * every outcome recorded while it was off has no line either, and without a
+ * limit months of old sales would start going out by themselves. With it, at
+ * most the last three days do.
+ */
+export const RETRY_UNLOGGED_DAYS = 3;
+
+/**
+ * One report that did not arrive, with what its booking says now
+ * (lib/outcome-queries.ts `failedReports`): a platform refused it, or it has
+ * no line in the log of sends at all.
+ */
 export interface FailedReport {
   reservation_id: number;
   /** "ga4" or "meta", as the log of sends names them. */
   platform: string;
   /** qualify_lead, close_convert_lead or store_purchase. */
   event: string;
-  /** How often it has been tried. */
+  /** How often it has been tried. None for a report with no line in the log. */
   attempts: number;
-  /** When it was last tried. */
+  /** When it was last tried. For a report with no line in the log, when the outcome was last saved. */
   failed_at: Date;
   outcome: string;
   paid_via: string | null;
@@ -488,7 +602,7 @@ export interface FailedReport {
 }
 
 export interface SweepFacts extends Pick<ReportFacts, 'switchOn' | 'production' | 'gaReady' | 'metaReady'> {
-  /** The refused reports the log of sends holds. */
+  /** The reports that did not arrive: refused by a platform, or with no line in the log of sends. */
   failed: readonly FailedReport[];
   now: Date;
 }
@@ -496,8 +610,8 @@ export interface SweepFacts extends Pick<ReportFacts, 'switchOn' | 'production' 
 /**
  * Which bookings the nightly job reports again, in the order it tries them.
  *
- * A refused report counts only when a new run would really send it, by the
- * rules of `planReport`:
+ * A report that did not arrive counts only when a new run would really send
+ * it, by the rules of `planReport`:
  * - Nothing unless the owner switched showroom reporting on, on the live site.
  * - Only inside the reporting window, counted from the booking's first outcome.
  * - Only to a platform whose password is still set.
@@ -506,10 +620,11 @@ export interface SweepFacts extends Pick<ReportFacts, 'switchOn' | 'production' 
  *   the showroom. A booking staff have since changed to a no-show, or to a
  *   sale paid on the website, has nothing left to send.
  *
- * Each booking is listed once, however many of its reports were refused. The
- * one tried least comes first, then the one that has waited longest, so a
- * report that is refused night after night does not stand in front of one
- * that has had no second try yet.
+ * Each booking is listed once, however many of its reports did not arrive.
+ * The one tried least comes first (a report that was never tried at all before
+ * any that was), then the one that has waited longest, so a report that is
+ * refused night after night does not stand in front of one that has had no
+ * second try yet.
  *
  * The list is not cut to the night's twenty here. Some of these bookings will
  * turn out to have nothing left to send once their run looks closer (see

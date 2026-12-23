@@ -1,7 +1,7 @@
 // The SQL behind the bookings screen (/admin/marketing/bookings): the list of
 // bookings with where each came from, what staff recorded about the visit, the
-// showroom sales that go into Google's upload files, and the reports a platform
-// refused, for the nightly job that tries them again.
+// showroom sales that go into Google's upload files, and the reports that did
+// not arrive, for the nightly job that tries them again.
 //
 // Every function takes the database as its first argument (`q`, see
 // lib/sql-types.ts). On the site that is the live connection, handed over by
@@ -14,8 +14,19 @@
 import type { Touch } from './attribution';
 // Types only, so nothing from the server-only module is loaded here.
 import type { BookingOutcomeRow } from './marketing-db';
+import { onlineSaleCents } from './marketing-report-math';
 import type { FailedReport, Outcome, PaidVia, ReportBooking, ReportOutcome } from './outcome-shapes';
 import type { Q } from './sql-types';
+
+// An erased person's booking, in SQL. scripts/erase-person.mjs leaves one row
+// on it in `tracking_context`: marked "opted out", and empty otherwise. Three
+// statements below ask "is this booking's row that marker?", and each has to
+// spell the test out in full, because a statement here is one fixed text. It
+// is the same test, column for column, as `isEraseMarker` in
+// lib/outcome-shapes.ts (which has the why), the `marker` in
+// lib/erase-person-queries.mjs and lib/order-queries.ts
+// `ordersMarkedDoNotReport`. tests/tracking-outcomes.spec.ts holds all of them
+// to the same rows.
 
 // ── The list ────────────────────────────────────────────────────────────────
 
@@ -23,7 +34,12 @@ import type { Q } from './sql-types';
 export interface LinkedOrder {
   order_number: string;
   paid_at: Date;
-  /** What the goods cost and was kept: subtotal less discount and refunds, no tax or shipping. */
+  /**
+   * What the goods cost and was kept: subtotal less discount, less the goods'
+   * share of any refund. No tax or shipping. Worked out by the overview's own
+   * rule (lib/marketing-report-math.ts `onlineSaleCents`), so the two screens
+   * show one amount for one order.
+   */
   goods_cents: number;
 }
 
@@ -89,10 +105,18 @@ export function isMissingTable(err: unknown): boolean {
  * and then pays on the website is already counted as a website order.
  *
  * An order that was refunded in full is passed over: the guest did not buy
- * online after all, and the row must not steer staff to "On the website". A
- * part refund comes off the amount shown. Refunds are counted the way the
- * orders screen counts them (lib/db.ts): every refund Stripe has not marked
- * failed or canceled.
+ * online after all, and the row must not steer staff to "On the website".
+ * Only then. "In full" means all the money that was paid came back, tax and
+ * shipping included. An order of which any part was kept is still an online
+ * purchase, and still the reason not to enter a second sale for the same
+ * goods in the showroom.
+ *
+ * A part refund comes off the amount shown the way the overview takes it off
+ * (lib/marketing-report-math.ts `onlineSaleCents`, which is used here itself):
+ * a refund is one amount of money, and part of it is tax and shipping going
+ * back, so only the goods' share of it comes off the goods. Refunds are
+ * counted the way the orders screen counts them (lib/db.ts): every refund
+ * Stripe has not marked failed or canceled.
  *
  * The orders tables are made the first time an order is saved. Until then there
  * are no orders to find, which is what this answers.
@@ -100,14 +124,23 @@ export function isMissingTable(err: unknown): boolean {
 export async function linkedOrders(q: Q, reservationIds: number[]): Promise<Map<number, LinkedOrder>> {
   const found = new Map<number, LinkedOrder>();
   if (!reservationIds.length) return found;
-  let rows: Array<LinkedOrder & { reservation_id: number }>;
+  type Row = Pick<LinkedOrder, 'order_number' | 'paid_at'> & {
+    reservation_id: number;
+    subtotal_cents: number;
+    discount_cents: number;
+    total_cents: number;
+    refunded_cents: number;
+  };
+  let rows: Row[];
   try {
-    rows = await q<LinkedOrder & { reservation_id: number }>`
-      select r.id::int as reservation_id, w.order_number, w.paid_at, w.goods_cents
+    rows = await q<Row>`
+      select r.id::int as reservation_id, w.order_number, w.paid_at,
+             w.subtotal_cents, w.discount_cents, w.total_cents, w.refunded_cents
         from reservations r
        cross join lateral (
               select o.order_number, o.paid_at,
-                     (o.subtotal_cents - o.discount_cents - coalesce(back.cents, 0))::int as goods_cents
+                     o.subtotal_cents::int as subtotal_cents, o.discount_cents::int as discount_cents,
+                     o.total_cents::int as total_cents, coalesce(back.cents, 0)::int as refunded_cents
                 from web_orders o
                 left join lateral (
                        select sum(f.amount_cents) as cents
@@ -118,7 +151,7 @@ export async function linkedOrders(q: Q, reservationIds: number[]): Promise<Map<
                where lower(o.email) = lower(r.email)
                  and o.paid_at > r.created_at
                  and o.paid_at <= r.created_at + interval '90 days'
-                 and (coalesce(back.cents, 0) = 0 or o.subtotal_cents - o.discount_cents - back.cents > 0)
+                 and not (o.total_cents > 0 and coalesce(back.cents, 0) >= o.total_cents)
                order by o.paid_at asc
                limit 1
             ) w
@@ -128,13 +161,21 @@ export async function linkedOrders(q: Q, reservationIds: number[]): Promise<Map<
     if (isMissingTable(err)) return found;
     throw err;
   }
-  for (const { reservation_id, ...order } of rows) found.set(Number(reservation_id), order);
+  for (const { reservation_id, order_number, paid_at, ...money } of rows) {
+    found.set(Number(reservation_id), { order_number, paid_at, goods_cents: onlineSaleCents(money) });
+  }
   return found;
 }
 
 /**
  * Bookings, the latest visit first, each with where it came from, what staff
  * recorded, and an online order by the same person if there is one.
+ *
+ * The "needs an outcome" list (`waiting`) leaves out the booking of a person
+ * who was erased on request. Erasing takes the recorded outcome away with the
+ * rest, and without this the booking would come back on that list, asking
+ * staff to write down again what the person asked us to forget. It still
+ * shows on the full list, like any booking.
  */
 export async function listBookings(q: Q, opts: ListOptions): Promise<BookingListRow[]> {
   const waiting = Boolean(opts.waiting && opts.today);
@@ -149,7 +190,14 @@ export async function listBookings(q: Q, opts: ListOptions): Promise<BookingList
       left join tracking_context c on c.kind = 'booking' and c.ref = r.id::text
       left join booking_outcomes o on o.reservation_id = r.id
      where not ${waiting}::boolean
-        or (o.reservation_id is null and r.preferred_date <= ${opts.today ?? null}::date)
+        or (o.reservation_id is null and r.preferred_date <= ${opts.today ?? null}::date
+            and not coalesce(
+                  c.opted_out and c.event_id is null
+                  and c.ga_client_id is null and c.ga_session_id is null and c.fbp is null and c.fbc is null
+                  and c.click_ids = '{}'::jsonb and c.touches = '[]'::jsonb
+                  and c.channel is null and c.channel_group is null and c.utm_source is null
+                  and c.referrer is null and c.landing is null and c.page is null
+                  and c.device is null and c.region is null, false))
      order by r.preferred_date desc nulls last, r.time_slot desc nulls last, r.id desc
      limit ${opts.limit}::int offset ${opts.offset}::int
   `;
@@ -160,15 +208,23 @@ export async function listBookings(q: Q, opts: ListOptions): Promise<BookingList
   return rows.map((r) => ({ ...r, linked_order: orders.get(r.id) ?? null }));
 }
 
-/** How many bookings the list holds in all, for the page links. */
+/** How many bookings the list holds in all, for the page links. Counts exactly the rows `listBookings` lists. */
 export async function countBookings(q: Q, opts: Pick<ListOptions, 'waiting' | 'today'> = {}): Promise<number> {
   const waiting = Boolean(opts.waiting && opts.today);
   const rows = await q<{ n: number }>`
     select count(*)::int as n
       from reservations r
+      left join tracking_context c on c.kind = 'booking' and c.ref = r.id::text
       left join booking_outcomes o on o.reservation_id = r.id
      where not ${waiting}::boolean
-        or (o.reservation_id is null and r.preferred_date <= ${opts.today ?? null}::date)
+        or (o.reservation_id is null and r.preferred_date <= ${opts.today ?? null}::date
+            and not coalesce(
+                  c.opted_out and c.event_id is null
+                  and c.ga_client_id is null and c.ga_session_id is null and c.fbp is null and c.fbc is null
+                  and c.click_ids = '{}'::jsonb and c.touches = '[]'::jsonb
+                  and c.channel is null and c.channel_group is null and c.utm_source is null
+                  and c.referrer is null and c.landing is null and c.page is null
+                  and c.device is null and c.region is null, false))
   `;
   return Number(rows[0]?.n ?? 0);
 }
@@ -340,20 +396,45 @@ export async function markReportedFromLog(q: Q, reservationId: number): Promise<
   return rows.length ? Number(rows[0].reported_cents) : null;
 }
 
-// ── Reports a platform refused ──────────────────────────────────────────────
+// ── Reports that did not arrive ─────────────────────────────────────────────
+
+/** The platforms an outcome is reported to, as the log of sends names them. */
+const REPORT_PLATFORMS = ['ga4', 'meta'] as const;
 
 /**
- * The outcome reports a platform refused, for bookings whose first outcome is
- * no older than `windowDays` days: the lines of the log of sends that say
- * "failed" for "showed" (qualify_lead) or for a showroom sale
- * (close_convert_lead, store_purchase). For the nightly job that tries them
- * again (lib/marketing-jobs.ts). Which of them really are tried is decided by
+ * The outcome reports that did not arrive, for bookings whose first outcome is
+ * no older than `windowDays` days. For the nightly job that tries them again
+ * (lib/marketing-jobs.ts). Which of them really are tried is decided by
  * lib/outcome-shapes.ts `sweepList`, from what each booking says now.
  *
- * The log names a booking by its id, as text. A line that has been tried least
- * comes first, then the one that has waited longest, so when there are more
- * than `limit` a report that is refused night after night does not stand in
- * front of one that has had no second try yet.
+ * The list starts from the outcomes themselves, not from the log of sends.
+ * Each outcome is put next to the three reports it can lead to: "showed"
+ * (qualify_lead) and the two for a showroom sale (close_convert_lead,
+ * store_purchase). The log names a booking by its id, as text. A report is
+ * listed in two cases:
+ * - Its line in the log says "failed": a platform refused it.
+ * - It has no line at all, the outcome as it stands calls for it, and the
+ *   outcome was saved in the last `unloggedDays` days. That is a report that
+ *   never ran to the end: the log could not be reached at that moment, the
+ *   visitor's record could not be read, or the run was cut off before it
+ *   began. Reading only the log would never find it, because it left nothing
+ *   there to find. The limit of days is for the day the owner switches
+ *   showroom reporting on (lib/outcome-shapes.ts RETRY_UNLOGGED_DAYS).
+ *
+ * A report that must never go out (the visitor opted out, a staff booking, no
+ * saved record) is written down as "skipped" the first time it is planned, so
+ * it has a line and is not listed. One kind of booking leaves no such line on
+ * purpose: that of a person who was erased on request. It is kept off this
+ * list by its marker instead (see the top of this file).
+ *
+ * `platforms` leaves out a platform that has no password set. Nothing is ever
+ * written down for it, so every recent outcome would otherwise be listed for
+ * it and stand in front of the reports that can be sent.
+ *
+ * A report that has been tried least comes first (one with no line was never
+ * tried), then the one that has waited longest, so when there are more than
+ * `limit` a report that is refused night after night does not stand in front
+ * of one that has had no second try yet.
  *
  * That order only moves a line that is tried. A line no new run can send any
  * more (its booking is gone, or the visitor's record has lost the id) is never
@@ -362,17 +443,38 @@ export async function markReportedFromLog(q: Q, reservationId: number): Promise<
  * (lib/outcome-shapes.ts `sweepTurn`), which is why it reads more lines here
  * than it will ever send.
  */
-export async function failedReports(q: Q, opts: { windowDays: number; limit: number }): Promise<FailedReport[]> {
+export async function failedReports(
+  q: Q,
+  opts: { windowDays: number; unloggedDays: number; limit: number; platforms?: readonly string[] }
+): Promise<FailedReport[]> {
   return q<FailedReport>`
-    select o.reservation_id::int as reservation_id, s.platform, s.event, s.attempts, s.last_at as failed_at,
+    select o.reservation_id::int as reservation_id, w.platform, w.event,
+           coalesce(s.attempts, 0)::int as attempts, coalesce(s.last_at, o.updated_at) as failed_at,
            o.outcome, o.paid_via, o.outcome_at
-      from tracking_sends s
-      join booking_outcomes o on o.reservation_id::text = s.ref
-     where s.state = 'failed'
-       and ((s.platform = 'ga4' and s.event in ('qualify_lead', 'close_convert_lead'))
-            or (s.platform = 'meta' and s.event = 'store_purchase'))
-       and o.outcome_at > now() - make_interval(days => ${opts.windowDays}::int)
-     order by s.attempts asc, s.last_at asc, o.reservation_id asc
+      from booking_outcomes o
+     cross join (values ('ga4', 'qualify_lead'), ('ga4', 'close_convert_lead'), ('meta', 'store_purchase')) as w(platform, event)
+      left join tracking_sends s on s.platform = w.platform and s.event = w.event and s.ref = o.reservation_id::text
+     where o.outcome_at > now() - make_interval(days => ${opts.windowDays}::int)
+       and w.platform = any(${[...(opts.platforms ?? REPORT_PLATFORMS)]}::text[])
+       and (s.state = 'failed'
+            or (s.ref is null
+                and o.updated_at > now() - make_interval(days => ${opts.unloggedDays}::int)
+                and case when w.event = 'qualify_lead' then o.outcome in ('showed', 'sold')
+                         else o.outcome = 'sold' and o.paid_via = 'showroom'
+                              and o.sale_cents is not null and o.sold_on is not null
+                    end
+                and not exists (
+                      select 1
+                        from tracking_context c
+                       where c.kind = 'booking' and c.ref = o.reservation_id::text
+                         and c.opted_out and c.event_id is null
+                         and c.ga_client_id is null and c.ga_session_id is null and c.fbp is null and c.fbc is null
+                         and c.click_ids = '{}'::jsonb and c.touches = '[]'::jsonb
+                         and c.channel is null and c.channel_group is null and c.utm_source is null
+                         and c.referrer is null and c.landing is null and c.page is null
+                         and c.device is null and c.region is null
+                    )))
+     order by coalesce(s.attempts, 0) asc, coalesce(s.last_at, o.updated_at) asc, o.reservation_id asc, w.platform asc, w.event asc
      limit ${opts.limit}::int
   `;
 }
