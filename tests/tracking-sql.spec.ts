@@ -696,6 +696,72 @@ test.describe('sending one conversion once, start to finish', () => {
     expect(await claimSend(db.q, other)).toBeNull();
   });
 
+  /** A claim that fails outright: the database refuses it before it runs, or the connection breaks after it ran. */
+  type Broken = 'before it ran' | 'after it ran';
+  function brokenClaim(when: Broken): Q {
+    return async <T>(strings: TemplateStringsArray, ...values: unknown[]) => {
+      if (!strings.join('?').includes(CLAIM)) return db.q<T>(strings, ...values);
+      if (when === 'after it ran') await db.q<T>(strings, ...values);
+      throw new Error('connection reset');
+    };
+  }
+
+  test('a send whose own claim failed never writes "failed" or "no answer" onto the line of a request that is still sending', async () => {
+    const wentWrong: Array<[string, SendResult]> = [
+      ['refused', { ok: false, status: 500, detail: 'rejected' }],
+      ['timed out', { ok: false, timeout: true, detail: 'timeout' }],
+    ];
+    for (const when of ['before it ran', 'after it ran'] as const) {
+      for (const [how, answer] of wentWrong) {
+        const what = `claim broke ${when}, send ${how}`;
+        const key: SendKey = { platform: 'meta', event: 'Schedule', ref: `booking-broken-${what}`, dedupeSafe: true };
+
+        // One request has the line and is in the middle of its send.
+        let platformAnswers: (result: SendResult) => void = () => {};
+        const holder = sendOnceWith(db.q, key, () => new Promise<SendResult>((resolve) => (platformAnswers = resolve)));
+        await expect.poll(async () => (await sendLine(key))?.state, { message: what }).toBe('pending');
+
+        // A second one cannot claim it, sends anyway, and its send goes wrong.
+        const second = sender(answer);
+        const { result } = await quietly(() => sendOnceWith(brokenClaim(when), key, second.send, { ledgerMs: 1000 }));
+        expect(result.state, what).toBe(how === 'refused' ? 'failed' : 'unknown');
+        expect(second.made.calls, what).toBe(1);
+        // The line still says what is true of it: it is being sent. Handed
+        // back, it would have let a third request send while the first still is.
+        expect(await sendLine(key), what).toEqual({ state: 'pending', attempts: 1, status: null, detail: null, ms: null });
+        const third = sender(ACCEPTED);
+        expect(await sendOnceWith(db.q, key, third.send), what).toEqual({ state: 'duplicate' });
+        expect(third.made.calls, what).toBe(0);
+
+        // The request that holds the line finishes it as usual.
+        platformAnswers(ACCEPTED);
+        expect(await holder, what).toEqual({ state: 'ok' });
+        expect(await sendLine(key), what).toMatchObject({ state: 'ok', attempts: 1, status: 204 });
+      }
+    }
+  });
+
+  test('a send whose own claim failed still writes down that the platform took it, and one that was refused waits its ten minutes', async () => {
+    // Taken: true whoever holds the line, and it stops every further try.
+    const taken: SendKey = { platform: 'ga4', event: 'generate_lead', ref: 'booking-broken-taken' };
+    expect((await quietly(() => sendOnceWith(brokenClaim('after it ran'), taken, sender(ACCEPTED).send))).result).toEqual({ state: 'ok' });
+    expect(await sendLine(taken)).toMatchObject({ state: 'ok', attempts: 1, status: 204 });
+
+    // Refused, and the claim had made a line before it broke. Nobody can tell
+    // whose line it is, so it is left "being sent". Where the platform drops a
+    // repeat by itself, the next try after ten minutes takes it over.
+    const order: SendKey = { platform: 'meta', event: 'Purchase', ref: 'BB-broken-refused', dedupeSafe: true };
+    const refused = sender({ ok: false, status: 503, detail: 'rejected' });
+    expect((await quietly(() => sendOnceWith(brokenClaim('after it ran'), order, refused.send))).result).toEqual({ state: 'failed', detail: 'rejected' });
+    expect(await sendLine(order)).toMatchObject({ state: 'pending', attempts: 1 });
+    const again = sender(ACCEPTED);
+    expect(await sendOnceWith(db.q, order, again.send)).toEqual({ state: 'duplicate' });
+    await ageSend(order, '11 minutes');
+    expect(await sendOnceWith(db.q, order, again.send)).toEqual({ state: 'ok' });
+    expect(again.made.calls).toBe(1);
+    expect(await sendLine(order)).toMatchObject({ state: 'ok', attempts: 2 });
+  });
+
   test('a skip is recorded with its reason, and never throws', async () => {
     const key: SendKey = { platform: 'meta', event: 'Schedule', ref: 'booking-skip-steps' };
     await recordSkipWith(db.q, key, 'opted_out');

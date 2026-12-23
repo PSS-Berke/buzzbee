@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto';
 import { after, NextRequest, NextResponse } from 'next/server';
-import { isPlainEmail } from '@/lib/plain-email';
+import { isPlainEmail, tidyEmail } from '@/lib/plain-email';
 import { canonicalizeEmail, normalizePhone } from '@/lib/submissions';
 import { elmhurstStore } from '@/data/store';
 import { insertReservation, setReservationMeeting, SlotTakenError } from '@/lib/db';
@@ -170,7 +170,10 @@ export async function POST(req: NextRequest) {
   // makes the confirmation carry a calendar invite and the reminder emails fire
   // without a human in the loop. Historical 'request-visit' rows still hold a
   // null date/slot; the partial unique index tolerates them.
-  const normalizedEmail = email?.trim().toLowerCase() ?? '';
+
+  // The address without what the customer cannot see (lib/plain-email.ts). This
+  // one, never the one that was sent, is checked, saved, written to and counted.
+  const normalizedEmail = tidyEmail(email ?? '');
 
   // Invalid input → 400 (JSON) or back to the page with an error flag (no-JS form).
   const bad = (msg: string) =>

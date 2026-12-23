@@ -68,9 +68,11 @@ function why(err: unknown): string {
  * It cannot be finished when the claim made its line and that never becomes
  * known here: the connection broke, no answer ever came, or the server stopped
  * before it did. Nothing then tells this claim's line from another request's,
- * so an unsent refund or showroom sale can stay "being sent". Ten minutes
- * later its line is written off as "no answer", like any other nobody
- * finished, and it is not sent again.
+ * so the line of an unsent refund or showroom sale, and of any send that did
+ * not go through, can stay "being sent". Ten minutes later it is dealt with
+ * like any other line nobody finished: tried again where the platform drops a
+ * repeat by itself, written off as "no answer" and not sent again where it
+ * does not.
  */
 export async function sendOnceWith(
   q: Q,
@@ -120,17 +122,17 @@ export async function sendOnceWith(
     // that arrived. It is true whoever holds the line, and stops any further
     // try. An error here is not the end of it: the note is tried again below.
     if (outcome.state === 'ok' && (await note().catch(() => false))) return true;
-    return claim.then(
-      // The late claim came back "not yours": the line is another request's,
-      // which may be sending at this moment. Only "the platform has it" is
-      // written onto it. Anything else would hand the other request's line
-      // back while it is still in use.
-      (attempt) => (attempt === null && outcome.state !== 'ok' ? false : note()),
-      // The claim failed outright. It may have reached the database all the
-      // same, so the note is still tried. If there is no line, this changes
-      // nothing.
-      () => note()
+    // Anything else is written only onto a line known to be this request's own:
+    // the late claim answered, and it had won. If it came back "not yours", the
+    // line is another request's. If it failed outright, it may have made a line
+    // before it broke or may have met another request's, and nothing tells
+    // which. That other request may be sending at this moment, and "failed" on
+    // its line would let a third one send as well.
+    const ours = await claim.then(
+      (attempt) => attempt !== null,
+      () => false
     );
+    return ours || outcome.state === 'ok' ? note() : false;
   };
 
   try {

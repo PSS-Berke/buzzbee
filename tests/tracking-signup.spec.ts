@@ -16,7 +16,7 @@ import {
 } from '../lib/lead-shapes';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import { sha256 } from '../lib/order-events';
-import { isPlainEmail } from '../lib/plain-email';
+import { isPlainEmail, tidyEmail } from '../lib/plain-email';
 import { QUIZ_HEADLINES } from '../lib/quiz-headlines';
 import { QUIZ_HEADLINES as QUIZ_HEADLINES_OF_THE_QUIZ, calculateResult, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
 import { contextFrom, contextRowFrom, type RequestFacts } from '../lib/request-shapes';
@@ -105,6 +105,18 @@ const WRAPPED_ADDRESSES = [
   'victim@gm\u00adail.com',
   // "victim" in the form email uses for other alphabets.
   '=?utf-8?q?victim?=@gmail.com',
+];
+
+/**
+ * One good address as it can arrive without its owner seeing anything wrong:
+ * copied from a message or a contact card with an unseen mark at an end.
+ */
+const UNSEEN_AROUND = [
+  '\u200bann@example.com',
+  '\u202aann@example.com\u202c',
+  'ann@example.com\u200e',
+  '\ufeff\u2068 Ann@Example.com\u2069\u200b\n',
+  '\u00a0ann@example.com\u00ad',
 ];
 
 type Posted = Record<string, unknown>;
@@ -600,6 +612,31 @@ test.describe('reading a signup request', () => {
     for (const bad of ['a@b', 'a@.com', 'a@b..com', 'a@-b.com', 'a@b-.com', `a@${'b'.repeat(64)}.com`, 'a@b@c.com']) {
       expect(signupEmail(bad), bad).toBeUndefined();
     }
+  });
+
+  test('an address that looks right on the screen is taken, whatever came along with it unseen', () => {
+    for (const sent of UNSEEN_AROUND) expect(signupEmail(sent), JSON.stringify(sent)).toBe('ann@example.com');
+    // A phone turns a typed apostrophe into a curly one.
+    expect(signupEmail('Mary.O\u2019Neil@example.com')).toBe("mary.o'neil@example.com");
+    expect(signupEmail('mary.o\u2018neil@example.com')).toBe("mary.o'neil@example.com");
+    // Only the ends are cleared. Inside, the same marks would be one more way to respell an inbox.
+    for (const inside of ['an\u200bn@example.com', 'ann\u200b@example.com', 'ann@\u200eexample.com', 'ann@exam\u2060ple.com', 'ann@example\u00ad.com']) {
+      expect(signupEmail(inside), JSON.stringify(inside)).toBeUndefined();
+    }
+    // Clearing the ends opens no way in for an address with text around it, and curly quotes are not plain letters.
+    for (const wrapped of [...WRAPPED_ADDRESSES.map((a) => `\u200b${a}\u200b`), '\u2018ann@example.com\u2019', '\u201cann\u201d@example.com', 'ann@o\u2019neil.com']) {
+      expect(signupEmail(wrapped), JSON.stringify(wrapped)).toBeUndefined();
+    }
+    // Nothing but unseen marks is no address, and a tidied address stays as it is.
+    for (const nothing of ['\u200b', ' \u200e\u202c ', '']) expect(tidyEmail(nothing), JSON.stringify(nothing)).toBe('');
+    expect(tidyEmail(tidyEmail(UNSEEN_AROUND[3]))).toBe('ann@example.com');
+  });
+
+  test('a request holding nothing but unseen marks does not keep the server busy', () => {
+    const started = Date.now();
+    expect(signupEmail(`a${'\u200b'.repeat(500_000)}a@example.com`)).toBeUndefined();
+    expect(signupEmail(`${' '.repeat(500_000)}ann@example.com${'\u200b'.repeat(500_000)}`)).toBe('ann@example.com');
+    expect(Date.now() - started).toBeLessThan(2000);
   });
 
   test('an address holding an invisible or broken character is not an address', () => {
@@ -1383,6 +1420,33 @@ test.describe('a signup that is saved', () => {
     expect(d.waiting()).toBe(0);
     expect(await signups()).toEqual([]);
     expect(await welcomed()).toEqual([]);
+  });
+
+  test('an address with an unseen mark at an end is saved, emailed and counted as the plain address it is', async () => {
+    const d = desk();
+    const quiz = { productSlug: 'nod', firmness: 'Soft' };
+    // The guide goes out once, however the same address is pasted.
+    expect(await signupWith(d.steps, json({ email: UNSEEN_AROUND[0], source: 'sleep-guide-lp' }))).toEqual(NEW);
+    for (const email of UNSEEN_AROUND.slice(1)) {
+      expect(await signupWith(d.steps, json({ email, source: 'sleep-guide-lp' })), JSON.stringify(email)).toEqual(NOT_NEW);
+    }
+    expect(d.outbox).toEqual([{ to: 'ann@example.com', kind: 'guide' }]);
+    expect(await welcomed()).toEqual(['ann@example.com']);
+
+    // And the quiz's match three times, not three times for each spelling.
+    for (const email of UNSEEN_AROUND) await signupWith(d.steps, json({ email, source: 'quiz-result', quiz }));
+    expect(d.matchAsks).toEqual(Array<string>(UNSEEN_AROUND.length).fill('ann@example.com'));
+    expect(d.outbox.filter((email) => email.kind === 'match').map((email) => email.to)).toEqual(Array<string>(QUIZ_EMAILS_A_DAY).fill('ann@example.com'));
+
+    // A phone's curly apostrophe: the inbox has the straight one, and that is where the guide goes.
+    expect(await signupWith(d.steps, json({ email: 'mary.o\u2019neil@example.com', source: 'footer-newsletter' }))).toEqual(NEW);
+    expect(d.outbox.at(-1)).toEqual({ to: "mary.o'neil@example.com", kind: 'guide' });
+
+    expect((await signups()).map((row) => `${row.email} ${row.source}`)).toEqual([
+      'ann@example.com sleep-guide-lp',
+      'ann@example.com quiz-result',
+      "mary.o'neil@example.com footer-newsletter",
+    ]);
   });
 
   test('a limit on matches that cannot be read lets the match through, and its log line holds no address', async () => {
