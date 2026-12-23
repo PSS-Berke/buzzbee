@@ -1,20 +1,18 @@
 'use client';
 
 import { FormEvent, useEffect, useId, useRef, useState } from 'react';
-
-declare global {
-  interface Window {
-    gtag?: (...args: unknown[]) => void;
-  }
-}
+import { readAttribution } from '@/lib/attribution';
+import { trackSignup } from '@/lib/events';
+import { signupMethod, type SignupSource } from '@/lib/signup-shapes';
 
 interface Props {
-  source: string;
+  /** Which form this is. Saved with the signup, and decides the name it is counted under. */
+  source: SignupSource;
   buttonLabel?: string;
   placeholder?: string;
   /** layout style — 'inline' for footer-style horizontal, 'stacked' for hero LP */
   layout?: 'inline' | 'stacked';
-  /** for analytics — distinguish hero vs mid-page form on the LP */
+  /** Where on the page the form sits. Still accepted from the pages that pass it; no longer reported. */
   formPosition?: 'hero' | 'mid-page' | 'footer';
   microcopy?: string;
   successHeading?: string;
@@ -28,7 +26,6 @@ export default function EmailCaptureForm({
   buttonLabel = 'Send me the guide',
   placeholder = 'your@email.com',
   layout = 'stacked',
-  formPosition = 'hero',
   microcopy = 'We won’t spam you. Unsubscribe anytime.',
   successHeading = 'Check your inbox.',
   successBody = 'Your Sleep Guide is on its way. (Subject line: “Your Busby Sleep Guide.”) If you don’t see it in 5 minutes, peek in spam or support@mybusby.com will sort it out.',
@@ -75,9 +72,11 @@ export default function EmailCaptureForm({
       const res = await fetch('/api/subscribe', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
+        // With where this visitor came from (the ad or link, and the pages
+        // they arrived on), saved next to the signup.
+        body: JSON.stringify({ ...payload, attribution: readAttribution() }),
       });
-      const json = (await res.json()) as { ok: boolean; error?: string };
+      const json = (await res.json()) as { ok: boolean; inserted?: boolean; error?: string };
       if (!json.ok) {
         setStatus('error');
         setErrorMsg(
@@ -86,7 +85,11 @@ export default function EmailCaptureForm({
         );
         return;
       }
-      window.gtag?.('event', 'lp_form_submit', { form_position: formPosition, source });
+      // Counted only when the server says this address is new on this form. A
+      // repeat, or a robot caught by the hidden box, gets the same thank-you
+      // below and is not counted again.
+      const method = signupMethod(source);
+      if (json.inserted === true && method) trackSignup({ method });
       setStatus('success');
     } catch {
       setStatus('error');
