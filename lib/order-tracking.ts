@@ -35,7 +35,8 @@ import { recordSkip, sendOnce } from './send-once';
 // Never sent: a Stripe test order, an order opened on a preview, an order from
 // a staff browser, and an order from a buyer who opted out of sharing with
 // Google and Meta. All four are decided from what was frozen on the checkout
-// when it opened.
+// when it opened. Nor is an order paid more than two weeks ago: by then it has
+// been counted or it never will be, and an old link must not count it again.
 //
 // The decisions themselves live in lib/order-shapes.ts, where tests run them
 // with made-up senders. This file gives them the live ones.

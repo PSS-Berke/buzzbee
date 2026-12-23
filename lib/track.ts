@@ -1,5 +1,5 @@
 import { itemFacts } from '../data/products';
-import { readAttribution } from './attribution';
+import { readAttribution, type Attribution } from './attribution';
 import {
   gaItems,
   gaPurchaseParams,
@@ -9,6 +9,7 @@ import {
   type OrderItem,
   type TrackedOrder,
 } from './event-shapes';
+import { bbState } from './privacy';
 import { firstTime, google, googleUserData, isLiveSite, meta, newEventId, tagsAllowed } from './tracker';
 
 // Every shopping step the site reports from the browser, in one place, so
@@ -65,8 +66,11 @@ function googleCart(items: TrackItem[]): Params {
 
 /** The server's copy of a step: for Meta, in case the pixel is blocked, and for our own tables. */
 function serverCopy(event: 'ViewContent' | 'AddToCart', item: TrackItem, eventId: string) {
-  // Not for a preview, a staff browser or a visitor who opted out: the server
-  // would have nothing it may send, and nothing real to record.
+  // Not for a preview or a staff browser: there is nothing real to record.
+  // And not for a visitor who opted out. The server may send Meta nothing
+  // about them, and our own count of shopping steps leaves them out of every
+  // step by choice (lib/shop-record.ts), so there is no reason to tell the
+  // server what they looked at.
   if (!tagsAllowed()) return;
   fetch('/api/track', {
     method: 'POST',
@@ -100,17 +104,32 @@ export function trackViewCart(items: TrackItem[]) {
   google('view_cart', googleCart(items.map(described)));
 }
 
+/** What a checkout page adds to its /api/checkout request. */
+export interface CheckoutTrackingFields {
+  eventId: string;
+  attribution: Attribution;
+  /** Only ever `true`, and only for a visitor this page counts as opted out. */
+  optedOut?: true;
+}
+
 /**
  * The customer pressed the button that opens Stripe. Returns what to add to the
  * /api/checkout request: the event id, so the server's copy matches this one,
  * and where the visitor came from, so the paid order can be tied to its ad.
+ *
+ * For a visitor this page counts as opted out it also says so. The page can
+ * know what the server cannot see: it places a visitor in Europe by the
+ * device's clock, the server only by where the request comes from. The page has
+ * told that visitor sharing is off, and the server keeps the promise on its
+ * word: no id of theirs goes to Stripe, and the paid order is reported to
+ * nobody. For everyone else the request is exactly as it was.
  */
-export function trackBeginCheckout(given: TrackItem[], extra: Params = {}) {
+export function trackBeginCheckout(given: TrackItem[], extra: Params = {}): CheckoutTrackingFields {
   const items = given.map(described);
   const eventId = newEventId('checkout');
   google('begin_checkout', { ...googleCart(items), ...extra });
   meta('InitiateCheckout', metaItemsData(items), { eventId });
-  return { eventId, attribution: readAttribution() };
+  return { eventId, attribution: readAttribution(), ...(bbState().optedOut ? { optedOut: true as const } : {}) };
 }
 
 /** What /api/checkout/confirm answers for a paid order. */

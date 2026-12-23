@@ -2,6 +2,7 @@ import 'server-only';
 import type Stripe from 'stripe';
 import type { ResolvedLineItem } from '@/data/products';
 import { insertRefund, insertShopEvent, insertWebOrder } from './db';
+import { stepIsRecorded } from './order-shapes';
 import type { RequestContext } from './request-context';
 import { stripeClient } from './stripe';
 
@@ -11,9 +12,19 @@ import { stripeClient } from './stripe';
 // None of this may ever get in a customer's way: a database that is slow or down
 // is logged and given up on. The nightly order check saves whatever was missed.
 //
-// Only the live site writes. Previews may share its database. A shopping step
-// from a staff browser is left out as well: staff trying the checkout are not
-// shoppers. A paid order is always saved, whoever placed it.
+// Only the live site writes. Previews may share its database.
+//
+// Who is in the shopping steps (product views, cart adds, checkouts started):
+// shoppers on the live site who are not staff and have not opted out of sharing
+// with Google and Meta. Staff trying the checkout are not shoppers. Opted-out
+// visitors (the site's switch, Global Privacy Control, Europe) are left out of
+// all three steps alike. Their browsers never post a product view or a cart
+// add, so counting only their checkouts would show checkouts that nothing led
+// up to. The rule is lib/order-shapes.ts `stepIsRecorded`.
+//
+// A paid order is always saved, whoever placed it. So the orders can include
+// buyers the steps before them do not: read the steps as how shoppers who can
+// be counted move from one step to the next, not as a count of everyone.
 
 const GIVE_UP_MS = 4000;
 
@@ -123,7 +134,8 @@ export async function saveRefunds(which: Pick<Stripe.RefundListParams, 'payment_
  * Save a product view, a cart add or a checkout started, with where the visitor
  * behind `ctx` came from (lib/request-context.ts). The arrival credited and its
  * plain name are the ones the order itself will carry, so the steps and the
- * orders line up source by source. No id of the visitor is kept.
+ * orders line up source by source. No id of the visitor is kept. Nothing is
+ * saved for a staff browser or a visitor who opted out.
  */
 export async function saveShopStep(step: {
   eventId: string;
@@ -133,8 +145,9 @@ export async function saveShopStep(step: {
   ctx: RequestContext;
 }): Promise<void> {
   const { ctx } = step;
-  // The live site under its real name only, and never a staff browser.
-  if (!ctx.live || ctx.internal) return;
+  // The live site under its real name only, never a staff browser, and not a
+  // visitor who opted out (see the top of this file).
+  if (!stepIsRecorded(ctx)) return;
   const from = ctx.credited;
   await save(step.event, () =>
     insertShopEvent({

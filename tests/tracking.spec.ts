@@ -14,28 +14,41 @@ import { googleContact, metaContact, newOrderNumber } from '../lib/order-events'
 import { sendStateOf } from '../lib/order-queries';
 import {
   METADATA_MAX_KEYS,
+  PURCHASE_MAX_AGE_MS,
   adsContactAllowed,
   afterDuplicate,
   browserMayCount,
   checkoutMetadata,
+  orderForBrowser,
   purchaseDone,
   purchaseSkipReason,
+  purchaseTooOld,
   refundRef,
+  refundSettled,
   reportPurchase,
   reportRefund,
+  stepIsRecorded,
   toTrackedOrder,
+  withBrowserChoice,
+  type Asker,
   type CheckoutVisitor,
   type OrderSenders,
   type PlatformResult,
 } from '../lib/order-shapes';
-import { contextFrom } from '../lib/request-shapes';
+import { contextFrom, contextRowFrom, type RequestFacts } from '../lib/request-shapes';
 import type { SendKey, SendResult } from '../lib/send-once';
 import { sendOutcome } from '../lib/send-shapes';
 import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
 import { syntheticClientId, type GaEventInput, type MetaEventInput } from '../lib/server-event-shapes';
 import type { Q } from '../lib/sql-types';
-import { test, expect, watch, names, find, shopNames, hydrated, LOCAL } from './helpers';
+import { test, expect, watch, names, find, shopNames, hydrated, LIVE, LOCAL } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
+
+// The page counts a visitor on a European clock as opted out, and then prints
+// every event as "skipped". These tests are about a visitor who may be counted,
+// so the clock is fixed wherever the tests happen to run. The one test about a
+// European visitor opens its own window.
+test.use({ timezoneId: 'America/Chicago' });
 
 /**
  * Walks a shopper from a product to a paid order in a real browser and checks
@@ -47,7 +60,9 @@ import { makeTestDb, type TestDb } from './pg';
  * Then the server's side of an order, with plain values and made-up senders:
  * what a checkout writes onto the Stripe session, which paid orders are
  * reported, and the log of sends (a real Postgres inside the test) that lets
- * one of several callers report an order or a refund.
+ * one of several callers report an order or a refund. And the two places the
+ * page and the server must agree about one visitor: an opt-out only the page
+ * can see, and which browser is handed a paid order to count.
  *
  * Run with: npm run build && npm run test:tracking
  */
@@ -236,6 +251,54 @@ test('Studio Go reports the delivery choice, and one abandon when the buyer come
   expect(names(sent).filter((n) => n === 'google:grab_and_go_checkout_abandon')).toHaveLength(1);
   // The address alone never counts a sale.
   expect(names(sent)).not.toContain('google:grab_and_go_purchase');
+});
+
+test('a visitor on a European clock is opted out for the server too, on the page\'s word', async ({ browser }) => {
+  // The page places a visitor in Europe by the device's clock and tells them
+  // sharing is off. The server cannot see a clock: from an American connection
+  // this request looks like anyone's. So the page says it in the request.
+  const context = await browser.newContext({ timezoneId: 'Europe/Berlin' });
+  try {
+    const page = await context.newPage();
+    const sent = await watch(page);
+    const serverCopies: string[] = [];
+    page.on('request', (r) => {
+      if (r.method() === 'POST' && new URL(r.url()).pathname === '/api/track') serverCopies.push(r.url());
+    });
+    let checkoutBody: Record<string, unknown> = {};
+    let checkoutHeaders: Record<string, string> = {};
+    await page.route('**/api/checkout', async (r) => {
+      checkoutBody = r.request().postDataJSON();
+      checkoutHeaders = await r.request().allHeaders();
+      await r.fulfill({ json: { url: '/studio-go?checkout=cancelled' } });
+    });
+
+    // On the live site's name, where it matters.
+    await page.goto(LIVE + '/studio-go');
+    await hydrated(page);
+    expect(await page.evaluate(() => (window as unknown as { __bb: object }).__bb)).toMatchObject({
+      live: true,
+      consentRegion: true,
+      optedOut: true,
+      tags: false,
+    });
+    await page.getByRole('button', { name: /Buy now for/ }).click();
+    await page.waitForURL((url) => url.searchParams.get('checkout') === 'cancelled');
+
+    // Nothing in the request itself shows the opt-out...
+    expect(checkoutHeaders['sec-gpc']).toBeUndefined();
+    expect(checkoutHeaders.cookie ?? '').not.toContain('bb_optout');
+    // ...so the page adds its word, and only that.
+    expect(checkoutBody.optedOut).toBe(true);
+    expect(Object.keys(checkoutBody).sort()).toEqual(['attribution', 'eventId', 'fulfillment', 'items', 'optedOut']);
+
+    // In the browser nothing was sent to anyone, and the server was not told what they looked at.
+    await expect.poll(() => names(sent)).toEqual(expect.arrayContaining(['skipped:view_item', 'skipped:begin_checkout']));
+    expect(names(sent).filter((n) => !n.startsWith('skipped:'))).toEqual([]);
+    expect(serverCopies).toEqual([]);
+  } finally {
+    await context.close();
+  }
 });
 
 test('coming back from Stripe keeps the ad that brought the buyer', async ({ page }) => {
@@ -541,10 +604,134 @@ test.describe('what a checkout writes onto the Stripe session', () => {
   });
 });
 
+// ── An opt-out only the page can see ────────────────────────────────────────
+
+test.describe('a visitor the page counts as opted out, on a request that does not show it', () => {
+  /** A European clock on an American connection: no privacy header, no opt-out cookie, an American address. */
+  const REQUEST: RequestFacts = {
+    production: true,
+    host: 'www.mybusby.com',
+    ownOrigin: 'https://www.mybusby.com',
+    cookie: '_ga=GA1.1.1234567890.1733400000; _fbp=fb.1.1766000000000.1116446470; _fbc=fb.1.1766240000000.IwAR-meta-click',
+    userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_1 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1',
+    secGpc: null,
+    secFetchSite: 'same-origin',
+    origin: 'https://www.mybusby.com',
+    referer: 'https://www.mybusby.com/checkout',
+    country: 'US',
+    region: 'IL',
+    ip: '203.0.113.7',
+    ga: { clientId: '1234567890.1733400000', sessionId: '1766400000' },
+    attribution: { first: GOOGLE_CLICK, last: AD_CLICK, path: [GOOGLE_CLICK, AD_CLICK] },
+  };
+  const traveller = () => contextFrom(REQUEST);
+  /** Everything in that request that points at one person or one click. */
+  const THEIR_IDS = ['IwAR-meta-click', 'Cj0-google-click', '203.0.113.7', '1234567890', '1766400000', 'fb.1.', 'iPhone'];
+
+  test('the request alone reads as a visitor who may be reported', () => {
+    const ctx = traveller();
+    expect(ctx).toMatchObject({ live: true, optedOut: false, sendable: true });
+    expect(checkoutMetadata('BB-261223-TRAVEL', ctx)).toMatchObject({ visitor_ip: '203.0.113.7', ga_client_id: '1234567890.1733400000' });
+  });
+
+  test('a request that does not say "opted out" is left exactly as it was read', () => {
+    const ctx = traveller();
+    expect(withBrowserChoice(ctx, { items: [], eventId: 'checkout-1', attribution: {} })).toBe(ctx);
+    // Only a plain yes counts. Anything else is not the page's word.
+    for (const notYes of [false, 'true', 1, 'yes', null, undefined, {}, []]) {
+      expect(withBrowserChoice(ctx, { optedOut: notYes }), String(notYes)).toBe(ctx);
+    }
+    for (const notABody of [null, undefined, 'optedOut', 42]) expect(withBrowserChoice(ctx, notABody)).toBe(ctx);
+  });
+
+  test('it can only ever add a "no": a visitor the server sees as opted out stays so', () => {
+    const gpc = contextFrom({ ...REQUEST, secGpc: '1' });
+    expect(gpc.optedOut).toBe(true);
+    for (const body of [{ optedOut: false }, {}, { optedOut: true }]) {
+      expect(withBrowserChoice(gpc, body)).toMatchObject({ optedOut: true, sendable: false });
+    }
+  });
+
+  test('on the page\'s word: marked opted out, never to be reported, and none of their ids left to store', () => {
+    const before = traveller();
+    const ctx = withBrowserChoice(before, { optedOut: true });
+    expect(ctx.optedOut).toBe(true);
+    expect(ctx.sendable).toBe(false);
+    expect(ctx.ga).toEqual({});
+    expect(ctx.meta).toEqual({ optedOut: true });
+    expect(ctx.clickIds).toEqual({});
+    const held = JSON.stringify(ctx);
+    for (const id of THEIR_IDS) expect(held, id).not.toContain(id);
+    // Which ad brought them is still known, and the rest of the reading is untouched.
+    expect(ctx).toMatchObject({
+      live: true,
+      internal: false,
+      channel: before.channel,
+      channelGroup: before.channelGroup,
+      pageUrl: 'https://www.mybusby.com/checkout',
+      credited: { utm_source: 'instagram', utm_campaign: 'winter-sale' },
+    });
+    expect(ctx.attribution?.path).toHaveLength(2);
+    // The reading it was made from is not changed under anyone's feet.
+    expect(before.clickIds).not.toEqual({});
+    expect(before.optedOut).toBe(false);
+  });
+
+  test('so nothing of theirs goes to Stripe, the paid order is reported to nobody, and no browser is handed it', () => {
+    const ctx = withBrowserChoice(traveller(), { optedOut: true });
+    const metadata = checkoutMetadata('BB-261223-EUROPE', ctx, 'pickup');
+    expect(metadata.ads_opt_out).toBe('1');
+    for (const key of ID_KEYS) expect(metadata, key).not.toHaveProperty(key);
+    const written = JSON.stringify(metadata);
+    for (const id of THEIR_IDS) expect(written, id).not.toContain(id);
+    expect(metadata).toMatchObject({ order_number: 'BB-261223-EUROPE', utm_campaign: 'winter-sale', fulfillment: 'pickup' });
+
+    expect(purchaseSkipReason({ livemode: true, metadata })).toBe('opted_out');
+    const anyBrowser: Asker = { live: true, optedOut: false, internal: false };
+    expect(orderForBrowser(metadata, PAID_AT, anyBrowser, NOW)).toBe(false);
+    expect(adsContactAllowed({ metadata }, PAID_AT, NOW)).toBe(false);
+  });
+
+  test('the row saved next to the checkout holds none of their ids, and they are not in the step counts', () => {
+    const ctx = withBrowserChoice(traveller(), { optedOut: true });
+    const row = contextRowFrom('checkout', 'BB-261223-EUROPE', ctx, { eventId: 'checkout-0f8fad5b-d9cb-469f-a165-70867728950e', valueCents: 59900 });
+    expect(row).toMatchObject({
+      kind: 'checkout',
+      ref: 'BB-261223-EUROPE',
+      opted_out: true,
+      ga_client_id: null,
+      ga_session_id: null,
+      fbp: null,
+      fbc: null,
+      click_ids: {},
+      utm_campaign: 'winter-sale',
+      value_cents: 59900,
+    });
+    const saved = JSON.stringify(row);
+    for (const id of THEIR_IDS) expect(saved, id).not.toContain(id);
+    expect(stepIsRecorded(ctx)).toBe(false);
+  });
+
+  test('our own step counts take shoppers on the live site who are not staff and have not opted out', () => {
+    expect(stepIsRecorded({ live: true, internal: false, optedOut: false })).toBe(true);
+    // Opted-out browsers never post their product views, so their checkouts are left out with them.
+    expect(stepIsRecorded({ live: true, internal: false, optedOut: true })).toBe(false);
+    expect(stepIsRecorded({ live: true, internal: true, optedOut: false })).toBe(false);
+    expect(stepIsRecorded({ live: false, internal: false, optedOut: false })).toBe(false);
+  });
+});
+
 // ── A paid order, read back from Stripe ─────────────────────────────────────
 
 const PAID_AT = new Date('2026-12-22T18:00:00Z');
 const SESSION_CREATED = 1798048500;
+const DAY_MS = 24 * 60 * 60 * 1000;
+/**
+ * The moment the server reports an order in these tests: five minutes after it
+ * was paid. Fixed, because an order paid long ago is no longer reported, and
+ * these tests must read the same next month as today.
+ */
+const NOW = PAID_AT.getTime() + 5 * 60 * 1000;
 
 interface SessionOver {
   id?: string;
@@ -698,7 +885,7 @@ test.describe('reporting a paid order from the server', () => {
   test('goes to Google and Meta under the order number, with the buyer\'s own ids', async () => {
     const f = fakes();
     const session = paidSession();
-    expect(await reportPurchase(f, session, PAID_AT)).toBe(true);
+    expect(await reportPurchase(f, session, PAID_AT, NOW)).toBe(true);
 
     const order = toTrackedOrder(session);
     expect(f.ga).toEqual([
@@ -733,15 +920,15 @@ test.describe('reporting a paid order from the server', () => {
     const session = paidSession({ metadata: { order_number: 'BB-261222-NOGA01' } });
     const first = fakes();
     const again = fakes();
-    await reportPurchase(first, session, PAID_AT);
-    await reportPurchase(again, session, new Date(PAID_AT.getTime() + 86_400_000));
+    await reportPurchase(first, session, PAID_AT, NOW);
+    await reportPurchase(again, session, new Date(PAID_AT.getTime() + 86_400_000), NOW);
     const id = syntheticClientId('BB-261222-NOGA01', SESSION_CREATED);
     expect(id).toMatch(/^\d{1,10}\.\d{10}$/);
     expect(first.ga[0].clientId).toBe(id);
     expect(again.ga[0].clientId).toBe(id);
     // Another order is another visitor.
     const other = fakes();
-    await reportPurchase(other, paidSession({ metadata: { order_number: 'BB-261222-NOGA02' } }), PAID_AT);
+    await reportPurchase(other, paidSession({ metadata: { order_number: 'BB-261222-NOGA02' } }), PAID_AT, NOW);
     expect(other.ga[0].clientId).not.toBe(id);
   });
 
@@ -759,7 +946,7 @@ test.describe('reporting a paid order from the server', () => {
       expect(purchaseSkipReason(session), reason).toBe(reason);
       const f = fakes();
       // Dealt with: there is nothing to try again later.
-      expect(await quietly(() => reportPurchase(f, session, PAID_AT)), reason).toBe(true);
+      expect(await quietly(() => reportPurchase(f, session, PAID_AT, NOW)), reason).toBe(true);
       expect(f.ga, reason).toEqual([]);
       expect(f.meta, reason).toEqual([]);
       const ref = toTrackedOrder(session).id;
@@ -787,12 +974,12 @@ test.describe('reporting a paid order from the server', () => {
       [{ meta: { ok: false, detail: 'too_old' } }, true, 'too old for Meta to take'],
     ];
     for (const [answers, done, why] of cases) {
-      expect(await reportPurchase(fakes(answers), paidSession(), PAID_AT), why).toBe(done);
+      expect(await reportPurchase(fakes(answers), paidSession(), PAID_AT, NOW), why).toBe(done);
     }
 
     // Off the live site nothing is sent and nothing is left to do here.
     const off = fakes({}, { sendOnce: async () => ({ state: 'off' }) });
-    expect(await reportPurchase(off, paidSession(), PAID_AT)).toBe(true);
+    expect(await reportPurchase(off, paidSession(), PAID_AT, NOW)).toBe(true);
     expect(off.ga).toEqual([]);
     expect(off.meta).toEqual([]);
 
@@ -809,6 +996,41 @@ test.describe('reporting a paid order from the server', () => {
     for (const [results, done] of table) expect(purchaseDone(results), results.join(' + ')).toBe(done);
   });
 
+  test('an order paid long ago is no longer reported, whoever asks and whatever the log remembers', async () => {
+    // A free order: no payment at Stripe to carry the note that it was counted.
+    const session = paidSession({ metadata: { order_number: 'BB-261222-AGED01' }, payment_intent: null });
+
+    // Thirteen days on is late, but a bank payment can take that long to clear.
+    const late = fakes();
+    expect(await reportPurchase(late, session, PAID_AT, PAID_AT.getTime() + 13 * DAY_MS)).toBe(true);
+    expect(late.ga).toHaveLength(1);
+    expect(late.meta).toHaveLength(1);
+    expect(late.skips).toEqual([]);
+
+    // A hundred days on, its confirmation link is opened again.
+    const old = fakes();
+    expect(await quietly(() => reportPurchase(old, session, PAID_AT, PAID_AT.getTime() + 100 * DAY_MS))).toBe(true);
+    expect(old.ga).toEqual([]);
+    expect(old.meta).toEqual([]);
+    expect(old.skips).toEqual([
+      { platform: 'ga4', event: 'purchase', ref: 'BB-261222-AGED01', reason: 'too_old' },
+      { platform: 'meta', event: 'Purchase', ref: 'BB-261222-AGED01', reason: 'too_old' },
+    ]);
+
+    expect(PURCHASE_MAX_AGE_MS).toBe(14 * DAY_MS);
+    expect(purchaseTooOld(PAID_AT, PAID_AT.getTime() + PURCHASE_MAX_AGE_MS)).toBe(false);
+    expect(purchaseTooOld(PAID_AT, PAID_AT.getTime() + PURCHASE_MAX_AGE_MS + 1)).toBe(true);
+    // A clock that runs behind does not make an order old.
+    expect(purchaseTooOld(PAID_AT, PAID_AT.getTime() - DAY_MS)).toBe(false);
+    // A time that cannot be read is sent as "now" by both senders, so it is not old either.
+    expect(purchaseTooOld(new Date('not a date'), NOW)).toBe(false);
+    // The reason an order must not be reported at all comes first.
+    const optedOut = fakes();
+    const never = paidSession({ metadata: { order_number: 'BB-261222-AGED02', ads_opt_out: '1' } });
+    await quietly(() => reportPurchase(optedOut, never, PAID_AT, PAID_AT.getTime() + 100 * DAY_MS));
+    expect(optedOut.skips.map((s) => s.reason)).toEqual(['opted_out', 'opted_out']);
+  });
+
   test('"already claimed" is only finished once the log says the platform has it', async () => {
     expect(afterDuplicate('ok')).toBe('duplicate');
     expect(afterDuplicate('skipped')).toBe('duplicate');
@@ -822,11 +1044,43 @@ test.describe('reporting a paid order from the server', () => {
 
     for (const [state, done] of [['ok', true], ['skipped', true], ['pending', false], ['failed', false], [null, false]] as const) {
       const f = fakes({}, { sendOnce: async () => ({ state: 'duplicate' }), sendState: async () => state });
-      expect(await reportPurchase(f, paidSession(), PAID_AT), String(state)).toBe(done);
+      expect(await reportPurchase(f, paidSession(), PAID_AT, NOW), String(state)).toBe(done);
       expect(f.ga).toEqual([]);
       expect(f.meta).toEqual([]);
     }
   });
+});
+
+test('a refund another delivery has claimed is finished only once the log says how that one went', async () => {
+  expect(refundSettled('ok')).toBe(true);
+  expect(refundSettled('skipped')).toBe(true);
+  // Timed out: Google may have it, and it is never sent a second time. Asking again would change nothing.
+  expect(refundSettled('unknown')).toBe(true);
+  // Still being sent by the other delivery, which can yet be cut off.
+  expect(refundSettled('pending')).toBe(false);
+  expect(refundSettled('failed')).toBe(false);
+  // The log could not be read: not knowing is not "done".
+  expect(refundSettled(null)).toBe(false);
+  expect(refundSettled(undefined)).toBe(false);
+
+  const session = paidSession({ metadata: { order_number: 'BB-261222-BACK00' }, payment_intent: 'pi_3Claimed' });
+  const refund = { newCents: 10_000, totalCents: 10_000 };
+  for (const [state, done] of [['ok', true], ['skipped', true], ['unknown', true], ['pending', false], ['failed', false], [null, false]] as const) {
+    const asked: string[] = [];
+    const f = fakes(
+      {},
+      {
+        sendOnce: async () => ({ state: 'duplicate' }),
+        sendState: async (key) => {
+          asked.push(`${key.platform} ${key.event} ${key.ref}`);
+          return state;
+        },
+      }
+    );
+    expect(await reportRefund(f, session, refund), String(state)).toBe(done);
+    expect(f.ga, String(state)).toEqual([]);
+    expect(asked).toEqual(['ga4 refund pi_3Claimed:10000']);
+  }
 });
 
 // ── The same, against the real log of sends ─────────────────────────────────
@@ -880,13 +1134,13 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
     const slow = new Promise<SendResult>((resolve) => (release = resolve));
     const f = logged({ ga: [slow], meta: [slow] });
 
-    const first = reportPurchase(f, session, PAID_AT);
+    const first = reportPurchase(f, session, PAID_AT, NOW);
     await expect.poll(() => sendStateOf(db.q, keys.google)).toBe('pending');
     await expect.poll(() => sendStateOf(db.q, keys.meta)).toBe('pending');
 
     // The second caller sends nothing, and does not claim the order is counted:
     // the first one's send can still fail.
-    expect(await reportPurchase(f, session, PAID_AT)).toBe(false);
+    expect(await reportPurchase(f, session, PAID_AT, NOW)).toBe(false);
     expect(f.ga).toHaveLength(1);
     expect(f.meta).toHaveLength(1);
 
@@ -896,7 +1150,7 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
     expect(await sendStateOf(db.q, keys.meta)).toBe('ok');
 
     // A reload, or the nightly check: nothing more is sent, and now it is done.
-    expect(await reportPurchase(f, session, PAID_AT)).toBe(true);
+    expect(await reportPurchase(f, session, PAID_AT, NOW)).toBe(true);
     expect(f.ga).toHaveLength(1);
     expect(f.meta).toHaveLength(1);
   });
@@ -913,7 +1167,7 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
     // The order page wins Google, and its own send takes a moment.
     let googleAnswers!: (r: SendResult) => void;
     const f = logged({ ga: [new Promise<SendResult>((resolve) => (googleAnswers = resolve))] });
-    const page = reportPurchase(f, session, PAID_AT);
+    const page = reportPurchase(f, session, PAID_AT, NOW);
     await expect.poll(() => sendStateOf(db.q, keys.google)).toBe('pending');
 
     // Meta takes the webhook's copy first, then Google answers the page.
@@ -932,11 +1186,11 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
     const keys = purchaseKeys('BB-261222-HALF01');
     const f = logged({ meta: [{ ok: false, status: 500, detail: 'rejected' }] });
 
-    expect(await quietly(() => reportPurchase(f, session, PAID_AT))).toBe(false);
+    expect(await quietly(() => reportPurchase(f, session, PAID_AT, NOW))).toBe(false);
     expect(await sendStateOf(db.q, keys.google)).toBe('ok');
     expect(await sendStateOf(db.q, keys.meta)).toBe('failed');
 
-    expect(await reportPurchase(f, session, PAID_AT)).toBe(true);
+    expect(await reportPurchase(f, session, PAID_AT, NOW)).toBe(true);
     expect(await sendStateOf(db.q, keys.meta)).toBe('ok');
     expect(f.ga).toHaveLength(1);
     expect(f.meta).toHaveLength(2);
@@ -947,8 +1201,8 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
   test('a send that timed out is tried again: both platforms drop a repeat by themselves', async () => {
     const session = paidSession({ metadata: { order_number: 'BB-261222-SLOW01' } });
     const f = logged({ ga: [TIMED_OUT], meta: [TIMED_OUT] });
-    expect(await reportPurchase(f, session, PAID_AT)).toBe(false);
-    expect(await reportPurchase(f, session, PAID_AT)).toBe(true);
+    expect(await reportPurchase(f, session, PAID_AT, NOW)).toBe(false);
+    expect(await reportPurchase(f, session, PAID_AT, NOW)).toBe(true);
     expect(f.ga).toHaveLength(2);
     expect(f.ga[0].clientId).toBe(f.ga[1].clientId);
     expect(f.meta).toHaveLength(2);
@@ -958,7 +1212,7 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
     const session = paidSession({ metadata: { order_number: 'BB-261222-GPC002', ads_opt_out: '1' } });
     const keys = purchaseKeys('BB-261222-GPC002');
     const f = logged();
-    expect(await quietly(() => reportPurchase(f, session, PAID_AT))).toBe(true);
+    expect(await quietly(() => reportPurchase(f, session, PAID_AT, NOW))).toBe(true);
     expect(f.ga).toEqual([]);
     expect(f.meta).toEqual([]);
     const rows = await db.q<{ platform: string; state: string; detail: string }>`
@@ -971,6 +1225,41 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
     expect(await sendStateOf(db.q, keys.meta)).toBe('skipped');
   });
 
+  test('a free order whose lines the nightly clean-up removed is not sent again when its link is reopened', async () => {
+    // Free: no payment at Stripe, so the log of sends is all that remembers it was counted.
+    const session = paidSession({ metadata: { order_number: 'BB-261222-FREE01' }, payment_intent: null });
+    const f = logged();
+    expect(await reportPurchase(f, session, PAID_AT, NOW)).toBe(true);
+    expect(f.ga).toHaveLength(1);
+    expect(f.meta).toHaveLength(1);
+
+    // What the nightly clean-up does to lines over 90 days old.
+    await db.q`delete from tracking_sends where ref = ${'BB-261222-FREE01'}`;
+    expect(await sendStateOf(db.q, purchaseKeys('BB-261222-FREE01').google)).toBeNull();
+
+    // The confirmation link, opened again a hundred days after payment.
+    expect(await quietly(() => reportPurchase(f, session, PAID_AT, NOW + 100 * DAY_MS))).toBe(true);
+    expect(f.ga).toHaveLength(1);
+    expect(f.meta).toHaveLength(1);
+    const rows = await db.q<{ platform: string; state: string; detail: string }>`
+      select platform, state, detail from tracking_sends where ref = ${'BB-261222-FREE01'} order by platform
+    `;
+    expect(rows).toEqual([
+      { platform: 'ga4', state: 'skipped', detail: 'too_old' },
+      { platform: 'meta', state: 'skipped', detail: 'too_old' },
+    ]);
+  });
+
+  test('an old order the log still holds keeps its line: "too old" never replaces "sent"', async () => {
+    const session = paidSession({ metadata: { order_number: 'BB-261222-KEPT01' }, payment_intent: null });
+    const f = logged();
+    expect(await reportPurchase(f, session, PAID_AT, NOW)).toBe(true);
+    expect(await quietly(() => reportPurchase(f, session, PAID_AT, NOW + 30 * DAY_MS))).toBe(true);
+    expect(f.ga).toHaveLength(1);
+    expect(await sendStateOf(db.q, purchaseKeys('BB-261222-KEPT01').google)).toBe('ok');
+    expect(await sendStateOf(db.q, purchaseKeys('BB-261222-KEPT01').meta)).toBe('ok');
+  });
+
   test('with the log of sends down, the order is still sent', async () => {
     const down: Q = async () => {
       throw new Error('fetch failed');
@@ -978,7 +1267,7 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
     const session = paidSession({ metadata: { order_number: 'BB-261222-DOWN01' } });
     const f = logged({}, down);
     // A rare second copy is better than a lost sale, and both platforms drop it.
-    expect(await quietly(() => reportPurchase(f, session, PAID_AT))).toBe(true);
+    expect(await quietly(() => reportPurchase(f, session, PAID_AT, NOW))).toBe(true);
     expect(f.ga).toHaveLength(1);
     expect(f.meta).toHaveLength(1);
   });
@@ -1022,6 +1311,35 @@ test.describe('the log of sends keeps an order and a refund to one copy', () => 
     expect(await quietly(() => reportRefund(f, session, refund))).toBe(false);
     expect(await reportRefund(f, session, refund)).toBe(true);
     expect(f.ga).toHaveLength(2);
+    expect(await reportRefund(f, session, refund)).toBe(true);
+    expect(f.ga).toHaveLength(2);
+  });
+
+  test('a repeat of a refund notice that lands while the first is still being sent asks to be told again', async () => {
+    const session = paidSession({ metadata: { order_number: 'BB-261222-BACK06' }, payment_intent: 'pi_3Midway' });
+    const refund = { newCents: 10_000, totalCents: 10_000 };
+    const key = { platform: 'ga4', event: 'refund', ref: 'pi_3Midway:10000' } as const;
+
+    // The first delivery's send is held open, as a slow Google would hold it.
+    let answer!: (r: SendResult) => void;
+    const f = logged({ ga: [new Promise<SendResult>((resolve) => (answer = resolve))] });
+    const first = reportRefund(f, session, refund);
+    await expect.poll(() => sendStateOf(db.q, key)).toBe('pending');
+
+    // Stripe's second delivery sends nothing, and does not say "done": if the
+    // first is cut off here, this refund has no other way to reach Google.
+    expect(await reportRefund(f, session, refund)).toBe(false);
+    expect(f.ga).toHaveLength(1);
+
+    // The first one is cut short and fails. The repeat Stripe was asked for sends it.
+    answer(UNREACHABLE);
+    expect(await quietly(() => first)).toBe(false);
+    expect(await sendStateOf(db.q, key)).toBe('failed');
+    expect(await reportRefund(f, session, refund)).toBe(true);
+    expect(f.ga).toHaveLength(2);
+    expect(await sendStateOf(db.q, key)).toBe('ok');
+
+    // From here on a repeat is finished, and nothing more is sent.
     expect(await reportRefund(f, session, refund)).toBe(true);
     expect(f.ga).toHaveLength(2);
   });
@@ -1086,6 +1404,40 @@ test.describe('what the order-confirmed page is handed', () => {
     expect(browserMayCount(PAID_AT, now + 30 * 24 * HOUR)).toBe(false);
     // A time that cannot be read is not "fresh".
     expect(browserMayCount(new Date('not a date'), now)).toBe(false);
+  });
+
+  test('the order goes only to a browser whose own copy is wanted', () => {
+    const buyers: Asker = { live: true, optedOut: false, internal: false, gaClientId: '1234567890.1733400000' };
+    const notes = { order_number: 'BB-1', ga_client_id: '1234567890.1733400000' };
+    expect(orderForBrowser(notes, PAID_AT, buyers, now)).toBe(true);
+
+    // The same link in another browser: an in-app browser handing over to
+    // Safari, a forwarded link. Google could not merge its copy with the first.
+    expect(orderForBrowser(notes, PAID_AT, { ...buyers, gaClientId: '987654321.1766000000' }, now)).toBe(false);
+    expect(orderForBrowser(notes, PAID_AT, { ...buyers, gaClientId: undefined }, now)).toBe(false);
+    // The checkout noted no Google id (that browser blocked Google), so there is nothing to tell browsers apart by.
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, gaClientId: undefined }, now)).toBe(true);
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, buyers, now)).toBe(true);
+    expect(orderForBrowser(null, PAID_AT, buyers, now)).toBe(true);
+
+    // An order the server deliberately told nobody about is not handed to any browser.
+    expect(orderForBrowser({ ...notes, ads_opt_out: '1' }, PAID_AT, buyers, now)).toBe(false);
+    expect(orderForBrowser({ ...notes, bb_internal: '1' }, PAID_AT, buyers, now)).toBe(false);
+    // Nor is any order handed to a browser that is itself opted out or staff.
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, optedOut: true }, now)).toBe(false);
+    expect(orderForBrowser({ order_number: 'BB-1' }, PAID_AT, { ...buyers, internal: true }, now)).toBe(false);
+
+    // An order opened on a preview: the preview may print it, the live site must not count it.
+    const preview = { order_number: 'BB-1', bb_not_live: '1' };
+    expect(orderForBrowser(preview, PAID_AT, { live: false, optedOut: false, internal: false }, now)).toBe(true);
+    expect(orderForBrowser(preview, PAID_AT, { live: true, optedOut: false, internal: false }, now)).toBe(false);
+
+    // Only in the first day, and only when the asking browser could be read.
+    expect(orderForBrowser(notes, PAID_AT, buyers, now + 23 * HOUR)).toBe(true);
+    expect(orderForBrowser(notes, PAID_AT, buyers, now + 24 * HOUR)).toBe(false);
+    expect(orderForBrowser(notes, PAID_AT, undefined, now)).toBe(false);
+    // Only "1" means yes.
+    expect(orderForBrowser({ ...notes, ads_opt_out: '0', bb_internal: '', bb_not_live: 'no' }, PAID_AT, buyers, now)).toBe(true);
   });
 
   test('the hashed contact for Google Ads, only in the first hour and never for an opted-out or staff order', () => {

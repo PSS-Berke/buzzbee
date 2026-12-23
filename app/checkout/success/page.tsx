@@ -76,8 +76,9 @@ function FulfillmentNote() {
 // sale is counted. The server checks the session with Stripe and answers with
 // the order, which is then counted from the browser too, under the same order
 // number. Both sides deduplicate, so a refresh is fine. This page counts
-// nothing by itself: no order in the answer (an old link, an unpaid session)
-// means nothing is sent.
+// nothing by itself: no order in the answer means nothing is sent. The server
+// leaves the order out for an old link, an unpaid session, a buyer who opted
+// out, and a browser other than the one that opened the checkout.
 function OrderAlert() {
   const sessionId = useSearchParams().get('session_id');
 

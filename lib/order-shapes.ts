@@ -1,6 +1,9 @@
 // What the server writes onto a Stripe checkout when it opens, and what it
 // decides once that checkout is paid or refunded: which order is reported to
 // Google and Meta, under which ids, and when the order counts as dealt with.
+// Also the two places where the page and the server must agree about one
+// visitor: an opt-out only the page can see, and which browser is handed a
+// paid order to count.
 //
 // Kept apart from lib/order-tracking.ts, which hands these functions the live
 // senders and the live log of sends, so tests can run every decision with plain
@@ -8,7 +11,7 @@
 
 import type Stripe from 'stripe';
 import { itemFacts } from '../data/products';
-import { describeAttribution } from './attribution';
+import { describeAttribution, type Attribution, type Touch } from './attribution';
 import { gaPurchaseParams, gaRefundParams, metaItemsData, purchaseEventId, type TrackedOrder } from './event-shapes';
 import { metaContact, type OrderContact } from './order-events';
 // Types only, so nothing from the server-only modules is loaded here.
@@ -16,8 +19,80 @@ import type { RequestContext } from './request-context';
 import type { SendKey, SendOutcome, SendResult } from './send-once';
 import { syntheticClientId, type GaEventInput, type MetaEventInput } from './server-event-shapes';
 import { SITE_URL } from './site';
+import { CLICK_ID_KEYS } from './tracking-config';
 
 const HOUR_MS = 60 * 60 * 1000;
+const DAY_MS = 24 * HOUR_MS;
+
+// ── What the visitor's own browser says about sharing ───────────────────────
+
+function withoutClickIds(touch: Touch): Touch {
+  const out = { ...touch };
+  for (const key of CLICK_ID_KEYS) delete out[key];
+  return out;
+}
+
+function arrivalsWithoutClickIds(attr: Attribution): Attribution {
+  return {
+    ...(attr.first ? { first: withoutClickIds(attr.first) } : {}),
+    ...(attr.last ? { last: withoutClickIds(attr.last) } : {}),
+    ...(attr.path ? { path: attr.path.map(withoutClickIds) } : {}),
+  };
+}
+
+/**
+ * The visitor behind `ctx`, as someone who has opted out: marked so, never to be
+ * reported, and with every id of theirs taken away (Google's and Meta's browser
+ * ids, the IP address and browser name, each ad click id, also the ones inside
+ * the arrivals). Which ad brought them is kept. Which click, and whose, is not.
+ */
+export function asOptedOut(ctx: RequestContext): RequestContext {
+  return {
+    ...ctx,
+    optedOut: true,
+    sendable: false,
+    ga: {},
+    meta: { optedOut: true },
+    clickIds: {},
+    ...(ctx.attribution ? { attribution: arrivalsWithoutClickIds(ctx.attribution) } : {}),
+    ...(ctx.credited ? { credited: withoutClickIds(ctx.credited) } : {}),
+  };
+}
+
+/**
+ * Take the page's word that this visitor is opted out, when the request itself
+ * does not show it.
+ *
+ * The page and the server do not see the same things. The page counts a visitor
+ * as in Europe by the device's clock; the server can only go by where the
+ * request comes from. A traveller, or anyone behind a VPN, can be in Europe by
+ * the first and not by the second. A browser add-on can also switch on Global
+ * Privacy Control for the page without adding its header to requests. In both
+ * cases the page has told the visitor that sharing is off, so that is what must
+ * hold: the page sends `optedOut: true` with the checkout (lib/track.ts
+ * `trackBeginCheckout`) and the server treats the visitor as opted out.
+ *
+ * It only ever adds a "no". A request cannot use it to turn an opt-out off.
+ */
+export function withBrowserChoice(ctx: RequestContext, body: unknown): RequestContext {
+  const said = body && typeof body === 'object' ? (body as { optedOut?: unknown }).optedOut : undefined;
+  return said === true ? asOptedOut(ctx) : ctx;
+}
+
+/**
+ * Does a product view, a cart add or a checkout started go into our own count
+ * of shopping steps (the `shop_events` table)? Only on the live site, never
+ * from a staff browser, and not for a visitor who opted out.
+ *
+ * The last one is a choice. The table holds no id of anyone, so it could count
+ * them. But an opted-out browser never posts its product views and cart adds
+ * (lib/track.ts), so counting only their checkouts would show checkouts with
+ * no views or carts before them. Leaving all three out keeps the steps
+ * comparable with each other.
+ */
+export function stepIsRecorded(ctx: Pick<RequestContext, 'live' | 'internal' | 'optedOut'>): boolean {
+  return ctx.live && !ctx.internal && !ctx.optedOut;
+}
 
 // ── What a checkout carries to Stripe ───────────────────────────────────────
 
@@ -155,6 +230,26 @@ export function contactOf(session: Stripe.Checkout.Session): OrderContact {
 export type PurchaseSkip = 'test_order' | 'not_live' | 'internal' | 'opted_out';
 
 /**
+ * The server stops reporting a paid order this long after payment.
+ *
+ * What stops a second copy is the note on the Stripe payment and the log of
+ * sends. An order a promo code made free has no payment to carry the note, and
+ * the log is cleared after 90 days. Without an age limit, opening such an
+ * order's confirmation link months later would report the sale again.
+ *
+ * Two weeks leaves room for a payment that clears days after checkout (a bank
+ * debit) and for Stripe repeating its notice. Meta takes nothing older than a
+ * week anyway, and Google files anything older than three days under "three
+ * days ago".
+ */
+export const PURCHASE_MAX_AGE_MS = 14 * DAY_MS;
+
+/** True when the order was paid too long ago to be reported. A time that cannot be read is sent as "now" by both senders, so it is not too old. */
+export function purchaseTooOld(paidAt: Date, nowMs: number = Date.now()): boolean {
+  return nowMs - paidAt.getTime() > PURCHASE_MAX_AGE_MS;
+}
+
+/**
  * The reason this order must not be reported, or undefined when it may be.
  * Read from the notes frozen on the checkout (see `checkoutMetadata`), because
  * whoever finishes the order later knows nothing about the buyer's browser.
@@ -242,17 +337,22 @@ async function sendAndSettle(
  * "duplicate". Both platforms also drop a repeat by themselves (Google by
  * order number for one visitor, Meta by event id), which is why a send that
  * timed out may be tried again.
+ *
+ * `nowMs` is the time, passed in so tests can fix the clock.
  */
 export async function reportPurchase(
   deps: OrderSenders,
   session: Stripe.Checkout.Session,
-  paidAt: Date
+  paidAt: Date,
+  nowMs: number = Date.now()
 ): Promise<boolean> {
   const order = toTrackedOrder(session);
   const google: SendKey = { platform: 'ga4', event: 'purchase', ref: order.id, dedupeSafe: true };
   const metaKey: SendKey = { platform: 'meta', event: 'Purchase', ref: order.id, dedupeSafe: true };
 
-  const skip = purchaseSkipReason(session);
+  // Dealt with either way: there is nothing to try again later. An order the
+  // log already holds keeps its line, since a skip never replaces one.
+  const skip = purchaseSkipReason(session) ?? (purchaseTooOld(paidAt, nowMs) ? 'too_old' : undefined);
   if (skip) {
     console.log(`[order-tracking] order ${order.id} not sent: ${skip}`);
     await Promise.all([deps.recordSkip(google, skip), deps.recordSkip(metaKey, skip)]);
@@ -353,11 +453,32 @@ export async function reportRefund(
     });
     return answer;
   });
+  // Another delivery of this notice claimed the refund first. Whether that is
+  // the end of it depends on how the other one fared, so the log is asked.
+  if (state === 'duplicate') return refundSettled(await deps.sendState(key));
   if (state !== 'failed') return true;
   // Not sent. Worth another try, unless Google itself refused it: the same
   // refund sent again would be refused again.
   const refusedByGoogle = answer?.status !== undefined && answer.status >= 400 && answer.status < 500;
   return refusedByGoogle;
+}
+
+/**
+ * A refund that was "already claimed": is it finished, so Stripe can stop
+ * repeating its notice? `state` is the refund's line in the log of sends, or
+ * null when the log could not be read.
+ *
+ * Finished when Google has it ("ok"), when it was deliberately not sent
+ * ("skipped"), and when a send timed out ("unknown": Google may have it, and a
+ * second copy would take the money off twice, so it is never sent again).
+ *
+ * Not finished while another delivery is still sending it ("pending"): if that
+ * one is cut off halfway, nobody else would ever send the refund. Nor when the
+ * other one failed, or the log cannot be read. Stripe is then asked to send
+ * the notice again.
+ */
+export function refundSettled(state: string | null | undefined): boolean {
+  return state === 'ok' || state === 'skipped' || state === 'unknown';
 }
 
 // ── What the order-confirmed page is handed ─────────────────────────────────
@@ -373,6 +494,53 @@ export const BROWSER_COUNT_MS = 24 * HOUR_MS;
 export function browserMayCount(paidAt: Date, nowMs: number = Date.now()): boolean {
   const age = nowMs - paidAt.getTime();
   return Number.isFinite(age) && age < BROWSER_COUNT_MS;
+}
+
+/** The browser asking for an order, as the order-confirmed route reads it (lib/request-context.ts). */
+export interface Asker {
+  /** The live site, asked for by its real name. */
+  live: boolean;
+  optedOut: boolean;
+  internal: boolean;
+  /** Google Analytics' id for this browser, when it has one. */
+  gaClientId?: string;
+}
+
+/**
+ * Is the order handed to the browser that asks for it, to be counted there?
+ * `notes` is what was frozen on the checkout (`checkoutMetadata`); `asker` is
+ * undefined when the asking browser could not be read.
+ *
+ * Anyone holding the page's address can ask, so the answer is yes only when
+ * that browser's copy is wanted:
+ * - in the first day after payment (`browserMayCount`)
+ * - not for an order from a buyer who opted out or from a staff browser: the
+ *   server deliberately told nobody, and another browser must not tell them
+ * - not when the browser asking is itself opted out or staff
+ * - not on the live site for an order opened on a preview
+ * - not for a different browser than the one that opened the checkout, where
+ *   that can be told (its Google Analytics id was noted then). An in-app
+ *   browser that hands over to Safari, or a forwarded link, would count the
+ *   sale a second time as a new visitor, and Google cannot merge the two.
+ *
+ * A no costs nothing that matters: the server's own copy reaches Google
+ * Analytics and Meta for every order that may be reported.
+ */
+export function orderForBrowser(
+  notes: Record<string, string> | null | undefined,
+  paidAt: Date,
+  asker: Asker | undefined,
+  nowMs: number = Date.now()
+): boolean {
+  if (!browserMayCount(paidAt, nowMs)) return false;
+  // Not knowing who asks is not a yes.
+  if (!asker) return false;
+  const m = notes ?? {};
+  if (m.ads_opt_out === '1' || m.bb_internal === '1') return false;
+  if (asker.optedOut || asker.internal) return false;
+  if (m.bb_not_live === '1' && asker.live) return false;
+  if (m.ga_client_id && m.ga_client_id !== asker.gaClientId) return false;
+  return true;
 }
 
 /**

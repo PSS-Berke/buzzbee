@@ -4,6 +4,12 @@ import { processOrder, processRefund } from '@/lib/order-alert';
 
 export const runtime = 'nodejs';
 
+// An order is emailed, counted and saved before Stripe is answered, and a slow
+// Google, Meta or database can stretch that to about half a minute at the very
+// worst. This lets it finish instead of being cut off at the host's short
+// default, which Stripe would take for a failure and repeat.
+export const maxDuration = 60;
+
 // The dependable path for the order email and the counted sale: Stripe calls this
 // even when the customer closes the tab before reaching /checkout/success.
 // Inactive until STRIPE_WEBHOOK_SECRET is set (Stripe Dashboard → Developers →
