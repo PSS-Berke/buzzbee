@@ -4,6 +4,7 @@ import { FormEvent, useEffect, useId, useRef, useState } from 'react';
 import { readAttribution } from '@/lib/attribution';
 import { optOutNote } from '@/lib/privacy';
 import { trackSignup } from '@/lib/events';
+import { tidyEmail } from '@/lib/plain-email';
 import { signupMethod, type SignupSource } from '@/lib/signup-shapes';
 
 interface Props {
@@ -50,7 +51,7 @@ export default function EmailCaptureForm({
     setErrorMsg('');
 
     const formData = new FormData(e.currentTarget);
-    const email = (formData.get('email') as string)?.trim();
+    const email = tidyEmail(formData.get('email')?.toString() ?? '');
     const honeypot = (formData.get('bb_check') as string)?.trim();
 
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {

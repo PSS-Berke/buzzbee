@@ -6,6 +6,7 @@ import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } 
 import { useAvailability } from '@/hooks/useAvailability';
 import { useBookingFunnel } from '@/hooks/useBookingFunnel';
 import { SOURCE_FITTING } from '@/lib/consult';
+import { tidyEmail } from '@/lib/plain-email';
 
 type Status = 'idle' | 'submitting' | 'error';
 
@@ -39,7 +40,7 @@ export default function FittingForm() {
 
     const name = data.get('name')?.toString().trim() || '';
     const phone = data.get('phone')?.toString().trim() || '';
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
 
     const errors: FieldErrors = {};
     if (!name) errors.name = 'Please enter your name.';

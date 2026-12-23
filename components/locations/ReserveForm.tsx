@@ -8,6 +8,7 @@ import { openSlotsForDate } from '@/lib/availability';
 import { useBookingFunnel } from '@/hooks/useBookingFunnel';
 import { offerSurface } from '@/lib/booking-shapes';
 import { comparableProducts } from '@/lib/compare';
+import { tidyEmail } from '@/lib/plain-email';
 import {
   BOOKING_OFFERS,
   type BookingOffer,
@@ -198,7 +199,7 @@ export default function ReserveForm({
     const data = new FormData(form);
 
     const name = data.get('name')?.toString().trim() || '';
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
     const phone = data.get('phone')?.toString().trim() || '';
     const errors: { name?: string; email?: string; phone?: string } = {};
     if (!name) errors.name = 'Please enter your name.';

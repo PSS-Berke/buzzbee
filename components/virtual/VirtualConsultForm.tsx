@@ -7,6 +7,7 @@ import { SOURCE_VIRTUAL_NATIONAL } from '@/lib/consult';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
 import { openSlotsForDate } from '@/lib/availability';
 import { chicagoWallClockToUtc } from '@/lib/calendar';
+import { tidyEmail } from '@/lib/plain-email';
 
 type Status = 'idle' | 'submitting' | 'error';
 
@@ -155,7 +156,7 @@ export default function VirtualConsultForm() {
     const data = new FormData(e.currentTarget);
 
     const name = data.get('name')?.toString().trim() || '';
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
     const phone = data.get('phone')?.toString().trim() || '';
 
     const errors: FieldErrors = {};

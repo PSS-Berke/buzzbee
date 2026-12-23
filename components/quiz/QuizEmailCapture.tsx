@@ -5,6 +5,7 @@ import { Check, Loader2, Mail } from 'lucide-react';
 import { readAttribution } from '@/lib/attribution';
 import { optOutNote } from '@/lib/privacy';
 import { trackSignup } from '@/lib/events';
+import { tidyEmail } from '@/lib/plain-email';
 import type { SignupSource } from '@/lib/signup-shapes';
 
 type Status = 'idle' | 'submitting' | 'done' | 'error';
@@ -41,7 +42,7 @@ export default function QuizEmailCapture({ productSlug, firmness }: QuizEmailCap
   const handleSubmit = async (e: FormEvent<HTMLFormElement>) => {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
 
     if (!email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
       setStatus('error');

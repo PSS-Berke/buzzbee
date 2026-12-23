@@ -204,7 +204,8 @@ test.describe('a new signup', () => {
     expect(posted).toHaveLength(1);
     const body = posted[0];
     expect(body).toMatchObject({
-      email: 'New.Person@example.com',
+      // Tidied before it is sent, which includes lower case (lib/plain-email.ts).
+      email: 'new.person@example.com',
       source: 'sleep-guide-lp',
       utm_source: 'facebook',
       utm_medium: 'paid_social',

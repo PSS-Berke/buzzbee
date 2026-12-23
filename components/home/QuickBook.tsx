@@ -7,6 +7,7 @@ import { useBookingFunnel } from '@/hooks/useBookingFunnel';
 import { addDays, bookingDateError, formatSlot, showroomToday } from '@/lib/slots';
 import { isHeldBack, scheduledSlotsForDate } from '@/lib/availability';
 import { SOURCE_IN_PERSON } from '@/lib/consult';
+import { tidyEmail } from '@/lib/plain-email';
 
 // How many days the mini picker shows, starting tomorrow (no same-day visits:
 // a Sleep Guide has to be scheduled to meet each guest).
@@ -201,7 +202,7 @@ function Picker() {
     e.preventDefault();
     const data = new FormData(e.currentTarget);
     const name = data.get('name')?.toString().trim() || '';
-    const email = data.get('email')?.toString().trim() || '';
+    const email = tidyEmail(data.get('email')?.toString() ?? '');
     const phone = data.get('phone')?.toString().trim() || '';
 
     // Mirrors ReserveForm / the server's normalizePhone().

@@ -161,5 +161,6 @@ export function openConfirmation(
     });
     params.set('eid', reply.eventId);
   }
+  // eslint-disable-next-line @next/next/no-location-assign-relative-destination -- a full load on purpose: the head script has to run again
   window.location.assign(`/appointment/confirmed?${params}`);
 }
