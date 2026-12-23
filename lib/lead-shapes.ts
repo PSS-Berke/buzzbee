@@ -13,7 +13,7 @@
 import { getProductBySlug } from '../data/products';
 import type { Touch } from './attribution';
 import { metaContact } from './order-events';
-import { isPlainEmail } from './plain-email';
+import { isPlainEmail, tidyEmail } from './plain-email';
 // The quiz's own lines, from the small file that holds them and loads nothing
 // else: none of the quiz's questions, scoring or drawings comes along.
 import { QUIZ_HEADLINES } from './quiz-headlines';
@@ -55,22 +55,23 @@ export function honeypotTripped(value: unknown): boolean {
 const MAX_EMAIL_LEN = 254;
 
 /**
- * The address to save, trimmed and lower case. Undefined when it is not one
- * plain email address.
+ * The address to save: tidied (lib/plain-email.ts `tidyEmail`: no unseen marks
+ * at the ends, straight apostrophes, lower case). Undefined when what is left
+ * is not one plain email address.
  *
  * Plain, because everything after this counts by it: the guide goes to an inbox
  * once ever and the quiz's match three times a day. An address with a name or
  * brackets around it reaches the same inbox under a new spelling each time, and
  * would pass both (lib/plain-email.ts).
  *
- * It also keeps out invisible and half characters. The database refuses some of
- * those outright, so a signup holding one used to end in "Something on our
- * end". No person types one, and it is turned away here, politely, instead of
- * failing at the save.
+ * It also keeps out invisible characters inside an address, and half
+ * characters. The database refuses some of those outright, so a signup holding
+ * one used to end in "Something on our end". No person types one, and it is
+ * turned away here, politely, instead of failing at the save.
  */
 export function signupEmail(value: unknown): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const email = value.trim().toLowerCase();
+  const email = tidyEmail(value);
   return email.length <= MAX_EMAIL_LEN && isPlainEmail(email) ? email : undefined;
 }
 

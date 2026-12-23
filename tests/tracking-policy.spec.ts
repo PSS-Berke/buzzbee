@@ -26,7 +26,7 @@ import type { TrackedOrder } from '../lib/event-shapes';
 import * as siteEvents from '../lib/events';
 import { eraseOrigins, eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
 import { ordersMarkedDoNotReport } from '../lib/order-queries';
-import { refundRef } from '../lib/order-shapes';
+import { checkoutMetadata, purchaseSkipReason, refundRef } from '../lib/order-shapes';
 import {
   BOOKING_SEND_EVENTS,
   UNTAGGED_LINK_ENDING,
@@ -71,6 +71,7 @@ import {
 } from '../lib/marketing-queries';
 import { DEFAULT_CONVERSION_NAME, conversionName } from '../lib/offline-conversions';
 import { conversionRows, type OriginColumns } from '../lib/marketing-report-queries';
+import { contextFrom } from '../lib/request-shapes';
 import { sampleMode } from '../lib/sample-mode';
 import { SKIP_DETAILS } from '../lib/send-shapes';
 import * as shopEvents from '../lib/track';
@@ -196,7 +197,7 @@ test.describe('the privacy policy', () => {
     // check is "counts from the next page of the site" in tests/tracking-consent.spec.ts.
     await expect(ads).toContainText('Global Privacy Control and a European time zone are read again on every page.');
     await expect(ads).toContainText('The choice counts from the moment it is made.');
-    await expect(ads).toContainText('Google and Meta are sent none of the records described above for a booking, order, signup or shopping step you make.');
+    await expect(ads).toContainText('Google and Meta are sent none of the records described above for a booking, signup or shopping step you make, or for an order whose payment page you open.');
     await expect(ads).toContainText('The choice belongs to the browser it was made in');
 
     const link = ads.getByRole('link', { name: 'Your privacy choices' });
@@ -205,6 +206,64 @@ test.describe('the privacy policy', () => {
     await link.click();
     await expect(page).toHaveURL(/\/privacy-choices$/);
     await expect(page.getByRole('switch', { name: 'Share my activity with Google and Meta' })).toBeVisible();
+  });
+
+  test('says that an order follows the choice made before its payment page opened, as the code does', async ({ page }) => {
+    // The page used to say this of "an order you make" after the choice. But a
+    // buyer can open the payment page, opt out in another tab and then pay.
+    await page.goto('/privacy-policy');
+    await expect(page.locator('#advertising-partners')).toContainText(
+      'The choice counts from the moment it is made. A booking you made before then, or an order whose payment page you had already opened, may still be reported as described above. So may a visit to our showroom or a purchase there that follows such a booking.'
+    );
+
+    // Why it says so: the choice is written onto the checkout as it opens, and
+    // the paid order is judged by that note alone.
+    const shopper = (cookie: string) =>
+      contextFrom({
+        production: true,
+        host: 'www.mybusby.com',
+        ownOrigin: 'https://www.mybusby.com',
+        cookie,
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1',
+        secGpc: null,
+        secFetchSite: 'same-origin',
+        origin: 'https://www.mybusby.com',
+        referer: 'https://www.mybusby.com/checkout',
+        country: 'US',
+        region: 'IL',
+        ip: '203.0.113.9',
+        ga: {},
+        attribution: undefined,
+      });
+    const paid = (cookie: string) => ({ livemode: true, metadata: checkoutMetadata('BB-261223-TEST22', shopper(cookie)) });
+    expect(purchaseSkipReason(paid(''))).toBeUndefined();
+    expect(purchaseSkipReason(paid(`${COOKIES.optOut}=1`))).toBe('opted_out');
+  });
+
+  test('says that a product view and a cart add send the arrivals too, and what is kept of them', async ({ page }) => {
+    await page.goto('/privacy-policy');
+    const ads = page.locator('#advertising-partners');
+    // lib/track.ts sends them, and not for a visitor who opted out. It was left out of the page.
+    await expect(ads).toContainText('When you book, check out or sign up for our emails, those arrivals are sent to us with it');
+    await expect(ads).toContainText('Unless you have opted out, those arrivals are also sent to us when you view a product or add one to your cart.');
+    await expect(ads).toContainText('Then we keep the product, which campaign or site brought you and the page you landed on, but not the click id or any id of your browser.');
+    await expect(ads).toContainText('Neon stores our database of bookings, orders, shopping steps and email signups.');
+
+    // The table itself has nowhere to put such an id. A column added to it may
+    // make the sentence above untrue: read the sentence again before changing
+    // this list. (`event_id` is a new number for each step, not one of a browser.)
+    const db = await makeTestDb();
+    try {
+      const columns = await db.q<{ name: string }>`
+        select column_name::text as name from information_schema.columns where table_name = 'shop_events' order by 1
+      `;
+      expect(columns.map((c) => c.name)).toEqual([
+        'channel', 'created_at', 'event', 'event_id', 'items', 'landing', 'order_number', 'referrer',
+        'utm_campaign', 'utm_content', 'utm_medium', 'utm_source', 'utm_term', 'value_cents',
+      ]);
+    } finally {
+      await db.close();
+    }
   });
 
   test('is dated this year, and no longer promises what the site does not do', async ({ page }) => {

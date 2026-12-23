@@ -238,8 +238,12 @@ const sections = [
           and your country and state. After {RETENTION.contextIdsDays} days we
           remove the ad click ids and the Google and Meta ids from that record.
           What is left says which campaign or site brought you, not which
-          click. Our record of what was sent to Google and Meta is cleared
-          after {RETENTION.sendsDays} days.
+          click. Unless you have opted out, those arrivals are also sent to us
+          when you view a product or add one to your cart. Then we keep the
+          product, which campaign or site brought you and the page you landed
+          on, but not the click id or any id of your browser. Our record of
+          what was sent to Google and Meta is cleared after{" "}
+          {RETENTION.sendsDays} days.
         </p>
 
         <h3 className="text-lg font-semibold text-navy mb-3">Your choices</h3>
@@ -311,10 +315,17 @@ const sections = [
         <p className="text-gray-600 mb-3">
           On our server, while one of these applies:
         </p>
+        {/* An order is held to the choice that stood when its payment page was
+            opened, not when it was paid. The choice is written onto the
+            checkout at that moment (lib/order-shapes.ts `checkoutMetadata`),
+            because payment happens on Stripe's page and the order can be
+            finished with no browser there to ask. So this line and "The choice
+            counts from" further down speak of opening the payment page. */}
         <ul className="space-y-2 mb-4">
           <Item>
             Google and Meta are sent none of the records described above for
-            a booking, order, signup or shopping step you make.
+            a booking, signup or shopping step you make, or for an order whose
+            payment page you open.
           </Item>
           <Item>
             The record we keep of that booking, checkout or signup holds no ad
@@ -330,9 +341,10 @@ const sections = [
           clearing your cookies removes the switch.
         </p>
         <p className="text-gray-600 mb-4">
-          The choice counts from the moment it is made. A booking or order you
-          made before then may still be reported as described above, for
-          example if you later buy in our showroom.
+          The choice counts from the moment it is made. A booking you made
+          before then, or an order whose payment page you had already opened,
+          may still be reported as described above. So may a visit to our
+          showroom or a purchase there that follows such a booking.
         </p>
         <p className="text-gray-600 mb-6">
           You can also choose how your information is used for ads in your{" "}
@@ -373,7 +385,8 @@ const sections = [
             Vercel&apos;s servers.
           </Item>
           <Item>
-            Neon stores our database of bookings, orders and email signups.
+            Neon stores our database of bookings, orders, shopping steps and
+            email signups.
           </Item>
           <Item>
             Microsoft provides the video call. For a video booking we may

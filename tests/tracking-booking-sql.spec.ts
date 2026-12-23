@@ -1047,6 +1047,35 @@ test.describe('/api/reserve itself', () => {
     }
   });
 
+  test('an address that only looks right on the screen is tidied, not refused', async ({ request }) => {
+    // Pasted from a message or a contact card with an unseen mark at an end, or
+    // typed on a phone that curls its apostrophes. The customer sees a good
+    // address, so a refusal would leave them nothing to correct. The phone
+    // number is the next thing looked at, so its refusal means the address passed.
+    const refusal = async (email: string) => {
+      const res = await post(request, { name: 'Avery Chen', email, phone: '12345' });
+      expect(res.status(), JSON.stringify(email)).toBe(400);
+      return ((await res.json()) as { error: string }).error;
+    };
+    for (const email of ['\u200bann@example.com', '\u202aann@example.com\u202c', 'ann@example.com\u200e', 'mary.o\u2019neil@example.com']) {
+      expect(await refusal(email), JSON.stringify(email)).toBe('Please enter a valid 10-digit US phone number.');
+    }
+    // Inside the address the same marks are a new spelling of one inbox, and stay refused.
+    for (const email of ['an\u200bn@example.com', 'ann@\u200eexample.com', '\u200bann<ann@example.com>\u200b']) {
+      expect(await refusal(email), JSON.stringify(email)).toBe('Name and a valid email are required.');
+    }
+
+    // The route cannot be run here as far as a saved booking: that needs a
+    // database. So what happens to the tidied address is read as written: it is
+    // the one checked, saved (and so emailed, and hashed for the reports),
+    // looked up when the time is taken, and counted for the daily limit.
+    const route = readFileSync(path.join(__dirname, '..', 'app/api/reserve/route.ts'), 'utf8');
+    expect(route).toContain("const normalizedEmail = tidyEmail(email ?? '');");
+    expect(route).toContain('!isPlainEmail(normalizedEmail)');
+    expect(route.match(/email: normalizedEmail,/g)).toHaveLength(2);
+    expect(route).toContain("rateLimit('reserveEmail', canonicalizeEmail(normalizedEmail))");
+  });
+
   test('a request that is not a form at all is refused, not answered with a server error', async ({ request }) => {
     const json = { 'content-type': 'application/json' };
     const bodies = ['null', '[]', '"booking"', '42', '{"name":', ''];

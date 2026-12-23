@@ -12,21 +12,25 @@
  * is never sent. Every booking form, checkout and signup sends all three
  * (`readAttribution`). The server cleans them (`sanitizeAttribution`), saves
  * them next to the booking, order or signup, and shows a "Came from" row in the
- * team email (lib/attribution-describe.ts `describeAttribution`).
+ * team email (lib/attribution-describe.ts `describeAttribution`). A product view
+ * and a cart add send them too (lib/track.ts), unless the visitor opted out. Of
+ * those, only the arrival that gets the credit is saved, without any id
+ * (lib/shop-record.ts).
  *
  * What is kept: ad tags, the referring site, the landing page path (no query
  * string), and ad click ids. A click id is the ad platform's own id for one
- * click, so it can point at one person. Click ids stay on the device and are
- * sent to our server only with a booking, an order or a signup. While a visitor
- * is opted out (our switch, Global Privacy Control, or a visit from Europe) no
- * click id is stored, and the ones stored before are removed: at once when the
- * switch is pressed, and otherwise on the next page the opted-out browser opens
- * (`stripClickIds`, run by lib/privacy.ts `forgetAdIdentifiers`). The tags and
- * the referring site are still kept, so we still know which ad or link it was,
- * only not which click. In place of its ids an arrival keeps the names of the
- * kinds it had (`click_kinds`, e.g. "fbclid"), never a value: an ad whose link
- * carried nothing but a click id is then still known to be an ad
- * (`withoutClickIds`). Nothing the visitor typed is kept here.
+ * click, so it can point at one person. Click ids are kept on the device and
+ * sent to our server with a booking, a checkout, a signup, a product view or a
+ * cart add. While a visitor is opted out (our switch, Global Privacy Control,
+ * or a visit from Europe) no click id is stored, and the ones stored before are
+ * removed: at once when the switch is pressed, and otherwise on the next page
+ * the opted-out browser opens (`stripClickIds`, run by lib/privacy.ts
+ * `forgetAdIdentifiers`). The tags and the referring site are still kept, so we
+ * still know which ad or link it was, only not which click. In place of its ids
+ * an arrival keeps the names of the kinds it had (`click_kinds`, e.g.
+ * "fbclid"), never a value: an ad whose link carried nothing but a click id is
+ * then still known to be an ad (`withoutClickIds`). Nothing the visitor typed is
+ * kept here.
  *
  * Every public page loads this file, so it must stay small: it asks its few
  * questions of lib/touch-checks.ts and must not load lib/channels.ts, which

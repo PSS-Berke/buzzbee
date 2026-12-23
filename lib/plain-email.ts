@@ -12,9 +12,42 @@
 //
 // So an address a visitor gives us, and that the site then writes to, has to
 // pass this check first: a signup (lib/lead-shapes.ts) and a booking
-// (app/api/reserve/route.ts).
+// (app/api/reserve/route.ts). Both tidy it before they check it
+// (`tidyEmail`), and from there on use only the tidied address: it is the one
+// that is saved, written to and counted.
 //
-// A pure function that loads nothing, so tests can check it on its own.
+// Pure functions that load nothing, so tests can check them on their own.
+
+/**
+ * A character that cannot be seen: any space, and the marks that only tell a
+ * device how to lay out the text around them (a zero-width space, the mark for
+ * "this runs left to right"). `Cf` is Unicode's own name for those marks.
+ */
+const UNSEEN = /[\s\p{Cf}]/u;
+
+/** What a phone puts where an apostrophe was typed. Real addresses have the straight one. */
+const CURLY_APOSTROPHE = /[\u2018\u2019]/g;
+
+/**
+ * The address without what its owner cannot see or did not choose: unseen
+ * characters at either end, which come along when an address is copied from a
+ * message or a contact card, and a phone's curly apostrophe. In lower case.
+ *
+ * Without this a customer whose address looks right on the screen is told it
+ * is not valid, with nothing to correct. Only the two ends are cleared. An
+ * unseen mark inside an address is left in and refused by the check below, like
+ * every other way of writing one inbox under a new spelling.
+ */
+export function tidyEmail(raw: string): string {
+  // Walked in from each end. One pattern for "every mark at the end" starts
+  // over at each mark of a long row, so a single request holding a million of
+  // them would keep the server busy for many minutes.
+  let start = 0;
+  let end = raw.length;
+  while (start < end && UNSEEN.test(raw[start])) start++;
+  while (end > start && UNSEEN.test(raw[end - 1])) end--;
+  return raw.slice(start, end).replace(CURLY_APOSTROPHE, "'").toLowerCase();
+}
 
 /**
  * The rule every browser holds an email box to (the HTML standard's "valid
