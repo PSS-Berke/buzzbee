@@ -94,9 +94,16 @@ export function headSnippet(): string {
     // work and be forgotten on the next page. The browser's own word for it
     // (navigator.cookieEnabled) says "yes" in some that keep none, so the only
     // way to know is to try: write one, look for it, and take it away again.
-    // If it did not come back, or the try was refused, `ck` goes back to null.
+    // If it did not come back, or the try was refused, `ck` stays null.
+    //
+    // Up to three tries, because the jar is shared by every tab. A visitor who
+    // opens several of our pages at once has them all trying it, and one tab can
+    // take the cookie away just before another looks for it. Each tab takes it
+    // away only once, so trying again settles it, and an ordinary visitor is not
+    // taken for one who said no. A browser that keeps no cookies fails all three.
     "if(ck===''){",
-    "try{d.cookie=C.jar+'=1; Path=/; Max-Age=60; SameSite=Lax'+sec;if(('; '+d.cookie+';').indexOf('; '+C.jar+'=1;')===-1)ck=null}catch(e){ck=null}",
+    'ck=null;',
+    "for(i=0;i<3&&ck===null;i++){try{d.cookie=C.jar+'=1; Path=/; Max-Age=60; SameSite=Lax'+sec;if(('; '+d.cookie+';').indexOf('; '+C.jar+'=1;')!==-1)ck=''}catch(e){}}",
     "try{d.cookie=C.jar+'=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax'+sec}catch(e){}",
     '}',
     "var has=function(n){return ck!==null&&('; '+ck+';').indexOf('; '+n+'=1;')!==-1};",
@@ -107,7 +114,10 @@ export function headSnippet(): string {
     // whoever opens them, but opening one marks nobody: the video page is
     // public, and a link to it must not turn a customer into "staff" for a
     // year. So the showroom tablet's visits to other pages are counted like
-    // anyone's.
+    // anyone's, from the first page it loads afresh. Following a link inside the
+    // site from the video page does not run this script again, so no tag loads
+    // and that browsing stays uncounted. A booking made that way still counts:
+    // the confirmation page is always a fresh load.
     'var staff=has(C.internal);',
     'for(i=0;i<C.staffPaths.length;i++)if(under(C.staffPaths[i]))staff=true;',
     'bb.internal=staff;',

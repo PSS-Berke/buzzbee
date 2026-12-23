@@ -33,8 +33,9 @@ export const COOKIES = {
    * A try-out, not a record. In a browser that shows no cookie at all, the page
    * writes this one, looks whether it is still there, and deletes it again in
    * the same breath (lib/head-snippet.ts, lib/privacy.ts). A browser that does
-   * not hand it back keeps no cookies, so it could never remember the switch,
-   * and is treated as having said no. Always "1": it says nothing about anyone.
+   * not hand it back in three tries keeps no cookies, so it could never remember
+   * the switch, and is treated as having said no. Always "1": it says nothing
+   * about anyone.
    */
   jarTest: 'bb_cookie_test',
 } as const;

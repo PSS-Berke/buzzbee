@@ -287,19 +287,22 @@ let cookiesAreKept: boolean | undefined;
 
 /**
  * Does this browser keep a cookie it is given? Found out the way the page head
- * does (lib/head-snippet.ts): write one, look for it, take it away again. Tried
- * at most once per page load.
+ * does (lib/head-snippet.ts): write one, look for it, take it away again, and up
+ * to three tries before the answer is "no", because another tab of the site
+ * doing the same can take the cookie away just before this one looks. Asked at
+ * most once per page load.
  */
 function keepsCookies(): boolean {
   if (cookiesAreKept !== undefined) return cookiesAreKept;
   let kept = false;
-  let secure = '';
-  try {
-    secure = window.location.protocol === 'https:' ? '; Secure' : '';
-    document.cookie = `${COOKIES.jarTest}=1; Path=/; Max-Age=60; SameSite=Lax${secure}`;
-    kept = cookieIsSet(readCookies(), COOKIES.jarTest);
-  } catch {
-    kept = false;
+  const secure = window.location.protocol === 'https:' ? '; Secure' : '';
+  for (let tries = 0; tries < 3 && !kept; tries++) {
+    try {
+      document.cookie = `${COOKIES.jarTest}=1; Path=/; Max-Age=60; SameSite=Lax${secure}`;
+      kept = cookieIsSet(readCookies(), COOKIES.jarTest);
+    } catch {
+      /* refused: as good as not kept */
+    }
   }
   try {
     document.cookie = `${COOKIES.jarTest}=; Path=/; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; SameSite=Lax${secure}`;

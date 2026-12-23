@@ -181,7 +181,8 @@ test.describe('a preview or a local run', () => {
     expect(await state(page)).toMatchObject({ internal: true, tags: false });
     expect((await context.cookies()).map((c) => c.name)).not.toContain('bb_internal');
 
-    // So the showroom tablet's visits to other pages are counted like anyone's.
+    // So the showroom tablet's visits to other pages are counted like anyone's,
+    // from the first page it loads afresh.
     const sent = await watch(page);
     await page.goto('/products/dream');
     expect(await state(page)).toMatchObject({ internal: false, optedOut: false });
@@ -851,6 +852,29 @@ test.describe('a browser that keeps no cookies', () => {
     });
   const cookiesWritten = (page: Page) => page.evaluate(() => (window as unknown as { cookiesWritten: string[] }).cookiesWritten);
 
+  /**
+   * Another tab of the site at the same cookies: it takes this page's first
+   * try-out cookie away before the page can look for it. For real this needs
+   * two pages at it within a fraction of a millisecond, so it is staged here.
+   */
+  const anotherTabTakesTheFirstTry = (context: BrowserContext) =>
+    context.addInitScript(() => {
+      const real = Object.getOwnPropertyDescriptor(Document.prototype, 'cookie')!;
+      let taken = false;
+      Object.defineProperty(Document.prototype, 'cookie', {
+        configurable: true,
+        get() {
+          return real.get!.call(this);
+        },
+        set(value: string) {
+          real.set!.call(this, value);
+          if (taken || !value.startsWith('bb_cookie_test=1;')) return;
+          taken = true;
+          real.set!.call(this, 'bb_cookie_test=; Path=/; Max-Age=0');
+        },
+      });
+    });
+
   test('is treated as having said no: no tag, nothing sent, and its forms tell the server', async ({ page, context }) => {
     await keepNoCookies(context);
     const sent = await watch(page);
@@ -949,6 +973,37 @@ test.describe('a browser that keeps no cookies', () => {
     expect(await state(page)).toMatchObject({ optedOut: false, tags: true });
     expect(await cookiesWritten(page)).toEqual([]);
     expect((await context.cookies()).map((c) => c.name)).toEqual(['theme']);
+  });
+
+  test('a first visit with several pages opening at once is not taken for one either', async ({ page, context }) => {
+    await anotherTabTakesTheFirstTry(context);
+    await page.goto(LIVE + '/terms?gclid=ClickFromAnAd123');
+    // An ordinary visitor from an ad: both tags, and the click is remembered.
+    // (One missed look used to leave the tags off and delete the click id for good.)
+    expect(await state(page)).toEqual({ live: true, internal: false, gpc: false, consentRegion: false, optedOut: false, tags: true });
+    expect(await vendorScripts(page)).toHaveLength(2);
+    await started(page);
+    await expect.poll(() => page.evaluate(() => localStorage.getItem('bb_last_touch') ?? '')).toContain('"gclid":"ClickFromAnAd123"');
+    expect(await page.evaluate(() => document.cookie)).toBe('');
+  });
+
+  test('sharing turned back on in another tab is not taken for one either', async ({ page, context }) => {
+    // The visitor had said no, so this page opened with the choice in its jar and tried nothing.
+    await context.addCookies([{ name: 'bb_optout', value: '1', url: LIVE }]);
+    await anotherTabTakesTheFirstTry(context);
+    await page.goto(LIVE + '/terms');
+    await started(page);
+    expect(await state(page)).toMatchObject({ optedOut: true, tags: false });
+
+    // Then sharing is turned back on in another tab, which leaves the jar empty.
+    // This page asks the jar why sharing is off, just as the other tab's page is trying it.
+    await context.clearCookies();
+    await page.getByRole('contentinfo').getByRole('button', { name: 'Your privacy choices' }).click();
+    const dialog = page.getByRole('dialog', { name: 'Your privacy choices' });
+    await expect(dialog.getByRole('switch')).toHaveAttribute('aria-checked', 'false');
+    await expect(dialog.getByRole('switch')).toBeEnabled();
+    await expect(dialog.getByRole('status')).toHaveText('');
+    expect(await page.evaluate(() => document.cookie)).toBe('');
   });
 
   test('the switch still works in a browser with no cookie yet, and the jar is not tried a second time', async ({ page, context }) => {
@@ -1396,6 +1451,18 @@ test.describe('the pieces, by themselves', () => {
         },
       };
     }
+    /** The same jar with other tabs of the site at it: the first `times` try-outs are taken away before they can be looked for. */
+    function sharedJar(times: number): Jar {
+      const jar = keepingJar();
+      let left = times;
+      return {
+        read: jar.read,
+        write: (cookie) => {
+          jar.write!(cookie);
+          if (cookie.startsWith('bb_cookie_test=1;') && left-- > 0) jar.write!('bb_cookie_test=; Max-Age=0');
+        },
+      };
+    }
     /** A jar with these cookies in it from an earlier visit. Nothing is tried on it, so it need not keep anything. */
     const holding = (cookies: string): Jar => ({ read: () => cookies });
 
@@ -1469,6 +1536,20 @@ test.describe('the pieces, by themselves', () => {
     // Plain http (a local run) cannot set a Secure cookie, so it is not asked for there.
     expect(run(keepingJar(), { protocol: 'http:' }).written[0]).toBe('bb_cookie_test=1; Path=/; Max-Age=60; SameSite=Lax');
 
+    // Several of our pages opened at once, each trying the same jar: one can take
+    // the try-out cookie away just before this one looks. That is an ordinary
+    // visitor all the same, so the jar is tried again. (One miss used to be
+    // enough: no tags, and the ad click id deleted.)
+    for (const times of [1, 2]) {
+      const shared = sharedJar(times);
+      const crowded = run(shared);
+      expect(crowded.bb, `${times} taken away`).toMatchObject({ live: true, optedOut: false, tags: true });
+      expect(crowded.adStorage).toBe('granted');
+      expect(crowded.asked).toHaveLength(2);
+      expect(crowded.written.map((cookie) => cookie.split(';')[0])).toEqual([...Array(times + 1).fill('bb_cookie_test=1'), 'bb_cookie_test=']);
+      expect(shared.read()).toBe('');
+    }
+
     // A browser that keeps no cookies: what is written is dropped. It could not
     // remember the switch, so the visitor is opted out: consent refused, no tag.
     // (This used to count as an ordinary visitor, tags and all.)
@@ -1476,7 +1557,8 @@ test.describe('the pieces, by themselves', () => {
     expect(dropped.bb).toMatchObject({ live: true, gpc: false, consentRegion: false, optedOut: true, tags: false });
     expect(dropped.adStorage).toBe('denied');
     expect(dropped.asked).toEqual([]);
-    expect(dropped.written).toHaveLength(2);
+    // Three tries, one clean-up, and no more.
+    expect(dropped.written).toHaveLength(4);
     // The same when the write is refused out loud, or the look afterwards is.
     expect(run({ read: () => '', write: refuse }).bb).toMatchObject({ optedOut: true, tags: false });
     let reads = 0;
