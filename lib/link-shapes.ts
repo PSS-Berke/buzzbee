@@ -459,7 +459,12 @@ export function qrSvg(size: number, path: string, pixels = 1024): string {
 
 // ── Ad spend files ──────────────────────────────────────────────────────────
 
-export type SpendPlatform = 'google' | 'meta' | 'microsoft' | 'other';
+// The platforms a line of spend can be filed under are one list, shared with
+// the report that looks the spend up again (lib/ad-platforms.ts says why).
+// Imported here, beside the one part of this file that uses it.
+import { OTHER_PLATFORM, platformOfFileWord, type SpendPlatform } from './ad-platforms';
+
+export type { SpendPlatform };
 
 /** One day's cost of one campaign, ready for the `ad_spend` table. */
 export interface SpendRow {
@@ -736,35 +741,28 @@ function spendCount(text: string | undefined): number | null {
   return n <= MAX_INT ? n : null;
 }
 
-const PLATFORM_WORDS: Record<string, SpendPlatform> = {
-  google: 'google',
-  adwords: 'google',
-  youtube: 'google',
-  meta: 'meta',
-  facebook: 'meta',
-  instagram: 'meta',
-  fb: 'meta',
-  ig: 'meta',
-  microsoft: 'microsoft',
-  bing: 'microsoft',
-  msn: 'microsoft',
-};
-
 /**
- * The ad platform a word names: "Google Ads" and "adwords" are google,
- * "Facebook" is meta, "Bing" is microsoft. Whole words only: "Metal signs" and
- * "Bingo night" name no platform. "GoogleAds" written as one word still counts.
+ * The ad platform a platform column names: "Google Ads" and "adwords" are
+ * google, "Facebook" is meta, "Bing" is microsoft, "TikTok" is tiktok. The
+ * names and their words are the list in lib/ad-platforms.ts, the same one the
+ * report looks spend up by. Anything it does not know (a mailer, a radio spot)
+ * is "other".
+ *
+ * Whole words only: "Metal signs" and "Bingo night" name no platform. A name
+ * written as one word or as two still counts ("GoogleAds", "Tik Tok"). A
+ * single letter names a platform only at the start of the cell: "X" and "X Ads"
+ * are the platform, "Brand X" is not.
  */
 export function spendPlatform(text: string): SpendPlatform {
-  for (const word of text.toLowerCase().split(/[^a-z]+/)) {
-    const platform = Object.hasOwn(PLATFORM_WORDS, word)
-      ? PLATFORM_WORDS[word]
-      : word.endsWith('ads') && Object.hasOwn(PLATFORM_WORDS, word.slice(0, -3))
-        ? PLATFORM_WORDS[word.slice(0, -3)]
-        : undefined;
+  const words = text.toLowerCase().split(/[^a-z]+/).filter(Boolean);
+  const named = (word: string) => platformOfFileWord(word) ?? (word.endsWith('ads') ? platformOfFileWord(word.slice(0, -3)) : undefined);
+  for (const [at, word] of words.entries()) {
+    if (word.length === 1 && at > 0) continue;
+    const platform = named(word);
     if (platform) return platform;
   }
-  return 'other';
+  // "Tik Tok" and "Next Door": the cell as a whole is the name.
+  return (words.length > 1 ? named(words.join('')) : undefined) ?? OTHER_PLATFORM;
 }
 
 /**

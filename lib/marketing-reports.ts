@@ -20,6 +20,7 @@ import {
 } from './marketing-report-queries';
 import { sampleRows } from './marketing-report-sample';
 import { sampleMode } from './sample-mode';
+import { spendCoverage, type SpendCoverageRow } from './spend-queries';
 import type { Q } from './sql-types';
 
 // Reads the marketing overview (/admin/marketing) from the live database.
@@ -114,15 +115,32 @@ async function readPeriod(from: string, to: string, opts: ReadOptions): Promise<
   return { ...conversions, spend };
 }
 
+/**
+ * How far each platform's imported ad spend reaches. Spend is imported by
+ * hand, so its newest days are usually missing, and the overview says so
+ * (`spendThrough` in lib/marketing-report-math.ts). Null when it could not be
+ * read: the overview then goes by the spend rows of the two periods alone.
+ * Never throws.
+ */
+function spendReach(): Promise<SpendCoverageRow[] | null> {
+  return read('how far ad spend reaches', (q) => spendCoverage(q));
+}
+
 const NOTHING_READ: PeriodRows = { bookings: null, orders: null, signups: null, spend: null };
 
 /**
  * The sums, with a net under them. A row in a shape nobody foresaw must not
  * take the whole page down: it is logged and every part says "Could not load".
  */
-function build(current: PeriodRows, previous: PeriodRows | null, params: ReportParams, periods: Periods): Overview {
+function build(
+  current: PeriodRows,
+  previous: PeriodRows | null,
+  params: ReportParams,
+  periods: Periods,
+  reach: SpendCoverageRow[] | null = null
+): Overview {
   try {
-    return buildOverview(current, previous, params, periods);
+    return buildOverview(current, previous, params, periods, reach);
   } catch (err) {
     console.error(`${TAG} overview not built`, describe(err));
     return buildOverview(NOTHING_READ, null, params, periods);
@@ -146,10 +164,11 @@ export async function loadOverview(params: ReportParams): Promise<{ overview: Ov
     return { overview: build(current, previous, params, periods), sample: true };
   }
 
-  const [current, previous] = await Promise.all([
+  const [current, previous, reach] = await Promise.all([
     readPeriod(periods.from, periods.to, {}),
     // The period before is only added up, so its visitors' paths stay in the database.
     readPeriod(periods.prevFrom, periods.prevTo, { paths: false }),
+    spendReach(),
   ]);
-  return { overview: build(current, previous, params, periods), sample: false };
+  return { overview: build(current, previous, params, periods, reach), sample: false };
 }
