@@ -86,7 +86,8 @@ function isOurServer(requestUrl: string): boolean {
 const CANNED_POSTS: Record<string, { status: number; json?: unknown }> = {
   '/api/reserve': { status: 200, json: { ok: true } },
   '/api/subscribe': { status: 200, json: { ok: true, inserted: false } },
-  '/api/checkout': { status: 200, json: { ok: false, error: 'Checkout is switched off in tests.' } },
+  // A refusal in the shape the real route gives one (app/api/checkout/route.ts): a status and `{ error }`.
+  '/api/checkout': { status: 500, json: { error: 'Checkout is switched off in tests.' } },
   '/api/privacy': { status: 204 },
 };
 

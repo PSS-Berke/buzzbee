@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import type { Locator, Page } from '@playwright/test';
 import { getProductBySlug } from '../data/products';
@@ -16,11 +16,13 @@ import {
 } from '../lib/lead-shapes';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import { sha256 } from '../lib/order-events';
+import { isPlainEmail } from '../lib/plain-email';
 import { QUIZ_HEADLINES } from '../lib/quiz-headlines';
 import { QUIZ_HEADLINES as QUIZ_HEADLINES_OF_THE_QUIZ, calculateResult, quizQuestions, type QuizAnswers } from '../lib/quiz-logic';
 import { contextFrom, contextRowFrom, type RequestFacts } from '../lib/request-shapes';
 import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
 import { metaEventBody, type MetaEventInput } from '../lib/server-event-shapes';
+import { claimWelcome, insertSubscribe } from '../lib/signup-queries';
 import { SIGNUP_SOURCES, signupMethod, signupSource } from '../lib/signup-shapes';
 import { reportSignupWith, signupWith, type SignupSteps } from '../lib/signup-steps';
 import { test, expect, watch, hydrated, withGpc, LOCAL, type Sent } from './helpers';
@@ -39,7 +41,9 @@ import { makeTestDb, type TestDb } from './pg';
  * - when the server cannot save the signup, the form says so and counts nothing;
  * - the server uses nothing from the request as it stands (lib/lead-shapes.ts);
  * - a signup that IS saved gets the right answer, the right email, its origin
- *   saved next to it and, if switched on, one report to Meta (lib/signup-steps.ts).
+ *   saved next to it and, if switched on, one report to Meta (lib/signup-steps.ts);
+ * - nobody can have the site write to one inbox over and over: the guide goes
+ *   out once per inbox, and the quiz's match at most three times a day.
  *
  * The browser tests answer the signup post themselves unless they say "real
  * route". The real route runs on the test server, which has no database, so it
@@ -76,6 +80,32 @@ const VISITOR: RequestFacts = {
 
 /** Every name a signup has ever been reported under, old or new, to Google or to Meta. */
 const SIGNUP_EVENTS = new Set(['sign_up', 'lp_form_submit', 'quiz_email_capture', 'Lead', 'CompleteRegistration']);
+
+/**
+ * One inbox, victim@gmail.com, written so that a check for "something@something"
+ * is content and a count by address sees a new one each time.
+ */
+const WRAPPED_ADDRESSES = [
+  'a1<victim@gmail.com>',
+  'a2<victim@gmail.com>',
+  '<victim@gmail.com>',
+  '"victim"@gmail.com',
+  '(a)victim@gmail.com',
+  'victim(a)@gmail.com',
+  'victim@gmail.com(a)',
+  'victim@gmail.com.',
+  'victim@[gmail.com]',
+  'x@example.com,victim@gmail.com',
+  'x@example.com;victim@gmail.com',
+  'mailto:victim@gmail.com',
+  'vic\\tim@gmail.com',
+  // Double-width letters, a full stop from another alphabet, an invisible hyphen.
+  'victim@\uff47mail.com',
+  'victim@gmail.com\u3002',
+  'victim@gm\u00adail.com',
+  // "victim" in the form email uses for other alphabets.
+  '=?utf-8?q?victim?=@gmail.com',
+];
 
 type Posted = Record<string, unknown>;
 
@@ -445,6 +475,11 @@ test.describe('when the signup cannot be saved (real route, no database)', () =>
       expect(await res.json(), JSON.stringify(email)).toEqual(BAD_EMAIL);
     }
 
+    // An address with a name around it.
+    const wrapped = await request.post(url, { data: { email: 'a1<victim@example.invalid>', source: 'quiz-result', quiz: { productSlug: 'nod', firmness: 'Firm' } } });
+    expect(wrapped.status()).toBe(400);
+    expect(await wrapped.json()).toEqual(BAD_EMAIL);
+
     // A good address reaches the save, which this server cannot do.
     const good = await request.post(url, {
       data: { email: 'nobody@example.invalid', source: 'not-one-of-ours', quiz: { productSlug: 'nod', firmness: 'Firm' }, attribution: 'nonsense' },
@@ -475,6 +510,8 @@ test.describe('when the signup cannot be saved (real route, no database)', () =>
     // A mistyped address, and no address.
     expect(await landing({ email: 'not-an-email', source: 'sleep-guide-lp' })).toBe('/sleep-guide/thanks?error=email');
     expect(await landing({ source: 'footer-newsletter' })).toBe('/sleep-guide/thanks?error=email');
+    // An address with a name around it.
+    expect(await landing({ email: 'a1<victim@example.invalid>', source: 'sleep-guide-lp' })).toBe('/sleep-guide/thanks?error=email');
     // A good address, on a server that cannot save it.
     expect(await landing({ email: 'nobody@example.invalid', source: 'sleep-guide-lp' })).toBe('/sleep-guide/thanks?error=server');
   });
@@ -533,6 +570,35 @@ test.describe('reading a signup request', () => {
     expect(signupEmail(`${'a'.repeat(242)}@example.com`)).toHaveLength(254);
     for (const bad of [undefined, null, '', '   ', 'no-at-sign', 'two words@example.com', 'a@b', 5, {}, ['a@b.co'], `${'a'.repeat(243)}@example.com`]) {
       expect(signupEmail(bad), String(bad).slice(0, 40)).toBeUndefined();
+    }
+  });
+
+  test('an address with anything around it is not taken: each spelling would pass the limits per inbox as a new one', () => {
+    for (const wrapped of WRAPPED_ADDRESSES) {
+      expect(signupEmail(wrapped), wrapped).toBeUndefined();
+      expect(isPlainEmail(wrapped), wrapped).toBe(false);
+    }
+    // Spaces at either end are only spaces, as before.
+    expect(signupEmail(' victim@gmail.com ')).toBe('victim@gmail.com');
+    // Every sign a real address uses still passes.
+    for (const real of [
+      'victim@gmail.com',
+      'v.ictim+quiz@gmail.com',
+      "sean.o'brien@example.com",
+      'first_last-2@mail.sub-domain.example.co.uk',
+      '6305550142@example.com',
+      'sales&service/elmhurst=1@example.com',
+      'x@y.co',
+      // A name in another alphabet, the way a browser hands it over.
+      'info@xn--mnchen-3ya.de',
+      'a@1and1.com',
+      `a@${'b'.repeat(63)}.com`,
+    ]) {
+      expect(signupEmail(real), real).toBe(real);
+    }
+    // Not a domain a mail server could be found under.
+    for (const bad of ['a@b', 'a@.com', 'a@b..com', 'a@-b.com', 'a@b-.com', `a@${'b'.repeat(64)}.com`, 'a@b@c.com']) {
+      expect(signupEmail(bad), bad).toBeUndefined();
     }
   });
 
@@ -895,6 +961,29 @@ test.describe('the "Lead" sent to Meta for a signup', () => {
     expect(raw).not.toContain('typed');
   });
 
+  test('a signup made on the senior page reaches Meta with the front page as its address, never that page', () => {
+    // The newsletter box in the footer is on /senior-booking too, a page for
+    // guests 65 and older. A hashed email must never travel with that address.
+    for (const page of ['/senior-booking', '/senior-booking/', '/Senior-Booking', '/SENIOR-BOOKING/']) {
+      const ctx = contextFrom({ ...VISITOR, referer: `https://www.mybusby.com${page}?fbclid=IwAR0clickFromTheAd` });
+      // The request really does say that page, and the signup really is sent.
+      expect(ctx.pageUrl, page).toBe(`https://www.mybusby.com${page}`);
+      expect(leadDecision({ ...on, method: 'newsletter', ctx }), page).toEqual({ action: 'send' });
+
+      const event = leadEvent({ id: 65, email: 'guest@example.com', method: 'newsletter', ctx });
+      const body = metaEventBody(event, VISITOR.nowMs) as { data: Array<Record<string, unknown>> };
+      expect(body.data[0], page).toMatchObject({
+        event_name: 'Lead',
+        event_id: 'signup-65',
+        event_source_url: 'https://www.mybusby.com',
+        user_data: { em: [sha256('guest@example.com')], fbp: 'fb.1.1767000000000.1234567890' },
+        custom_data: { content_name: 'newsletter' },
+      });
+      // Nowhere in what goes to Meta, in any spelling.
+      expect(JSON.stringify(body), page).not.toMatch(/senior/i);
+    }
+  });
+
   test('hashes the address the way Meta matches it: trimmed and lower case', () => {
     const ctx = contextFrom(VISITOR);
     const event = leadEvent({ id: 7, email: '  New.Person@Example.com ', method: 'newsletter', ctx });
@@ -926,6 +1015,9 @@ test.describe('a signup that is saved', () => {
     await db.exec('truncate subscribes, welcomed_emails, tracking_context, tracking_sends restart identity');
   });
 
+  /** How many "your match" emails one inbox may be sent in a day (lib/rate-limit.ts `quizEmail`). */
+  const QUIZ_EMAILS_A_DAY = 3;
+
   type Email =
     | { to: string; kind: 'guide' }
     | { to: string; kind: 'match'; productSlug: string; productName: string; firmness: string; headline: string };
@@ -951,6 +1043,8 @@ test.describe('a signup that is saved', () => {
     const toMeta: MetaEventInput[] = [];
     const waiting: Array<() => Promise<void>> = [];
     let limitChecks = 0;
+    // Each inbox the quiz's email limit was asked about, in order, as it was named.
+    const matchAsks: string[] = [];
 
     const steps: SignupSteps = {
       rateLimit: async () => {
@@ -958,26 +1052,16 @@ test.describe('a signup that is saved', () => {
         return o.limit ?? { allowed: true, resetSec: 600 };
       },
       context: (body) => contextFrom({ ...VISITOR, ...o.visitor, attribution: body.attribution }),
-      // The two statements below are the ones in lib/db.ts (`insertSubscribe`,
-      // `claimWelcome`). That file can only be loaded by the server, so they
-      // are repeated here, against the same tables.
-      insert: async (row) => {
-        const rows = await db.q<{ id: string }>`
-          insert into subscribes (email, source, utm_source, utm_medium, utm_campaign)
-          values (${row.email}, ${row.source}, ${row.utm_source}, ${row.utm_medium}, ${row.utm_campaign})
-          on conflict (email, source) do nothing
-          returning id
-        `;
-        return rows.length > 0 ? { inserted: true, id: Number(rows[0].id) } : { inserted: false, id: null };
-      },
-      claimWelcome: async (emailCanonical) => {
-        const rows = await db.q`
-          insert into welcomed_emails (email_canonical)
-          values (${emailCanonical})
-          on conflict (email_canonical) do nothing
-          returning email_canonical
-        `;
-        return rows.length > 0;
+      // The site's own two statements (lib/signup-queries.ts). lib/db.ts hands
+      // them the live connection; here they get the database inside the test.
+      insert: (row) => insertSubscribe(db.q, row),
+      claimWelcome: (emailCanonical) => claimWelcome(db.q, emailCanonical),
+      // The limit on the quiz's email, counted the way lib/rate-limit.ts counts
+      // its `quizEmail` bucket: every asking adds one for the inbox named, and
+      // the first three of a day are let through. One desk is one day.
+      quizEmailAllowed: async (emailCanonical) => {
+        matchAsks.push(emailCanonical);
+        return matchAsks.filter((inbox) => inbox === emailCanonical).length <= QUIZ_EMAILS_A_DAY;
       },
       sendQuizMatch: async ({ email, ...match }) => {
         outbox.push({ to: email, kind: 'match', ...match });
@@ -1013,6 +1097,7 @@ test.describe('a signup that is saved', () => {
       steps,
       outbox,
       toMeta,
+      matchAsks,
       limitChecks: () => limitChecks,
       waiting: () => waiting.length,
       /** Run what was lined up for after the answer, as the server does once the customer has theirs. */
@@ -1227,6 +1312,155 @@ test.describe('a signup that is saved', () => {
     // Meta hears about the sleep guide signup only: never a quiz one, never one from no form of ours.
     expect((await sends()).map((row) => `${row.ref} ${row.state}`)).toEqual(['signup-1 ok']);
     expect(d.toMeta.map((event) => event.eventId)).toEqual(['signup-1']);
+    // No match was to be sent, so the limit on matches was never asked, and nothing was counted against anyone.
+    expect(d.matchAsks).toEqual([]);
+  });
+
+  test('the quiz match goes to one inbox at most three times a day; past that the signup is still saved and answered the same', async () => {
+    const d = desk();
+    const quiz = { productSlug: 'nod', firmness: 'Soft' };
+    const ask = (email: string) => signupWith(d.steps, json({ email, source: 'quiz-result', quiz }));
+    const sentTo = () => d.outbox.map((email) => `${email.kind} to ${email.to}`);
+    const THREE = ['match to victim@gmail.com', 'match to victim@gmail.com', 'match to victim@gmail.com'];
+
+    // Three in a day: somebody taking the quiz again and asking for the result again.
+    expect(await ask('victim@gmail.com')).toEqual(NEW);
+    expect(await ask('victim@gmail.com')).toEqual(NOT_NEW);
+    expect(await ask('victim@gmail.com')).toEqual(NOT_NEW);
+    expect(sentTo()).toEqual(THREE);
+
+    // The fourth that day is answered like the two before it. No email goes out.
+    expect(await ask('victim@gmail.com')).toEqual(NOT_NEW);
+    expect(sentTo()).toEqual(THREE);
+
+    // The same inbox written another way is a new signup, saved and answered as
+    // new. It is still that inbox, so it still gets no fourth email.
+    expect(await ask('v.ictim+quiz@gmail.com')).toEqual(NEW);
+    expect(await ask('Victim@GoogleMail.com')).toEqual(NEW);
+    // A form posted without JavaScript is sent on to the thank-you page as ever.
+    expect(await signupWith(d.steps, { body: { email: 'victim@gmail.com', source: 'quiz-result', quiz }, formPost: true })).toEqual({
+      kind: 'thanks',
+      params: { source: 'quiz-result' },
+    });
+    expect(sentTo()).toEqual(THREE);
+
+    // Somebody else's inbox is not held back by it.
+    expect(await ask('someone.else@example.com')).toEqual(NEW);
+    expect(sentTo()).toEqual([...THREE, 'match to someone.else@example.com']);
+
+    // Every signup was saved, emailed or not, and each new one has its origin.
+    expect((await signups()).map((row) => `${row.email} ${row.source}`)).toEqual([
+      'victim@gmail.com quiz-result',
+      'v.ictim+quiz@gmail.com quiz-result',
+      'victim@googlemail.com quiz-result',
+      'someone.else@example.com quiz-result',
+    ]);
+    await d.afterAnswer();
+    expect(await origins()).toHaveLength(4);
+
+    // The limit was asked once for each match wanted, and by inbox: one name for
+    // the three ways that Gmail address was written.
+    expect(d.matchAsks).toEqual([...Array<string>(7).fill('victim@gmail.com'), 'someone.else@example.com']);
+
+    // The guide is another matter. It is still there for that inbox, once, and is not counted as a match.
+    expect(await signupWith(d.steps, json({ email: 'victim@gmail.com', source: 'sleep-guide-lp' }))).toEqual(NEW);
+    expect(d.outbox.at(-1)).toEqual({ to: 'victim@gmail.com', kind: 'guide' });
+    expect(d.matchAsks).toHaveLength(8);
+  });
+
+  test('an address with anything around it gets no email at all, so neither limit can be passed by respelling an inbox', async () => {
+    const d = desk();
+    const BAD_EMAIL = { kind: 'json', status: 400, body: { ok: false, error: 'Please enter a valid email address.' } };
+    const quiz = { productSlug: 'nod', firmness: 'Soft' };
+    // The same trick with a new name each time, and every other way we know to write that inbox.
+    const respelled = [...Array.from({ length: 25 }, (_, i) => `a${i}<victim@gmail.com>`), ...WRAPPED_ADDRESSES];
+    for (const email of respelled) {
+      expect(await signupWith(d.steps, json({ email, source: 'quiz-result', quiz })), email).toEqual(BAD_EMAIL);
+      expect(await signupWith(d.steps, json({ email, source: 'sleep-guide-lp' })), email).toEqual(BAD_EMAIL);
+    }
+    expect(d.outbox).toEqual([]);
+    expect(d.matchAsks).toEqual([]);
+    expect(d.waiting()).toBe(0);
+    expect(await signups()).toEqual([]);
+    expect(await welcomed()).toEqual([]);
+  });
+
+  test('a limit on matches that cannot be read lets the match through, and its log line holds no address', async () => {
+    const d = desk({
+      broken: {
+        quizEmailAllowed: async () => {
+          throw new RangeError('with victim@gmail.com inside');
+        },
+      },
+    });
+    const lines = await logged(async () => {
+      expect(await signupWith(d.steps, json({ email: 'victim@gmail.com', source: 'quiz-result', quiz: { productSlug: 'nod', firmness: 'Soft' } }))).toEqual(NEW);
+    });
+    expect(d.outbox).toMatchObject([{ to: 'victim@gmail.com', kind: 'match' }]);
+    expect(lines).toEqual(['[subscribe] quiz match email limit not checked RangeError']);
+  });
+
+  test('the route counts the quiz match by inbox, three a day', () => {
+    // The route cannot be run here as far as a saved signup: that needs a
+    // database. So the two lines the tests above stand on are read as written.
+    const source = (file: string) => readFileSync(path.join(__dirname, '..', file), 'utf8');
+    expect(source('lib/rate-limit.ts')).toContain(`quizEmail: { limit: ${QUIZ_EMAILS_A_DAY}, windowSec: 86_400 }`);
+    expect(source('app/api/subscribe/route.ts')).toContain(
+      "quizEmailAllowed: async (emailCanonical) => (await rateLimit('quizEmail', emailCanonical)).allowed,"
+    );
+  });
+
+  test('a newsletter signup on the senior page is saved with its real page, and sent to Meta without it', async () => {
+    const d = desk({ visitor: { referer: 'https://www.mybusby.com/senior-booking?fbclid=IwAR0clickFromTheAd' } });
+    expect(await signupWith(d.steps, json({ email: 'guest@example.com', source: 'footer-newsletter', attribution: FROM_AD }))).toEqual(NEW);
+    await d.afterAnswer();
+
+    // Our own record goes nowhere, and keeps the page the signup was made on.
+    expect(await selectContext(db.q, 'signup', '1')).toMatchObject({ page: '/senior-booking', opted_out: false });
+
+    // Meta gets the signup, with the hashed email, under the site's front page.
+    expect(await sends()).toMatchObject([{ platform: 'meta', event: 'Lead', ref: 'signup-1', state: 'ok' }]);
+    expect(d.toMeta).toHaveLength(1);
+    const sent = metaEventBody(d.toMeta[0], VISITOR.nowMs) as { data: Array<Record<string, unknown>> };
+    expect(sent.data[0]).toMatchObject({
+      event_name: 'Lead',
+      event_id: 'signup-1',
+      event_source_url: 'https://www.mybusby.com',
+      user_data: { em: [sha256('guest@example.com')] },
+      custom_data: { content_name: 'newsletter' },
+    });
+    expect(JSON.stringify(sent)).not.toMatch(/senior/i);
+  });
+
+  test('the two statements a signup writes with, run as they ship: one row per address and form, one guide per inbox', async () => {
+    const row = { email: 'direct@example.com', source: 'sleep-guide-lp', utm_source: null, utm_medium: 'email', utm_campaign: null };
+    const first = await insertSubscribe(db.q, row);
+    expect(first).toEqual({ inserted: true, id: 1 });
+    // The row's number as a number, not the text the driver gives back for a bigserial.
+    expect(typeof first.id).toBe('number');
+    // The same address on the same form again: nothing new, and no number.
+    expect(await insertSubscribe(db.q, { ...row, utm_medium: 'changed' })).toEqual({ inserted: false, id: null });
+    // The same address on another form is another signup.
+    expect(await insertSubscribe(db.q, { ...row, source: 'footer-newsletter' })).toMatchObject({ inserted: true });
+    // A value that looks like SQL is only ever a value.
+    expect(await insertSubscribe(db.q, { ...row, email: "x'); drop table subscribes; --@example.com" })).toMatchObject({ inserted: true });
+    expect((await signups()).map(({ email, source, utm_medium }) => ({ email, source, utm_medium }))).toEqual([
+      { email: 'direct@example.com', source: 'sleep-guide-lp', utm_medium: 'email' },
+      { email: 'direct@example.com', source: 'footer-newsletter', utm_medium: 'email' },
+      { email: "x'); drop table subscribes; --@example.com", source: 'sleep-guide-lp', utm_medium: 'email' },
+    ]);
+
+    // The guide's claim is won once per inbox, and lost every time after.
+    expect(await claimWelcome(db.q, 'direct@example.com')).toBe(true);
+    expect(await claimWelcome(db.q, 'direct@example.com')).toBe(false);
+    expect(await claimWelcome(db.q, 'other@example.com')).toBe(true);
+    expect(await welcomed()).toEqual(['direct@example.com', 'other@example.com']);
+
+    // lib/db.ts, which the route calls, holds no copy of its own: it hands these two the live connection.
+    const door = readFileSync(path.join(__dirname, '..', 'lib/db.ts'), 'utf8');
+    expect(door).toContain('return insertSubscribeIn(q, input);');
+    expect(door).toContain('return claimWelcomeIn(q, emailCanonical);');
+    expect(door).not.toMatch(/insert into (subscribes|welcomed_emails)/);
   });
 
   test('a visitor who must not be reported is saved and emailed like anyone, and written down as skipped', async () => {
@@ -1515,5 +1749,63 @@ test.describe('a signup that is saved', () => {
     // Once it is in, that is the end of it.
     await reportSignupWith(working, signup);
     expect(await sends()).toMatchObject([{ ref: 'signup-9', state: 'ok', attempts: 3 }]);
+  });
+});
+
+// ── The limits on how often a form may be posted (lib/rate-limit.ts) ─────────
+
+test.describe('the limits on posting', () => {
+  const root = path.join(__dirname, '..');
+
+  /** Every source file of the site under `dir`. */
+  function sourcesUnder(dir: string): string[] {
+    return readdirSync(path.join(root, dir), { withFileTypes: true }).flatMap((entry) => {
+      const file = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) return sourcesUnder(file);
+      return /\.tsx?$/.test(entry.name) ? [file] : [];
+    });
+  }
+
+  test('every limit that is declared is in force somewhere, so the list never promises one that is not', () => {
+    const limits = readFileSync(path.join(root, 'lib/rate-limit.ts'), 'utf8');
+    const declared = [...limits.matchAll(/^ {2}(\w+): \{ limit: \d+, windowSec: [\d_]+ \}/gm)].map((m) => m[1]);
+    // The list is read as written, so first make sure it was read at all.
+    expect(declared).toEqual(expect.arrayContaining(['subscribe', 'reserve', 'reserveEmail', 'quizEmail']));
+
+    const code = [...sourcesUnder('app'), ...sourcesUnder('lib')].map((file) => readFileSync(path.join(root, file), 'utf8')).join('\n');
+    const unused = declared.filter((name) => !new RegExp(`rateLimit\\(\\s*'${name}'`).test(code));
+    expect(unused).toEqual([]);
+
+    // The privacy switch has no limit, on purpose: it does no database work,
+    // and a limit would add a database write to every call.
+    expect(declared).not.toContain('privacy');
+    expect(readFileSync(path.join(root, 'app/api/privacy/route.ts'), 'utf8')).not.toMatch(/\brateLimit\(/);
+  });
+});
+
+// ── The answer tests/helpers.ts gives a checkout in place of the server ─────
+
+test.describe('the canned answer to a checkout', () => {
+  test('is a refusal in the shape the real route gives one, so a test sees what a shopper could see', async ({ page, request }) => {
+    // An empty cart: whatever the server is set up with, this cannot open a payment.
+    const cart = { items: [] };
+
+    // The real route, asked directly (no browser, so no canned answer).
+    const real = await request.post(`${LOCAL}/api/checkout`, { data: cart, failOnStatusCode: false });
+    const refusal = (await real.json()) as Record<string, unknown>;
+    expect(real.ok()).toBe(false);
+    expect(Object.keys(refusal)).toEqual(['error']);
+
+    // The same post from a page, which every test's browser answers by itself.
+    await open(page, '/');
+    const canned = await page.evaluate(async (body) => {
+      const res = await fetch('/api/checkout', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+      return { ok: res.ok, status: res.status, body: (await res.json()) as Record<string, unknown> };
+    }, cart);
+    // It used to say 200 with `ok: false`, which the route never answers.
+    expect(canned.ok).toBe(false);
+    expect([400, 429, 500]).toContain(canned.status);
+    expect(Object.keys(canned.body)).toEqual(Object.keys(refusal));
+    expect(typeof canned.body.error).toBe('string');
   });
 });

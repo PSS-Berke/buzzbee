@@ -6,6 +6,7 @@ import {
   bookingMatch,
   reportBookingWith,
   skipReason,
+  startReport,
   whoHoldsSlotWith,
   type BookingReportDeps,
   type BookingReportInput,
@@ -22,6 +23,7 @@ import {
   scheduleData,
 } from '../lib/booking-shapes';
 import { BOOKING_OFFERS, KNOWN_SOURCES, knownSource, offerFromSource, type BookingOffer } from '../lib/consult';
+import { normEmail, normGmail } from '../lib/contact-normalize';
 import type { TrackingContextInput } from '../lib/marketing-db';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import { googleContact, metaContact } from '../lib/order-events';
@@ -39,6 +41,8 @@ import { makeTestDb, type TestDb } from './pg';
  * - The two database questions the booking route asks when a time slot is
  *   already held (lib/booking-queries.ts), and what it answers from them
  *   (lib/booking-report.ts), run against a real Postgres inside the test.
+ *   With them, when our record of a booking is written: early enough that a
+ *   second press of the same form is always recognised.
  * - What is sent to Google and Meta for a saved booking, and for whom nothing
  *   is (lib/booking-report.ts), with stand-ins for the senders: nothing here
  *   can reach either of them.
@@ -191,6 +195,126 @@ test.describe('a second press of the same booking', () => {
     await whoHoldsSlotWith({ findOwn: async () => null, savedEventId: async () => (asked++, ask.eid) }, ask);
     // The second question is only asked once the first has found their booking.
     expect(asked).toBe(0);
+  });
+
+  test('our record is written the moment the booking is saved, so a second press during the Teams meeting and the emails is still this very form', async () => {
+    const ask = { date: '2027-01-22', slot: '10:00', email: 'avery.chen@gmail.com', source: 'reserve-virtual', eid: formId(7) };
+
+    // The first request, in the order app/api/reserve/route.ts runs it. First the booking is saved.
+    const id = await book(ask.date, ask.slot, ask.email, 0, ask.source);
+    // A press that lands before anything else has happened finds no record of
+    // the form. That is never read as "this very form": they are booked, and nothing is counted twice.
+    expect(await whoHoldsSlotWith(lookups(), ask)).toBe('this_visitor');
+
+    // Next the report is started, here with the site's own insert on this
+    // database, and `after` is handed the wait for it.
+    const seen = newSeen();
+    const afterTheAnswer: Array<() => Promise<void>> = [];
+    startReport(
+      () =>
+        reportBookingWith(
+          deps({ recordContext: (row) => insertContext(db.q, row) }, seen),
+          booking({ reservationId: id, eid: ask.eid, mode: 'virtual' })
+        ),
+      (work) => void afterTheAnswer.push(work)
+    );
+    // The route now makes the Teams meeting and sends the emails, which takes
+    // seconds. It has not answered yet: nothing handed to `after` has been run.
+    expect(afterTheAnswer).toHaveLength(1);
+
+    // Our record lands meanwhile, one database call behind the booking.
+    await expect.poll(() => savedBookingEventId(db.q, id)).toBe(ask.eid);
+
+    // The second request: the same form pressed again, while the first is
+    // still at work. It gets the first answer, and the browser counts the booking.
+    expect(await whoHoldsSlotWith(lookups(), ask)).toBe('this_form');
+    // The same visitor on a fresh form is told "booked", and counted once, as before.
+    expect(await whoHoldsSlotWith(lookups(), { ...ask, eid: formId(8) })).toBe('this_visitor');
+
+    // The first request answers. `after` waits for the report already under
+    // way: it is not run a second time, and nothing is saved or sent twice.
+    for (const work of afterTheAnswer) await work();
+    expect([seen.ga.length, seen.meta.length]).toEqual([1, 1]);
+    expect(await db.q`select 1 from tracking_context where kind = 'booking' and ref = ${String(id)}`).toHaveLength(1);
+  });
+
+  test('starting the report never waits for it and never throws, whatever goes wrong', async () => {
+    const order: string[] = [];
+    const waits: Array<() => Promise<void>> = [];
+    const later = (work: () => Promise<void>) => void waits.push(work);
+
+    // It has begun by the time `startReport` returns, and has not finished.
+    let finish = () => {};
+    const slow = () => {
+      order.push('report started');
+      return new Promise<void>((resolve) => {
+        finish = () => {
+          order.push('report finished');
+          resolve();
+        };
+      });
+    };
+    expect(startReport(slow, later)).toBeUndefined();
+    order.push('route carries on');
+    expect(order).toEqual(['report started', 'route carries on']);
+
+    // What `after` is handed is the wait for that same report, not a second run of it.
+    let waited = false;
+    const waiting = waits[0]().then(() => {
+      waited = true;
+    });
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(waited).toBe(false);
+    finish();
+    await waiting;
+    expect(order).toEqual(['report started', 'route carries on', 'report finished']);
+
+    // A report that fails, a report that cannot even begin, and an `after`
+    // that cannot be reached: none of it gets out into the booking.
+    const logged: string[] = [];
+    const realError = console.error;
+    console.error = (...args: unknown[]) => void logged.push(args.map(String).join(' '));
+    try {
+      startReport(async () => {
+        throw new Error('for avery.chen@gmail.com');
+      }, later);
+      startReport(() => {
+        throw new Error('at once');
+      }, later);
+      startReport(async () => {}, () => {
+        throw new RangeError('no request to wait on');
+      });
+      // The wait for the failed report ends quietly too.
+      await expect(waits[1]()).resolves.toBeUndefined();
+    } finally {
+      console.error = realError;
+    }
+    // The report that could not begin left nothing to wait for.
+    expect(waits).toHaveLength(2);
+    expect(logged).toEqual(['[booking-events] report not seen through RangeError']);
+  });
+
+  test('the route starts the report as soon as the booking is saved, before the Teams meeting and the emails', () => {
+    // The route cannot be run here as far as a saved booking: that needs a
+    // database. So the order the tests above stand on is read as written.
+    const source = (file: string) => readFileSync(path.join(__dirname, '..', file), 'utf8');
+    const route = source('app/api/reserve/route.ts');
+    const at = (text: string): number => {
+      expect(route, text).toContain(text);
+      return route.indexOf(text);
+    };
+    const started = route.search(/\breportBooking\(\s/);
+    expect(started).toBeGreaterThan(at('reservationId = await insertReservation(record);'));
+    expect(started).toBeLessThan(at('await createVideoMeeting({'));
+    expect(started).toBeLessThan(at("await rateLimit('reserveEmail',"));
+    expect(started).toBeLessThan(at('sendAdminReservationEmail({'));
+    expect(started).toBeLessThan(at('sendUserReservationEmail(emailPayload)'));
+    // Started there, and not from inside `after`: `after` is only handed the wait.
+    expect(route.match(/\breportBooking\(\s/g)).toHaveLength(1);
+    expect(route).not.toMatch(/after\(\s*(async\s*)?\(\)\s*=>\s*\{?\s*(return\s+|await\s+)?reportBooking\(/);
+    expect(route).toContain('(work) => after(work)');
+    // And the door it calls starts the report before it hands the wait on.
+    expect(source('lib/booking-events.ts')).toContain('startReport(() => report(input), later);');
   });
 
   test('the row a booking leaves behind is saved and read back as built', async () => {
@@ -562,7 +686,9 @@ test.describe('a booking from a page that treated the visitor as opted out', () 
   test('the same booking with the page\'s word: nothing is sent, and none of their ids is saved', async () => {
     const ctx = visitorBehind({ optedOut: true });
     // No hashes go back to the page either: the route hands those out only for a visitor who may be reported.
-    expect(ctx).toMatchObject({ optedOut: true, sendable: false, ga: {}, meta: { optedOut: true }, clickIds: {} });
+    expect(ctx).toMatchObject({ optedOut: true, sendable: false, ga: {}, clickIds: {} });
+    // Nothing of their browser is kept for Meta: no cookie, no click, no address, no browser name.
+    for (const kept of ['fbp', 'fbc', 'ip', 'userAgent']) expect(ctx.meta, kept).not.toHaveProperty(kept);
     for (const id of THEIR_IDS) expect(JSON.stringify(ctx), id).not.toContain(id);
 
     const seen = newSeen();
@@ -835,6 +961,33 @@ test.describe('the hashed contact details for the confirmation page', () => {
     });
   });
 
+  test('a Gmail address is hashed for Google without its dots and without a plus tag, and for Meta as typed', () => {
+    // SHA-256 worked out separately, e.g. `printf %s johndoe@gmail.com | sha256sum`.
+    const FOR_GOOGLE = '06a240d11cc201676da976f7b49341181fd180da37cbe40a77432c0a366c80c3'; // "johndoe@gmail.com"
+    const FOR_META = '10d3751c9e26e358175748bd29cc0405aef2667f728273c9c18ed5d76042d95a'; // "john.doe+busby@gmail.com"
+    const typed = ' John.Doe+Busby@Gmail.com ';
+
+    // What the confirmation page is handed for the Google tag and the Meta pixel.
+    expect(bookingMatch({ email: typed, phone: '', name: '' })).toEqual({ em: FOR_META, gem: FOR_GOOGLE });
+    // The one function both the tag and the files uploaded to Google get their
+    // hash from, so an uploaded sale matches what the tag sent.
+    expect(googleContact({ email: typed })).toEqual({ sha256_email_address: FOR_GOOGLE });
+    // Meta's rule is as it was: trimmed and lower case, nothing taken out.
+    expect(metaContact({ email: typed })).toEqual({ em: [FOR_META] });
+    expect(normEmail(typed)).toBe('john.doe+busby@gmail.com');
+
+    // Google's own example, and the other name Gmail goes by.
+    expect(normGmail('cloudy.sanfrancisco+shopping@gmail.com')).toBe('cloudysanfrancisco@gmail.com');
+    expect(normGmail('J.Doe+one+two@GoogleMail.com')).toBe('jdoe@googlemail.com');
+    expect(normGmail('avery.chen@gmail.com')).toBe('averychen@gmail.com');
+    // Any other address keeps its dots and its plus: there they can be part of the name.
+    expect(normGmail('User.Name+NYC@Example.com')).toBe('user.name+nyc@example.com');
+    expect(normGmail('a.b+c@gmail.com.example')).toBe('a.b+c@gmail.com.example');
+    // An address that would be left with no name at all is kept as typed.
+    for (const odd of ['+tag@gmail.com', '...@gmail.com', '.+x@googlemail.com']) expect(normGmail(odd), odd).toBe(odd);
+    for (const none of [undefined, null, '', '   ']) expect(normGmail(none)).toBeUndefined();
+  });
+
   test('a detail that is missing is left out, never hashed as empty', () => {
     expect(bookingMatch({ email: 'sam@example.com', phone: '', name: '' })).toEqual({
       em: 'cd25a6171969f2a3c6e35c7667e3908ef1bd2424241db04411a0eec454ca6c16',
@@ -875,6 +1028,21 @@ test.describe('/api/reserve itself', () => {
       const res = await post(request, { ...data, bookingKey: '3f2a1b4c-5d6e-4f70-8a9b-0c1d2e3f4a5b' });
       expect(res.status(), error).toBe(400);
       expect(await res.json()).toEqual({ ok: false, error });
+    }
+  });
+
+  test('an address with anything around it is refused, so the daily limit on confirmations counts every email to an inbox', async ({ request }) => {
+    const refusal = async (email: string) => {
+      const res = await post(request, { name: 'Avery Chen', email, phone: '12345' });
+      expect(res.status(), email).toBe(400);
+      return ((await res.json()) as { error: string }).error;
+    };
+    for (const email of ['a1<victim@gmail.com>', '"victim"@gmail.com', '(a)victim@gmail.com', 'victim@gmail.com.', 'x@example.com,victim@gmail.com']) {
+      expect(await refusal(email), email).toBe('Name and a valid email are required.');
+    }
+    // A plain address passes, tag and apostrophe and all. The phone number is the next thing looked at.
+    for (const email of ['victim@gmail.com', ' Avery.Chen+busby@Gmail.com ', "sean.o'brien@example.co.uk"]) {
+      expect(await refusal(email), email).toBe('Please enter a valid 10-digit US phone number.');
     }
   });
 

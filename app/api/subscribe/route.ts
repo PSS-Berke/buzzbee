@@ -90,6 +90,8 @@ export async function POST(req: NextRequest) {
       context: (sent) => requestContext(req, { attribution: sent.attribution, optedOut: sent.optedOut }),
       insert: insertSubscribe,
       claimWelcome,
+      // Counted by inbox, not by visitor: the limit is on what one address can be sent.
+      quizEmailAllowed: async (emailCanonical) => (await rateLimit('quizEmail', emailCanonical)).allowed,
       sendQuizMatch: sendUserQuizMatchEmail,
       sendGuide: sendUserSleepGuideEmail,
       // Work the customer does not wait for.

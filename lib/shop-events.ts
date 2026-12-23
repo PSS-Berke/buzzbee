@@ -39,7 +39,9 @@ export async function sendShopEvent(opts: {
   await sendMeta({
     name: opts.name,
     eventId: opts.eventId,
-    // The page the shopper was on: where the site is and the path, never the query string.
+    // The page the shopper was on: where the site is and the path, never the
+    // query string. With an email, the senior page is never named: that is
+    // seen to for every event at once (lib/server-event-shapes.ts `metaEventBody`).
     sourceUrl: ctx.pageUrl,
     visitor: ctx.meta,
     contact: opts.email ? metaContact({ email: opts.email }) : undefined,
