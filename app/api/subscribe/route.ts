@@ -1,147 +1,103 @@
-import { NextRequest, NextResponse } from 'next/server';
-import { canonicalizeEmail, isValidEmail } from '@/lib/submissions';
+import { after, NextRequest, NextResponse } from 'next/server';
 import { claimWelcome, insertSubscribe } from '@/lib/db';
 import { sendUserQuizMatchEmail, sendUserSleepGuideEmail } from '@/lib/email';
+import { reportSignup } from '@/lib/lead-events';
+import type { SignupBody } from '@/lib/lead-shapes';
+import { recordContext } from '@/lib/marketing-db';
 import { getClientIp, rateLimit } from '@/lib/rate-limit';
+import { contextRow, requestContext } from '@/lib/request-context';
+import { signupWith, type SignupAnswer } from '@/lib/signup-steps';
 
 export const runtime = 'nodejs';
 
-// A quiz result, when the capture came from the end of /quiz. Present only on
-// that path; its absence is what makes this an ordinary sleep-guide signup.
-interface QuizMatch {
-  productSlug?: string;
-  productName?: string;
-  firmness?: string;
-  headline?: string;
-}
-
-interface SubscribePayload {
-  email?: string;
-  source?: string;
-  quiz?: QuizMatch;
-  utm_source?: string;
-  utm_medium?: string;
-  utm_campaign?: string;
-  bb_check?: string; // honeypot — real users never fill this in
-}
+/**
+ * Saves an email signup from the sleep guide page, the newsletter box in the
+ * footer, or the end of the quiz, and sends the email that form promised.
+ *
+ * The answer is `{ ok, inserted }`. `inserted` is true only the first time an
+ * address signs up through a form, and that is the only time the browser counts
+ * a signup (`sign_up`, lib/events.ts). A repeat, and a robot caught by the
+ * hidden box, both get `inserted: false`: the visitor sees the same thank-you
+ * and nothing is counted.
+ *
+ * A form posted without JavaScript is answered with a redirect to the thank-you
+ * page instead.
+ *
+ * Everything in the request comes from the visitor's browser, so every field is
+ * checked and trimmed before it is used (lib/lead-shapes.ts).
+ *
+ * This file only reads the request and writes the response. What happens in
+ * between is in lib/signup-steps.ts `signupWith`, which is handed the live
+ * database, the email sender and the tracking here. Tests hand it their own,
+ * so a whole signup is run for real before it ships.
+ */
 
 function isFormPost(req: NextRequest): boolean {
-  const ct = req.headers.get('content-type') ?? '';
-  return ct.includes('form');
+  return (req.headers.get('content-type') ?? '').includes('form');
+}
+
+/** What the form sent. Undefined when it cannot be read at all. */
+async function readBody(req: NextRequest, formPost: boolean): Promise<SignupBody | undefined> {
+  try {
+    if (formPost) {
+      const form = await req.formData();
+      const text = (name: string) => {
+        const value = form.get(name);
+        return typeof value === 'string' ? value : undefined;
+      };
+      return {
+        email: text('email'),
+        source: text('source'),
+        utm_source: text('utm_source'),
+        utm_medium: text('utm_medium'),
+        utm_campaign: text('utm_campaign'),
+        bb_check: text('bb_check'),
+      };
+    }
+    const json: unknown = await req.json();
+    return json && typeof json === 'object' && !Array.isArray(json) ? (json as SignupBody) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Send a form posted without JavaScript on to the thank-you page. */
+function thanks(req: NextRequest, params: { error?: string; source?: string }): NextResponse {
+  const url = new URL('/sleep-guide/thanks', req.url);
+  for (const [key, value] of Object.entries(params)) {
+    if (value !== undefined) url.searchParams.set(key, value);
+  }
+  return NextResponse.redirect(url, 303);
+}
+
+/** The response for what the steps decided. */
+function respond(req: NextRequest, answer: SignupAnswer): NextResponse {
+  if (answer.kind === 'thanks') return thanks(req, answer.params);
+  const headers =
+    answer.status === 429 && answer.retryAfterSec !== undefined
+      ? { 'Retry-After': String(answer.retryAfterSec) }
+      : undefined;
+  return NextResponse.json(answer.body, { status: answer.status, headers });
 }
 
 export async function POST(req: NextRequest) {
-  let payload: SubscribePayload;
-  try {
-    payload = (await req.json()) as SubscribePayload;
-  } catch {
-    const form = await req.formData();
-    payload = {
-      email: form.get('email')?.toString(),
-      source: form.get('source')?.toString(),
-      utm_source: form.get('utm_source')?.toString(),
-      utm_medium: form.get('utm_medium')?.toString(),
-      utm_campaign: form.get('utm_campaign')?.toString(),
-      bb_check: form.get('bb_check')?.toString(),
-    };
-  }
+  const formPost = isFormPost(req);
+  const body = await readBody(req, formPost);
 
-  // Honeypot — bot filled the hidden field. Pretend success, do nothing.
-  if (payload.bb_check && payload.bb_check.trim() !== '') {
-    if (isFormPost(req)) {
-      return NextResponse.redirect(new URL('/sleep-guide/thanks', req.url), 303);
-    }
-    return NextResponse.json({ ok: true });
-  }
-
-  const rl = await rateLimit('subscribe', getClientIp(req));
-  if (!rl.allowed) {
-    if (isFormPost(req)) {
-      return NextResponse.redirect(new URL('/sleep-guide/thanks?error=rate', req.url), 303);
-    }
-    return NextResponse.json(
-      { ok: false, error: 'Too many requests. Please wait a bit and try again.' },
-      { status: 429, headers: { 'Retry-After': String(rl.resetSec) } }
-    );
-  }
-
-  const email = payload.email?.trim().toLowerCase() ?? '';
-  const source = payload.source ?? 'unknown';
-
-  if (!email || !isValidEmail(email)) {
-    if (isFormPost(req)) {
-      return NextResponse.redirect(
-        new URL(`/sleep-guide/thanks?error=email`, req.url),
-        303
-      );
-    }
-    return NextResponse.json(
-      { ok: false, error: 'Please enter a valid email address.' },
-      { status: 400 }
-    );
-  }
-
-  // Decided before the insert, because it changes whether we consume this
-  // inbox's once-ever guide welcome.
-  const quiz = payload.quiz;
-  const hasQuizMatch = !!(quiz?.productSlug && quiz.productName && quiz.firmness);
-
-  let shouldWelcome = false;
-  try {
-    await insertSubscribe({
-      email,
-      source,
-      utm_source: payload.utm_source ?? null,
-      utm_medium: payload.utm_medium ?? null,
-      utm_campaign: payload.utm_campaign ?? null,
-    });
-    // Atomically claim the once-ever welcome for this inbox (canonical form, so
-    // source rotation and gmail aliases can't re-trigger it). Race-proof: only
-    // the first caller for a brand-new address gets `true`.
-    // Skipped for quiz signups: they get their match instead of the guide, so
-    // burning the claim here would silently deny them the guide later.
-    if (!hasQuizMatch) {
-      shouldWelcome = await claimWelcome(canonicalizeEmail(email));
-    }
-  } catch (err) {
-    console.error('[subscribe] db insert failed', err);
-    if (isFormPost(req)) {
-      return NextResponse.redirect(
-        new URL('/sleep-guide/thanks?error=server', req.url),
-        303
-      );
-    }
-    return NextResponse.json(
-      { ok: false, error: 'Something on our end. Try again in a moment.' },
-      { status: 500 }
-    );
-  }
-
-  // A quiz signup gets the thing it was promised — their match — not the generic
-  // guide. It is NOT gated on `shouldWelcome`: someone who took the quiz twice
-  // asked for their result twice. The once-ever guide welcome is deliberately
-  // left unclaimed here, so a quiz taker can still request the guide later and
-  // actually receive it.
-  if (hasQuizMatch) {
-    await sendUserQuizMatchEmail({
-      email,
-      productSlug: quiz!.productSlug!,
-      productName: quiz!.productName!,
-      firmness: quiz!.firmness!,
-      headline: quiz!.headline ?? '',
-    }).catch((err) => console.error('[subscribe] quiz match email failed', err));
-  } else if (shouldWelcome) {
-    // Welcome email fires at most once per inbox, ever. Failures are logged, not fatal.
-    await sendUserSleepGuideEmail(email).catch((err) =>
-      console.error('[subscribe] user email failed', err)
-    );
-  }
-
-  if (isFormPost(req)) {
-    const thanks = new URL('/sleep-guide/thanks', req.url);
-    thanks.searchParams.set('source', source);
-    return NextResponse.redirect(thanks, 303);
-  }
-
-  return NextResponse.json({ ok: true });
+  const answer = await signupWith(
+    {
+      rateLimit: () => rateLimit('subscribe', getClientIp(req)),
+      context: (sent) => requestContext(req, { attribution: sent.attribution }),
+      insert: insertSubscribe,
+      claimWelcome,
+      sendQuizMatch: sendUserQuizMatchEmail,
+      sendGuide: sendUserSleepGuideEmail,
+      // Work the customer does not wait for.
+      later: (work) => after(work),
+      saveContext: (kind, ref, ctx) => recordContext(contextRow(kind, ref, ctx)),
+      report: reportSignup,
+    },
+    { body, formPost }
+  );
+  return respond(req, answer);
 }
