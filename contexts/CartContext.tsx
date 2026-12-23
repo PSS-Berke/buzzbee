@@ -157,7 +157,14 @@ export function CartProvider({ children }: { children: ReactNode }) {
   // copy, so a cart saved before a price change shows what checkout will actually charge.
   // A line that's no longer for sale is dropped, since checkout would reject it anyway.
   useEffect(() => {
-    const stored = localStorage.getItem('sleep6-cart');
+    // A browser set to refuse storage throws on the read itself. The cart then
+    // simply starts empty and lasts for this visit.
+    let stored: string | null = null;
+    try {
+      stored = localStorage.getItem('sleep6-cart');
+    } catch {
+      return;
+    }
     if (stored) {
       try {
         const saved: CartItem[] = JSON.parse(stored);
@@ -174,7 +181,11 @@ export function CartProvider({ children }: { children: ReactNode }) {
 
   // Persist to localStorage on changes
   useEffect(() => {
-    localStorage.setItem('sleep6-cart', JSON.stringify(state.items));
+    try {
+      localStorage.setItem('sleep6-cart', JSON.stringify(state.items));
+    } catch {
+      // Storage refused or full: the cart still works, it is just not remembered.
+    }
   }, [state.items]);
 
   // Actions

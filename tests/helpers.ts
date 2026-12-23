@@ -47,6 +47,23 @@ export const LOCAL = `http://localhost:${PORT}`;
  */
 export const LIVE = `http://www.mybusby.com:${PORT}`;
 
+/**
+ * The made-up admin name and password the test server runs with (set in
+ * playwright.config.ts). A spec that opens an admin screen starts with
+ * `test.use({ httpCredentials: ADMIN })`.
+ */
+export const ADMIN = {
+  username: process.env.ADMIN_USER ?? '',
+  password: process.env.ADMIN_PASSWORD ?? '',
+};
+
+/**
+ * Resolves once the page's own code is running (Next adds this element when it
+ * starts). Wait for it before pressing anything whose handler React attaches:
+ * a press that lands earlier is simply lost.
+ */
+export const hydrated = (page: Page) => page.locator('next-route-announcer').waitFor({ state: 'attached' });
+
 const LOOPBACK = new Set(['localhost', '127.0.0.1']);
 const LIVE_NAMES = new Set(['www.mybusby.com', 'mybusby.com']);
 

@@ -1255,9 +1255,10 @@ test.describe('the message a server event carries', () => {
 // ── The admin gate (proxy.ts), through real requests ────────────────────────
 
 test.describe('the admin gate', () => {
-  // The server Playwright starts gets the same settings as this test run. CI
-  // sets none, so the first test is the one that runs there. Start the run with
-  // ADMIN_USER and ADMIN_PASSWORD set to check the sign-in itself.
+  // The server Playwright starts gets the same settings as this test run:
+  // playwright.config.ts gives both a made-up admin name and password, so the
+  // sign-in tests run everywhere. Start the run with PW_NO_ADMIN=1 (and neither
+  // setting in the environment) for the first test, the server with no password.
   const user = process.env.ADMIN_USER;
   const password = process.env.ADMIN_PASSWORD;
   const configured = Boolean(user && password);

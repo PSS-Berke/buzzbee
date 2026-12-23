@@ -4,6 +4,16 @@ import { defineConfig } from '@playwright/test';
 // machine without them sharing (and so testing) each other's server.
 const PORT = Number(process.env.PW_PORT ?? 3000);
 
+// The admin pages sit behind a sign-in. The test server gets a name and password
+// made up for the tests (never the real ones), so admin screens can be opened and
+// checked like any other page. Both the server started below and every test read
+// them from here (tests/helpers.ts ADMIN). Start a run with PW_NO_ADMIN=1 to test
+// a server that has no admin password set up.
+if (!process.env.PW_NO_ADMIN) {
+  process.env.ADMIN_USER ||= 'test-admin';
+  process.env.ADMIN_PASSWORD ||= 'test-admin-password';
+}
+
 export default defineConfig({
   testDir: './tests',
   timeout: 60_000,

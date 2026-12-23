@@ -20,7 +20,9 @@ import type { Platform } from './send-once';
 // hands them the live one.
 //
 // Only the live site creates tables or saves rows. Previews may share its
-// database, and a preview must never change it.
+// database, and a preview must never change it. `mq` itself runs whatever it is
+// given, so everything that changes a row goes through `mqWrite`, `recordContext`
+// or the send log (lib/send-once.ts), which all stand down off the live site.
 
 // ── Rows ────────────────────────────────────────────────────────────────────
 
@@ -254,6 +256,18 @@ export async function mqSafe<T>(strings: TemplateStringsArray, ...values: unknow
     console.error(`${TAG} query failed`, describe(err));
     return null;
   }
+}
+
+/**
+ * The same as `mq`, for a query that CHANGES something (insert, update, delete).
+ * Off the live site it runs nothing and answers null, so a preview or a laptop
+ * that shares the live database can never write to it. Null therefore means
+ * "not saved, this is not the live site"; an admin screen says so in a word.
+ * Errors are passed on, as with `mq`.
+ */
+export async function mqWrite<T>(strings: TemplateStringsArray, ...values: unknown[]): Promise<T[] | null> {
+  if (!isLive()) return null;
+  return mq<T>(strings, ...values);
 }
 
 const GIVE_UP_MS = 4000;
