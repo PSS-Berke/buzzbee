@@ -3,7 +3,8 @@ import { parseCompareParam } from '@/lib/compare';
 
 /**
  * A comparison that began on Shop by Feel, carried to Compare in this page's
- * memory and nowhere else.
+ * memory and nowhere else. The booking form on /appointment reads it from here
+ * too, to tick the same beds; it never writes it.
  *
  * The beds Shop by Feel matches follow from what the visitor said about their
  * body ("Stomach Sleeper", "My back bothers me"), and some lists can only come

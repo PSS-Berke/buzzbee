@@ -324,8 +324,8 @@ export default function CompareClient() {
                 </p>
               </div>
               {/* "?try=" ticks these beds on the booking form. A list that came from
-                  Shop by Feel is not put in that address either: the visitor
-                  ticks the beds on the form themselves. */}
+                  Shop by Feel is not put in that address either: the booking
+                  form reads it from this page's memory and ticks the beds. */}
               <Link
                 href={
                   offAddress

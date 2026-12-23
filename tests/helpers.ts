@@ -213,10 +213,8 @@ const SEVERE = new Set(['critical', 'serious']);
  *
  * Use this for every scan of an admin screen, not a scan of your own. After a
  * button that runs on the server (a Server Action), Next fetches the page again
- * and draws it from the answer: whenever the press saved something or led to
- * another address, and today after every press, because proxy.ts renews the
- * staff cookie on the press itself and Next reads a cookie set there as
- * "something changed". The title is the last part of that answer to arrive.
+ * and draws it from the answer whenever the press saved something or led to
+ * another address. The title is the last part of that answer to arrive.
  * If the page is drawn before it does, the old <title> is already out and the
  * new one is held back for about a third of a second, and for that long the
  * page has no <title> at all. A scan that lands in the gap reports

@@ -117,16 +117,10 @@ export function parseReportParams(raw: RawParams | undefined): ReportParams {
     sort,
     // A name reads best A to Z, a number biggest first.
     dir: oneOf(r.dir, ['asc', 'desc'] as const, sort === 'name' ? 'asc' : 'desc'),
-    demo: (Array.isArray(r.demo) ? r.demo[0] : r.demo) === '1',
+    // Only whether the address asked: "1", given once, as lib/sample-mode.ts reads
+    // it. Whether the sample may be shown at all is decided there, by the page.
+    demo: (Array.isArray(r.demo) ? (r.demo.length === 1 ? r.demo[0] : undefined) : r.demo) === '1',
   };
-}
-
-/**
- * Whether the made-up sample may be shown, given Vercel's name for where the
- * code is running. Anywhere but the live site: there, only real numbers belong.
- */
-export function sampleAllowed(vercelEnv: string | undefined): boolean {
-  return vercelEnv !== 'production';
 }
 
 /** The address of the overview with these settings. Only fixed words go into it, and a default is left out. */

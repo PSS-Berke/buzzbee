@@ -1,5 +1,7 @@
 import { useId } from 'react';
 import {
+  WAIT_DESCRIBED_AS,
+  WAIT_TABLE_HEAD,
   WEEKDAY_NAMES,
   fmtCount,
   fmtDay,
@@ -295,8 +297,9 @@ export function TrendChart({ trend }: { trend: Trend }) {
 }
 
 // ── Days from first visit to booking ────────────────────────────────────────
-// Counted from the earliest ad, link or other site a booking arrived through
-// (`daysToBook` in lib/marketing-report-math.ts says why), and worded that way.
+// Counted from the first visit on record (`daysToBook` in
+// lib/marketing-report-math.ts says what that is), and worded that way: the
+// three wordings come from that file, so the screen and the sum cannot drift.
 
 const WAIT = { width: 360, labels: 118, right: 44, row: 32, bar: 16, top: 6 };
 
@@ -327,7 +330,7 @@ export function WaitBars({ chart }: { chart: WaitChart }) {
       >
         <title id={`${id}-title`}>{title}</title>
         <desc id={`${id}-desc`}>
-          {`Counted from the first ad or link on record, for ${plural(chart.counted, 'booking', 'bookings')}. Most common: ${most.label}, ${share(most.count)}.`}
+          {`${WAIT_DESCRIBED_AS}, for ${plural(chart.counted, 'booking', 'bookings')}. Most common: ${most.label}, ${share(most.count)}.`}
         </desc>
         <line x1={labels} x2={labels} y1={top} y2={height - top} stroke={BASELINE} strokeWidth={1} />
         {chart.buckets.map((b, i) => {
@@ -358,7 +361,7 @@ export function WaitBars({ chart }: { chart: WaitChart }) {
       </svg>
       <NumbersTable
         caption={title}
-        head={['First ad or link to booking', 'Bookings', 'Share']}
+        head={[WAIT_TABLE_HEAD, 'Bookings', 'Share']}
         rows={chart.buckets.map((b) => [b.label, b.count, share(b.count)])}
       />
     </figure>

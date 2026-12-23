@@ -35,7 +35,10 @@ const REFUND_DAYS = 30;
  *
  * Last comes the daily housekeeping for the marketing tables
  * (lib/marketing-jobs.ts), which rides on this run because the site has no
- * other nightly one. The answer's status says how the order work went and
+ * other nightly one: the clean-up, then one more try for showroom reports
+ * Google or Meta refused (under `marketing.refusedReports`; it normally takes
+ * under a second and gives up well inside this route's time limit), then the
+ * alert email. The answer's status says how the order work went and
  * nothing else: housekeeping reports under `marketing` and cannot fail the run.
  */
 export async function GET(req: NextRequest) {

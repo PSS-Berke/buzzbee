@@ -40,7 +40,6 @@ import {
   platformName,
   reportHref,
   reportPeriods,
-  sampleAllowed,
   showroomDay,
   showroomTime,
   sortRows,
@@ -407,6 +406,9 @@ test.describe('reading the page address', () => {
     });
     expect(odd).toEqual(DEFAULT_PARAMS);
     expect(parseReportParams({ range: ['90', '7'], by: ['state'], demo: ['1'] })).toMatchObject({ range: '90', by: 'state', demo: true });
+    // The sample is asked for with "1" given once, as every other admin screen reads it.
+    expect(parseReportParams({ demo: ['1', '1'] }).demo).toBe(false);
+    expect(parseReportParams({ demo: 'true' }).demo).toBe(false);
     expect(parseReportParams({ range: '' , credit: 'LAST', by: ' channel' })).toEqual(DEFAULT_PARAMS);
   });
 
@@ -419,13 +421,6 @@ test.describe('reading the page address', () => {
     const href = reportHref(full);
     expect(href).toBe('/admin/marketing?range=365&credit=linear&by=landing&sort=cost&dir=asc&demo=1');
     expect(parseReportParams(Object.fromEntries(new URL(href, LOCAL).searchParams))).toEqual(full);
-  });
-
-  test('the sample is never allowed on the live site', () => {
-    expect(sampleAllowed('production')).toBe(false);
-    expect(sampleAllowed('preview')).toBe(true);
-    expect(sampleAllowed('development')).toBe(true);
-    expect(sampleAllowed(undefined)).toBe(true);
   });
 });
 
@@ -2066,8 +2061,8 @@ test.describe('the overview screen', () => {
     await expect(page.getByRole('img', { name: /^Bookings and online orders per day/ }).locator('rect title')).toHaveCount(30);
     await expect(page.getByRole('heading', { level: 2, name: 'Bookings and online orders per day' })).toBeVisible();
     // The wait chart says what it counts from.
-    await expect(page.getByText(/^From the first ad or link on record · \d+ of \d+ bookings$/)).toBeVisible();
-    await expect(page.locator('figure table').nth(1).locator('thead th').first()).toHaveText('First ad or link to booking');
+    await expect(page.getByText(new RegExp(`^${WAIT_COUNTED_FROM} · \\d+ of \\d+ bookings$`))).toBeVisible();
+    await expect(page.locator('figure table').nth(1).locator('thead th').first()).toHaveText(WAIT_TABLE_HEAD);
 
     // The table: by channel, most bookings first, with the totals under it.
     await expect(page.getByRole('heading', { level: 2, name: 'By channel' })).toBeVisible();

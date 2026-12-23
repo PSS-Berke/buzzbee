@@ -6,6 +6,7 @@ import {
   CREDITS,
   DIMENSIONS,
   RANGES,
+  WAIT_COUNTED_FROM,
   fmtChange,
   fmtCount,
   fmtDay,
@@ -329,7 +330,7 @@ export default async function MarketingOverviewPage({
             <h2 className="text-xl font-serif text-navy mb-1">Days from first visit to booking</h2>
             {/* Says what "first visit" is counted from: `daysToBook` in lib/marketing-report-math.ts. */}
             <p className="text-sm text-gray-600 mb-3">
-              From the first ad or link on record
+              {WAIT_COUNTED_FROM}
               {wait ? ` · ${fmtCount(wait.counted)} of ${fmtCount(wait.outOf)} bookings` : ''}
             </p>
             <div className="bg-white rounded-xl border border-gray-200 p-4">

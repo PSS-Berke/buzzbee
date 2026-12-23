@@ -10,6 +10,12 @@ import { COOKIES, INTERNAL_MAX_AGE_SEC } from '@/lib/tracking-config';
 // orders are left out of what is reported to Google and Meta and are shown as
 // "entered by staff" in our own reports. The mark lasts a year and is renewed
 // on every admin visit.
+//
+// It is not renewed on the press of a button that runs on the server (a Server
+// Action). The page the button sits on has just renewed it, and Next reads a
+// cookie set on such a press as "something on the page changed": it then
+// fetches the whole page again after every press, also one that saved nothing,
+// and for a moment the page has no title.
 
 export function proxy(req: NextRequest) {
   const user = process.env.ADMIN_USER;
@@ -29,6 +35,7 @@ export function proxy(req: NextRequest) {
   }
 
   const res = NextResponse.next();
+  if (req.method === 'POST' && req.headers.has('next-action')) return res;
   res.cookies.set(COOKIES.internal, '1', {
     path: '/',
     maxAge: INTERNAL_MAX_AGE_SEC,

@@ -2428,4 +2428,30 @@ test.describe('the admin gate', () => {
       expect(overHttps.headers()['set-cookie'].toLowerCase(), path).toContain('secure');
     }
   });
+
+  test('the press of a button that runs on the server does not renew the mark, and is still behind the password', async ({ request }) => {
+    test.skip(!configured, 'needs ADMIN_USER and ADMIN_PASSWORD');
+    const authorization = basic(user!, password!);
+    const path = '/admin/no-such-page';
+    // How Next sends such a press: a POST that names the action in this header.
+    const press = { 'next-action': '0'.repeat(40) };
+
+    const pressed = await request.post(LOCAL + path, { headers: { authorization, ...press }, maxRedirects: 0 });
+    expect(pressed.status()).not.toBe(401);
+    expect(pressed.headers()['set-cookie'] ?? '').not.toContain('bb_internal');
+
+    // The header alone opens nothing: without the password the answer is the sign-in box.
+    for (const wrong of [undefined, basic(user!, `${password}x`)]) {
+      const headers: Record<string, string> = wrong ? { authorization: wrong, ...press } : press;
+      const refused = await request.post(LOCAL + path, { headers, maxRedirects: 0 });
+      expect(refused.status()).toBe(401);
+      expect(refused.headers()['set-cookie']).toBeUndefined();
+    }
+
+    // Anything else still renews it: an ordinary post, and a page load that merely carries the header.
+    const plainPost = await request.post(LOCAL + path, { headers: { authorization }, maxRedirects: 0 });
+    expect(plainPost.headers()['set-cookie']).toContain('bb_internal=1');
+    const load = await request.get(LOCAL + path, { headers: { authorization, ...press }, maxRedirects: 0 });
+    expect(load.headers()['set-cookie']).toContain('bb_internal=1');
+  });
 });
