@@ -175,6 +175,12 @@ export function forgetAdIdentifiers(): void {
     /* storage unreadable: the cookies below are still worth clearing */
   }
   try {
+    // The Google tag keeps a second copy of its ad click ids here, beside its cookies.
+    window.localStorage.removeItem('_gcl_ls');
+  } catch {
+    /* storage refused: nothing was kept there either */
+  }
+  try {
     const names = new Set<string>();
     for (const part of document.cookie.split(';')) {
       const eq = part.indexOf('=');

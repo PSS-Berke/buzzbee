@@ -922,9 +922,22 @@ test.describe('the pieces, by themselves', () => {
     function forget(hostname: string, readCookies: () => string, blocked: { cookieWrites?: boolean; storage?: boolean } = {}) {
       const ended: string[] = [];
       const malformed: string[] = [];
-      const kept = new Map<string, string>([['bb_last_touch', JSON.stringify({ utm_source: 'google', gclid: 'Click1', landing: '/' })]]);
+      const kept = new Map<string, string>([
+        ['bb_last_touch', JSON.stringify({ utm_source: 'google', gclid: 'Click1', landing: '/' })],
+        ['_gcl_ls', '{"schema":"gcl","version":1,"gcl_ctr":{"value":{"value":"Click1"}}}'],
+        ['theme', 'dark'],
+      ]);
+      const storage = () =>
+        blocked.storage
+          ? refuse()
+          : { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) };
       const fakes: Record<string, () => unknown> = {
-        window: () => ({ location: { hostname } }),
+        window: () => ({
+          location: { hostname },
+          get localStorage() {
+            return storage();
+          },
+        }),
         document: () => ({
           get cookie() {
             return readCookies();
@@ -938,10 +951,7 @@ test.describe('the pieces, by themselves', () => {
             (ends ? ended : malformed).push(`${pair.split('=')[0]} ${domain}`.trim());
           },
         }),
-        localStorage: () =>
-          blocked.storage
-            ? refuse()
-            : { getItem: (k: string) => kept.get(k) ?? null, setItem: (k: string, v: string) => void kept.set(k, v), removeItem: (k: string) => void kept.delete(k) },
+        localStorage: storage,
       };
       // The stand-ins are in place only while it runs, so nothing else in this test process sees a "browser".
       const real = Object.keys(fakes).map((name) => [name, Object.getOwnPropertyDescriptor(globalThis, name)] as const);
@@ -957,7 +967,7 @@ test.describe('the pieces, by themselves', () => {
           else Reflect.deleteProperty(globalThis, name);
         }
       }
-      return { threw, ended: ended.sort(), malformed, touch: JSON.parse(kept.get('bb_last_touch')!) as Record<string, string> };
+      return { threw, ended: ended.sort(), malformed, touch: JSON.parse(kept.get('bb_last_touch')!) as Record<string, string>, stored: [...kept.keys()].sort() };
     }
     /** Each ad cookie, once with no domain (set for this exact address) and once for each domain given. */
     const each = (domains: string[]) => AD.flatMap((name) => [name, ...domains.map((d) => `${name} ${d}`)]).sort();
@@ -969,6 +979,8 @@ test.describe('the pieces, by themselves', () => {
     expect(www.ended).toEqual(each(['www.mybusby.com', '.www.mybusby.com', 'mybusby.com', '.mybusby.com']));
     // The click id this browser remembered goes with them. Which ad it was stays.
     expect(www.touch).toEqual({ utm_source: 'google', landing: '/' });
+    // So does the copy of its click ids the Google tag keeps outside its cookies. Nothing else stored is touched.
+    expect(www.stored).toEqual(['bb_last_touch', 'theme']);
 
     expect(forget('mybusby.com', () => jar).ended).toEqual(each(['mybusby.com', '.mybusby.com']));
     // Never a name as wide as ".com".
@@ -994,6 +1006,7 @@ test.describe('the pieces, by themselves', () => {
     const noStorage = forget('www.mybusby.com', () => jar, { storage: true });
     expect(noStorage.threw).toBe(false);
     expect(noStorage.ended).toEqual(www.ended);
+    expect(noStorage.stored).toEqual(['_gcl_ls', 'bb_last_touch', 'theme']);
 
     // On the server there is no browser to clean, and it does nothing.
     expect(() => forgetAdIdentifiers()).not.toThrow();
