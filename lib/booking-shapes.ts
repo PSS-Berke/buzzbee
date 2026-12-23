@@ -151,6 +151,22 @@ export function matchForOffer(match: UserMatch | undefined, offer: string | unde
 /** Our own Google Ads account, then the label of one conversion: "AW-18309122302/AbC-dEf_123". */
 const ADS_SEND_TO_RE = /^AW-\d{6,20}\/[A-Za-z0-9_-]{4,60}$/;
 
+/**
+ * A Google Ads conversion setting as it can be used, or undefined when it
+ * cannot: not set, not shaped like a conversion, or naming an account that is
+ * not ours. The Google tag on the page only knows our account, so a conversion
+ * sent anywhere else would arrive nowhere.
+ *
+ * One check for the booking setting and the purchase setting alike, and the
+ * tracking health screen asks it too (lib/health-shapes.ts), so the screen
+ * cannot say "On" for a value the site will not use.
+ */
+export function adsSendTo(setting: unknown): string | undefined {
+  if (typeof setting !== 'string') return undefined;
+  const to = setting.trim();
+  return ADS_SEND_TO_RE.test(to) && to.startsWith(`${GOOGLE_ADS_ID}/`) ? to : undefined;
+}
+
 export interface AdsConversion {
   /** Hashed email and phone in Google's format, for `gtag('set', 'user_data', ...)`. Absent when there is neither. */
   userData?: Record<string, string>;
@@ -169,8 +185,8 @@ export function adsConversion(
   value: number | undefined,
   match: UserMatch | undefined
 ): AdsConversion | undefined {
-  const to = sendTo?.trim();
-  if (!to || !ADS_SEND_TO_RE.test(to) || !to.startsWith(`${GOOGLE_ADS_ID}/`)) return undefined;
+  const to = adsSendTo(sendTo);
+  if (!to) return undefined;
   // A missing detail is left out. Google reads an empty one as a detail that matches nobody.
   const userData: Record<string, string> = {};
   if (match?.gem && HASH_RE.test(match.gem)) userData.sha256_email_address = match.gem;

@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { readFileSync } from 'node:fs';
+import { readFileSync, readdirSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
@@ -21,25 +21,39 @@ import {
   renderUserSleepGuideEmail,
   renderUserStartingSoonEmail,
 } from '../lib/email-templates';
+import { adsConversion, adsSendTo, leadParams, parseBookingValue } from '../lib/booking-shapes';
 import { eraseTracking, findPerson } from '../lib/erase-person-queries.mjs';
+import { gaPurchaseParams, gaRefundParams, type TrackedOrder } from '../lib/event-shapes';
+import * as siteEvents from '../lib/events';
 import { ordersMarkedDoNotReport } from '../lib/order-queries';
 import { refundRef } from '../lib/order-shapes';
 import {
   BOOKING_SEND_EVENTS,
+  UNTAGGED_LINK_ENDING,
+  failureReasons,
   identifierCoverage,
   lastOkByPlatform,
   recentBookingsWithoutSend,
+  recentProblems,
   sendStats,
+  skipReasons,
   type SendStat,
 } from '../lib/health-queries';
 import {
   ALERT,
+  GA_CUSTOM_DIMENSIONS,
+  GOOGLE_FINAL_URL_SUFFIX,
   HEALTH_SAMPLE,
-  OWNER_CHECKLIST,
+  META_URL_PARAMETERS,
+  SEND_ENDS,
   SWITCHES,
+  UNTAGGED_LABEL,
   coverageRows,
   findingLine,
+  ownerChecklist,
   percent,
+  reasonName,
+  reasonText,
   sendTable,
   switchStates,
   trackingAlert,
@@ -47,6 +61,7 @@ import {
 } from '../lib/health-shapes';
 import type { TrackingContextInput } from '../lib/marketing-db';
 import {
+  NO_ANSWER,
   claimSend,
   finishSend,
   insertContext,
@@ -54,11 +69,17 @@ import {
   scrubNotesClickIds,
   type SendRef,
 } from '../lib/marketing-queries';
+import { DEFAULT_CONVERSION_NAME, conversionName } from '../lib/offline-conversions';
 import { sampleMode } from '../lib/sample-mode';
+import { SKIP_DETAILS } from '../lib/send-shapes';
+import { gaEventBody } from '../lib/server-event-shapes';
+import * as shopEvents from '../lib/track';
+import { subscribe, type SentEvent } from '../lib/tracker';
 import {
   CLICK_ID_KEYS,
   COOKIES,
   GA_MEASUREMENT_ID,
+  GOOGLE_ADS_ID,
   INTERNAL_MAX_AGE_SEC,
   MAX_PATH_TOUCHES,
   OPT_OUT_MAX_AGE_SEC,
@@ -500,13 +521,26 @@ function contextRow(over: Partial<TrackingContextInput>): TrackingContextInput {
   };
 }
 
-/** One line in the log of sends, ended the given way, last touched `ago` before now. */
-async function logged(key: SendRef, state: 'ok' | 'failed' | 'unknown' | 'skipped' | 'pending', ago: string = '1 hour'): Promise<void> {
+/**
+ * One line in the log of sends, ended the given way, last touched `ago` before
+ * now. `why` is the one word the log keeps as the reason; a skip is a robot's
+ * unless told otherwise, and a send that went wrong has none unless given one.
+ */
+async function logged(
+  key: SendRef,
+  state: 'ok' | 'failed' | 'unknown' | 'skipped' | 'pending',
+  ago: string = '1 hour',
+  why?: string
+): Promise<void> {
   if (state === 'skipped') {
-    expect(await insertSkip(db.q, key, 'bot')).toBe(true);
+    expect(await insertSkip(db.q, key, why ?? 'bot')).toBe(true);
   } else {
     expect(await claimSend(db.q, key)).toBe(1);
-    if (state !== 'pending') expect(await finishSend(db.q, key, { state, status: state === 'ok' ? 204 : 500 })).toBe(true);
+    if (state !== 'pending') {
+      // A send with no answer has no status either: nothing came back.
+      const status = state === 'ok' ? 204 : state === 'unknown' ? undefined : 500;
+      expect(await finishSend(db.q, key, { state, status, ...(why ? { detail: why } : {}) })).toBe(true);
+    }
   }
   await db.q`
     update tracking_sends set last_at = now() - ${ago}::interval
@@ -519,8 +553,11 @@ test.describe('tracking health: the queries', () => {
     await clear();
     expect(await sendStats(db.q, 30)).toEqual([]);
     expect(await lastOkByPlatform(db.q)).toEqual([]);
+    expect(await recentProblems(db.q, 30)).toEqual([]);
+    expect(await skipReasons(db.q, 30)).toEqual([]);
+    expect(await failureReasons(db.q, 24)).toEqual([]);
     expect(await identifierCoverage(db.q, 30)).toEqual({
-      bookings: 0, saved: 0, optedOut: 0, internal: 0, matchable: 0, gaClientId: 0, fbp: 0, fbc: 0, clickId: 0,
+      bookings: 0, saved: 0, optedOut: 0, internal: 0, matchable: 0, gaClientId: 0, fbp: 0, fbc: 0, clickId: 0, untagged: 0,
     });
     expect(await recentBookingsWithoutSend(db.q, 48, ['ga4', 'meta'])).toEqual([
       { platform: 'ga4', bookings: 0, missing: 0 },
@@ -573,7 +610,7 @@ test.describe('tracking health: the queries', () => {
     expect((await sendStats(db.q, 100_000)).find((r) => r.event === 'generate_lead' && r.state === 'ok')?.n).toBe(3);
   });
 
-  test('the last delivered send is found per platform', async () => {
+  test('the last accepted send is found per platform', async () => {
     await clear();
     expect(await lastOkByPlatform(db.q)).toEqual([]);
     await logged({ platform: 'ga4', event: 'generate_lead', ref: 'old' }, 'ok', '9 days');
@@ -588,6 +625,172 @@ test.describe('tracking health: the queries', () => {
     const hoursAgo = (Date.now() - last[0].at.getTime()) / 3_600_000;
     expect(hoursAgo).toBeGreaterThan(2.9);
     expect(hoursAgo).toBeLessThan(3.1);
+  });
+
+  test('the sends that went wrong are listed with their reason, newest first, and never with the booking they belong to', async () => {
+    await clear();
+    const schedule = (ref: string): SendRef => ({ platform: 'meta', event: 'Schedule', ref });
+    const lead = (ref: string): SendRef => ({ platform: 'ga4', event: 'generate_lead', ref });
+    // The ref is what names a booking. None of these may come back out.
+    const BOOKING = 'booking-0b0c7d0e-1111-4222-8333-000000000001';
+    await logged(schedule(BOOKING), 'failed', '2 hours', 'OAuthException_190');
+    await logged(lead(BOOKING), 'unknown', '3 hours', 'timeout');
+    await logged({ platform: 'ga4', event: 'purchase', ref: 'BB-261222-AAAAAA' }, 'failed', '2 days', 'rejected');
+    // Refused, and the log kept no word for why.
+    await logged(schedule('no-reason'), 'failed', '4 days');
+    // Left "pending" by a server that died: listed under the word the log itself uses for it.
+    await logged(schedule('died'), 'pending', '25 minutes');
+    // Not problems: accepted, skipped on purpose, being sent right now, and one from before the window.
+    await logged(lead('fine'), 'ok', '1 hour');
+    await logged(lead('robot'), 'skipped', '1 hour');
+    await logged(schedule('in-flight'), 'pending', '2 minutes');
+    await logged(schedule('long-ago'), 'failed', '40 days', 'network');
+
+    const listed = await recentProblems(db.q, 30);
+    expect(listed.map((p) => [p.platform, p.event, p.state, p.status, p.reason])).toEqual([
+      ['meta', 'Schedule', 'unknown', null, 'no_answer'],
+      ['meta', 'Schedule', 'failed', 500, 'OAuthException_190'],
+      ['ga4', 'generate_lead', 'unknown', null, 'timeout'],
+      ['ga4', 'purchase', 'failed', 500, 'rejected'],
+      ['meta', 'Schedule', 'failed', 500, null],
+    ]);
+    for (const p of listed) {
+      expect(p.at).toBeInstanceOf(Date);
+      // When, where to, what, how it ended and why. Nothing that names a booking or an order.
+      expect(Object.keys(p).sort()).toEqual(['at', 'event', 'platform', 'reason', 'state', 'status']);
+    }
+    expect(JSON.stringify(listed)).not.toContain(BOOKING);
+    expect(JSON.stringify(listed)).not.toContain('BB-261222');
+    // A wider look takes in the old one; a shorter one drops the rest.
+    expect((await recentProblems(db.q, 60)).map((p) => p.reason)).toContain('network');
+    expect((await recentProblems(db.q, 1)).map((p) => p.reason)).toEqual(['no_answer', 'OAuthException_190', 'timeout']);
+
+    // Ten at most, the newest ten, however many went wrong.
+    for (let i = 0; i < 12; i++) await logged(schedule(`burst-${i}`), 'failed', `${30 + i} minutes`, 'network');
+    const ten = await recentProblems(db.q, 30);
+    expect(ten).toHaveLength(10);
+    expect(ten.map((p) => p.reason)).toEqual(['no_answer', ...Array.from({ length: 9 }, () => 'network')]);
+    expect(await recentProblems(db.q, 30, 3)).toHaveLength(3);
+    // A limit that makes no sense is one line, not an error and not the whole log.
+    expect(await recentProblems(db.q, 30, 0)).toHaveLength(1);
+    expect(await recentProblems(db.q, 30, Number.NaN)).toHaveLength(1);
+  });
+
+  test('skipped sends are counted by the reason they were skipped for', async () => {
+    await clear();
+    const lead = (ref: string): SendRef => ({ platform: 'ga4', event: 'generate_lead', ref });
+    const schedule = (ref: string): SendRef => ({ platform: 'meta', event: 'Schedule', ref });
+    // One opted-out booking is two lines in the log: one per platform.
+    await logged(lead('b1'), 'skipped', '1 day', 'opted_out');
+    await logged(schedule('b1'), 'skipped', '1 day', 'opted_out');
+    await logged(lead('b2'), 'skipped', '8 days', 'opted_out');
+    await logged(lead('b3'), 'skipped', '2 days', 'internal');
+    await logged(schedule('b3'), 'skipped', '2 days', 'internal');
+    await logged(lead('b4'), 'skipped', '3 days');
+    // Not skips, and a skip from before the window.
+    await logged(schedule('b5'), 'failed', '1 day', 'network');
+    await logged(schedule('b6'), 'ok', '1 day');
+    await logged(lead('b7'), 'skipped', '45 days', 'opted_out');
+    // A skip saved with no reason at all.
+    expect(await insertSkip(db.q, schedule('b8'), null)).toBe(true);
+
+    const month = await skipReasons(db.q, 30);
+    // Most common first, and the one with no reason last among equals.
+    expect(month).toEqual([
+      { reason: 'opted_out', n: 3 },
+      { reason: 'internal', n: 2 },
+      { reason: 'bot', n: 1 },
+      { reason: null, n: 1 },
+    ]);
+    for (const row of month) expect(typeof row.n).toBe('number');
+    // They add up to the "Skipped" column of the table over the same days.
+    const skippedInTable = (await sendStats(db.q, 30)).filter((r) => r.state === 'skipped').reduce((sum, r) => sum + r.n, 0);
+    expect(month.reduce((sum, r) => sum + r.n, 0)).toBe(skippedInTable);
+    expect(await skipReasons(db.q, 7)).toEqual([
+      { reason: 'internal', n: 2 },
+      { reason: 'opted_out', n: 2 },
+      { reason: 'bot', n: 1 },
+      { reason: null, n: 1 },
+    ]);
+    expect((await skipReasons(db.q, 60))[0]).toEqual({ reason: 'opted_out', n: 4 });
+  });
+
+  test('the reasons behind a day of failures are counted per platform, the most common first', async () => {
+    await clear();
+    const schedule = (ref: string): SendRef => ({ platform: 'meta', event: 'Schedule', ref });
+    const bought = (ref: string): SendRef => ({ platform: 'meta', event: 'Purchase', ref });
+    const lead = (ref: string): SendRef => ({ platform: 'ga4', event: 'generate_lead', ref });
+    await logged(schedule('m1'), 'failed', '1 hour', 'OAuthException_190');
+    await logged(schedule('m2'), 'failed', '2 hours', 'OAuthException_190');
+    // Counted across events: the token is as expired for an order as for a booking.
+    await logged(bought('m3'), 'failed', '3 hours', 'OAuthException_190');
+    await logged(schedule('m4'), 'unknown', '4 hours', 'timeout');
+    await logged(schedule('m5'), 'pending', '30 minutes');
+    await logged(lead('g1'), 'failed', '5 hours', 'rejected');
+    await logged(lead('g2'), 'failed', '6 hours');
+    // Outside the day, accepted, skipped, or still on its way: none of them a failure of today.
+    await logged(schedule('m6'), 'failed', '30 hours', 'network');
+    await logged(schedule('m7'), 'ok', '1 hour');
+    await logged(schedule('m8'), 'skipped', '1 hour', 'opted_out');
+    await logged(schedule('m9'), 'pending', '2 minutes');
+
+    const day = await failureReasons(db.q, 24);
+    expect(day).toEqual([
+      { platform: 'ga4', reason: 'rejected', n: 1 },
+      { platform: 'ga4', reason: null, n: 1 },
+      { platform: 'meta', reason: 'OAuthException_190', n: 3 },
+      { platform: 'meta', reason: 'no_answer', n: 1 },
+      { platform: 'meta', reason: 'timeout', n: 1 },
+    ]);
+    for (const row of day) expect(typeof row.n).toBe('number');
+    // The same sends the alert counts (`sendStats` over the same day), so the reason is theirs.
+    const counted = (await sendStats(db.q, 1)).filter((r) => r.state === 'failed' || r.state === 'unknown').reduce((sum, r) => sum + r.n, 0);
+    expect(day.reduce((sum, r) => sum + r.n, 0)).toBe(counted);
+    expect((await failureReasons(db.q, 48)).find((r) => r.reason === 'network')).toEqual({ platform: 'meta', reason: 'network', n: 1 });
+    // Straight into the alert: Meta's line names the expired token.
+    const findings = trackingAlert({
+      configured: ['ga4', 'meta'],
+      recent: await sendStats(db.q, 1),
+      bookings: [],
+      reasons: day,
+    });
+    expect(findings).toEqual([{ kind: 'failures', platform: 'meta', failed: 3, noAnswer: 2, reason: 'OAuthException_190' }]);
+  });
+
+  test('bookings that came by a Facebook or Instagram link with no tags are counted', async () => {
+    await clear();
+    // The exact words lib/channels.ts ends such a name with. The count hangs on them.
+    expect(UNTAGGED_LINK_ENDING).toBe('(untagged link)');
+    const made = async (email: string, ago: string, channel: string | null, over: Partial<TrackingContextInput> = {}) => {
+      const ref = await booking(email, ago);
+      await insertContext(db.q, contextRow({ ref, channel, channel_group: 'Organic Social', ...over }));
+      return ref;
+    };
+    await made('a@example.com', '1 day', 'Instagram (untagged link)');
+    await made('b@example.com', '2 days', 'Facebook (untagged link)');
+    await made('c@example.com', '3 days', 'Facebook or Instagram (untagged link)');
+    // Counted whoever made the booking: the question is how often an ad could not be told from a post.
+    await made('d@example.com', '4 days', 'Instagram (untagged link)', { opted_out: true });
+    // Tagged, so each of these has a name that says what it was.
+    await made('e@example.com', '5 days', 'Instagram ad', { channel_group: 'Paid Social' });
+    await made('f@example.com', '6 days', 'Facebook (not an ad)');
+    // The words somewhere else in a name, or in another case, are another name.
+    await made('g@example.com', '7 days', '(untagged link) Instagram');
+    await made('h@example.com', '8 days', 'Instagram (Untagged Link)');
+    await made('i@example.com', '9 days', null);
+    // No saved origin, so no name at all.
+    await booking('j@example.com', '10 days');
+    // Before the window.
+    await made('k@example.com', '40 days', 'Instagram (untagged link)');
+    // A signup with the same number as a booking is another thing altogether.
+    await insertContext(db.q, contextRow({ kind: 'signup', ref: '999', channel: 'Instagram (untagged link)' }));
+
+    const month = await identifierCoverage(db.q, 30);
+    expect(month.bookings).toBe(10);
+    expect(month.untagged).toBe(4);
+    expect(typeof month.untagged).toBe('number');
+    expect((await identifierCoverage(db.q, 60)).untagged).toBe(5);
+    expect((await identifierCoverage(db.q, 2)).untagged).toBe(1);
   });
 
   test('bookings are counted by what they carry that a platform can match', async () => {
@@ -612,13 +815,14 @@ test.describe('tracking health: the queries', () => {
 
     const coverage = await identifierCoverage(db.q, 30);
     expect(coverage).toEqual({
-      bookings: 6, saved: 5, optedOut: 1, internal: 1, matchable: 3, gaClientId: 1, fbp: 1, fbc: 1, clickId: 2,
+      bookings: 6, saved: 5, optedOut: 1, internal: 1, matchable: 3, gaClientId: 1, fbp: 1, fbc: 1, clickId: 2, untagged: 0,
     });
     expect(coverageRows(coverage).map((r) => [r.name, r.count, r.of, r.percent])).toEqual([
       ['Google Analytics browser id', 1, 3, 33],
       ['Meta browser id', 1, 3, 33],
-      ['Meta ad click', 1, 3, 33],
-      ['Ad click id, any platform', 2, 3, 67],
+      // Meta puts its id on posts as well as ads, so neither name says "ad".
+      ['Meta click id', 1, 3, 33],
+      ['Click id, any platform', 2, 3, 67],
     ]);
     // A wider window takes in the older booking.
     expect((await identifierCoverage(db.q, 60)).bookings).toBe(7);
@@ -792,10 +996,113 @@ test.describe('tracking health: the alert', () => {
     // Whatever ends up in the link is written as text, never as markup.
     expect(trackingAlertEmail([{ kind: 'unsent', platform: 'meta', missing: 1, bookings: 1 }], 'https://x.test/"><script>').html).not.toContain('<script>');
   });
+
+  test('a platform that failed is named with the reason the log kept most often', () => {
+    const recent = [stat('meta', 'failed', 4), stat('ga4', 'unknown', 3, 'generate_lead')];
+    const found = trackingAlert({
+      configured: ['ga4', 'meta'],
+      recent,
+      bookings: [],
+      reasons: [
+        { platform: 'meta', reason: 'network', n: 1 },
+        { platform: 'meta', reason: 'OAuthException_190', n: 3 },
+        // No word kept: never the "reason", however many there are.
+        { platform: 'meta', reason: null, n: 9 },
+        { platform: 'ga4', reason: 'timeout', n: 2 },
+        { platform: 'ga4', reason: 'no_answer', n: 2 },
+      ],
+    });
+    expect(found).toEqual([
+      // A tie goes to the first by the alphabet, so two runs say the same.
+      { kind: 'failures', platform: 'ga4', failed: 0, noAnswer: 3, reason: 'no_answer' },
+      { kind: 'failures', platform: 'meta', failed: 4, noAnswer: 0, reason: 'OAuthException_190' },
+    ]);
+    // In plain words where we have them, with the stored word beside it for looking up.
+    expect(found.map(findingLine)).toEqual([
+      'Google Analytics: 3 sends got no answer in the last 24 hours. Most often: Server stopped before the answer came (no_answer).',
+      'Meta: 4 sends failed in the last 24 hours. Most often: Meta token expired or wrong (OAuthException_190).',
+    ]);
+    const email = trackingAlertEmail(found, 'https://www.mybusby.com/admin/marketing/health');
+    expect(email.text).toContain('Most often: Meta token expired or wrong (OAuthException_190).');
+    expect(email.html).toContain('Most often: Meta token expired or wrong (OAuthException_190).');
+
+    // A word with no plain name is given as it is.
+    expect(findingLine({ kind: 'failures', platform: 'meta', failed: 3, noAnswer: 0, reason: 'FacebookApiException_2' })).toBe(
+      'Meta: 3 sends failed in the last 24 hours. Most often: FacebookApiException_2.'
+    );
+    // Another platform's reasons are not this one's, and with none the line is as it was.
+    expect(trackingAlert({ configured: ['meta'], recent, bookings: [], reasons: [{ platform: 'ga4', reason: 'timeout', n: 5 }] })).toEqual([
+      { kind: 'failures', platform: 'meta', failed: 4, noAnswer: 0 },
+    ]);
+    expect(trackingAlert({ configured: ['meta'], recent, bookings: [] })).toEqual([{ kind: 'failures', platform: 'meta', failed: 4, noAnswer: 0 }]);
+    // Fewer than three failures is no finding, whatever the reasons say.
+    expect(
+      trackingAlert({ configured: ['meta'], recent: [stat('meta', 'failed', 2)], bookings: [], reasons: [{ platform: 'meta', reason: 'network', n: 2 }] })
+    ).toEqual([]);
+    // On the live site the reasons are read over the same hours as the counts and
+    // handed over with them. lib/health-alert.ts is server code and cannot be
+    // loaded here, so that is checked where it is written.
+    const nightly = readFileSync(path.join(__dirname, '..', 'lib/health-alert.ts'), 'utf8');
+    expect(nightly).toContain('failureReasons(ALERT.failureHours)');
+    expect(nightly).toContain('reasons: reasons ?? []');
+    // Whatever word the log holds is written as text, never as markup.
+    const odd = trackingAlertEmail([{ kind: 'failures', platform: 'meta', failed: 3, noAnswer: 0, reason: '<script>x</script>' }], 'https://x.test/');
+    expect(odd.html).not.toContain('<script>');
+  });
+
+  test('each reason the log keeps has a plain name, and a word without one is shown as it is', () => {
+    expect(reasonName('opted_out')).toBe('Visitor opted out');
+    expect(reasonName('internal')).toBe('Staff browser');
+    expect(reasonName('bot')).toBe('Robot');
+    expect(reasonName('timeout')).toBe('No answer in time');
+    expect(reasonName('rejected')).toBe('Refused by the platform');
+    // Meta's own numbers for the cases an owner can act on, with or without the extra number Meta adds.
+    expect(reasonName('OAuthException_190')).toBe('Meta token expired or wrong');
+    expect(reasonName('OAuthException_190_463')).toBe('Meta token expired or wrong');
+    expect(reasonName('OAuthException_1900')).toBeUndefined();
+    expect(reasonName('FacebookApiException_2')).toBeUndefined();
+    for (const none of [null, undefined, '']) expect(reasonName(none)).toBeUndefined();
+    // A word that happens to be the name of something every object has is still just a word.
+    for (const word of ['constructor', 'toString', '__proto__']) expect(reasonName(word), word).toBeUndefined();
+    expect(reasonText('opted_out')).toBe('Visitor opted out (opted_out)');
+    expect(reasonText('FacebookApiException_2')).toBe('FacebookApiException_2');
+    expect(reasonText(null)).toBe('');
+    // Every word the site itself writes into the log, read from the code that
+    // writes it: what each sender gives as the reason when a send does not go through...
+    const written = new Set<string>();
+    for (const file of ['lib/ga-server.ts', 'lib/meta-server.ts', 'lib/send-steps.ts']) {
+      const found = [...readFileSync(path.join(__dirname, '..', file), 'utf8').matchAll(/detail: '([a-z_]+)'/g)].map((m) => m[1]);
+      expect(found.length, file).toBeGreaterThan(0);
+      for (const word of found) written.add(word);
+    }
+    // This one is given back when the log itself cannot be reached, so it is never in it.
+    expect(written.delete('ledger_unavailable')).toBe(true);
+    // ...and the reasons for not sending at all.
+    for (const file of ['lib/booking-report.ts', 'lib/lead-shapes.ts', 'lib/order-shapes.ts', 'lib/outcome-shapes.ts']) {
+      const code = readFileSync(path.join(__dirname, '..', file), 'utf8');
+      const unions = [
+        ...code.matchAll(/function skipReason\([^)]*\): ([^{]+)\{/g),
+        ...code.matchAll(/type PurchaseSkip = ([^;]+);/g),
+        ...code.matchAll(/action: 'skip'; reason: ([^}]+)\}/g),
+        ...code.matchAll(/const refuse = \(reason: ([^)]+)\)/g),
+        ...code.matchAll(/skips\.push\(\{ \.\.\.w, reason: ([^}]+)\}/g),
+      ].map((m) => m[1]);
+      expect(unions.length, file).toBeGreaterThan(0);
+      for (const union of unions) for (const word of union.matchAll(/'([a-z_]+)'/g)) written.add(word[1]);
+    }
+    for (const word of [...SKIP_DETAILS, NO_ANSWER, 'other']) written.add(word);
+    // The reading found what is known to be there, so it is not passing by seeing nothing.
+    for (const word of ['opted_out', 'cross_site', 'test_order', 'no_context', 'no_client_id', 'timeout', 'no_source_url']) {
+      expect([...written], word).toContain(word);
+    }
+    for (const word of written) expect(reasonName(word), word).toBeTruthy();
+    // Every reason in the sample has something to show.
+    for (const row of [...(HEALTH_SAMPLE.problems ?? []), ...(HEALTH_SAMPLE.skips ?? [])]) expect(reasonText(row.reason)).not.toBe('');
+  });
 });
 
 test.describe('tracking health: the page’s own sums', () => {
-  test('a setting shows as on or off, and its value never leaves the server', () => {
+  test('a setting shows as on, off or "check", and its value never leaves the server', () => {
     const secret = 'EAABsbCS1iHgBAK-super-secret-token';
     const states = switchStates({
       GA_MP_API_SECRET: secret,
@@ -817,30 +1124,143 @@ test.describe('tracking health: the page’s own sums', () => {
       'STRIPE_WEBHOOK_SECRET',
       'CRON_SECRET',
     ]);
-    expect(Object.fromEntries(states.map((s) => [s.name, s.on]))).toEqual({
-      GA_MP_API_SECRET: true,
+    expect(Object.fromEntries(states.map((s) => [s.name, s.state]))).toEqual({
+      GA_MP_API_SECRET: 'on',
       // Spaces are not a token.
-      META_CAPI_TOKEN: false,
-      NEXT_PUBLIC_GOOGLE_ADS_BOOKING_SEND_TO: false,
-      GOOGLE_ADS_PURCHASE_SEND_TO: false,
-      NEXT_PUBLIC_BOOKING_VALUE_USD: true,
-      'TRACK_SIGNUP_LEADS=on': true,
+      META_CAPI_TOKEN: 'off',
+      NEXT_PUBLIC_GOOGLE_ADS_BOOKING_SEND_TO: 'off',
+      GOOGLE_ADS_PURCHASE_SEND_TO: 'off',
+      NEXT_PUBLIC_BOOKING_VALUE_USD: 'on',
+      // Switched on, and Meta's token is not set: nothing can be sent.
+      'TRACK_SIGNUP_LEADS=on': 'check',
       // Only the word "on" switches these two on.
-      'TRACK_STORE_SALES=on': false,
-      GOOGLE_ADS_SALE_CONVERSION_NAME: false,
-      STRIPE_WEBHOOK_SECRET: false,
-      CRON_SECRET: true,
+      'TRACK_STORE_SALES=on': 'off',
+      GOOGLE_ADS_SALE_CONVERSION_NAME: 'off',
+      STRIPE_WEBHOOK_SECRET: 'off',
+      CRON_SECRET: 'on',
     });
     expect(JSON.stringify(states)).not.toContain(secret);
     expect(JSON.stringify(states)).not.toContain('150');
-    for (const s of states) expect(Object.keys(s).sort()).toEqual(['label', 'name', 'on']);
-
-    // A booking value that is not an amount above zero adds nothing, so it is off.
-    for (const value of ['0', '-5', 'abc', '']) {
-      expect(switchStates({ NEXT_PUBLIC_BOOKING_VALUE_USD: value })[4].on, value).toBe(false);
+    // A state, and for "check" a few fixed words. Nothing else.
+    for (const s of states) {
+      expect(Object.keys(s).sort()).toEqual(s.state === 'check' ? ['label', 'name', 'note', 'state'] : ['label', 'name', 'state']);
     }
-    expect(switchStates({}).every((s) => !s.on)).toBe(true);
+    expect(switchStates({}).every((s) => s.state === 'off')).toBe(true);
     expect(SWITCHES).toHaveLength(10);
+  });
+
+  test('"On" means the site will use the setting, not that it holds something', () => {
+    const one = (name: string, env: Record<string, string>) => {
+      const found = switchStates(env).find((s) => s.name === name);
+      expect(found, name).toBeDefined();
+      return found!;
+    };
+    const OURS = `${GOOGLE_ADS_ID}/AbC-dEf_123`;
+
+    // A Google Ads setting: the booking one and the purchase one are judged alike,
+    // by the check the pages themselves ask before they send.
+    for (const name of ['NEXT_PUBLIC_GOOGLE_ADS_BOOKING_SEND_TO', 'GOOGLE_ADS_PURCHASE_SEND_TO']) {
+      expect(one(name, { [name]: OURS }).state, name).toBe('on');
+      expect(one(name, { [name]: ` ${OURS}\n` }).state, name).toBe('on');
+      for (const wrong of ['AW-123456789/AbCdEfGh', GOOGLE_ADS_ID, 'AbCdEfGh', 'booking-label-only', 'G-QTPQJDTM2Z', 'yes', `${GOOGLE_ADS_ID}/`]) {
+        const got = one(name, { [name]: wrong });
+        expect(got.state, `${name} ${wrong}`).toBe('check');
+        expect(got.note).toBe(`Needs the form ${GOOGLE_ADS_ID}/label`);
+        // The page and the site agree: what shows "check" is what the site will not send to.
+        expect(adsSendTo(wrong), wrong).toBeUndefined();
+        expect(adsConversion(wrong, 'booking-x', 150, undefined), wrong).toBeUndefined();
+      }
+      expect(one(name, { [name]: '  ' }).state, name).toBe('off');
+    }
+
+    // A booking value: judged by the code that reads it.
+    for (const good of ['150', '149.50', '0.5', '99999.99']) {
+      expect(one('NEXT_PUBLIC_BOOKING_VALUE_USD', { NEXT_PUBLIC_BOOKING_VALUE_USD: good }).state, good).toBe('on');
+      expect(parseBookingValue(good), good).toBeGreaterThan(0);
+    }
+    for (const bad of ['150.999', '150.555', '100000', '200000', '1e3', '0x10', '150.', 'Infinity', '0.001', '0', '-5', 'abc', '$150']) {
+      const got = one('NEXT_PUBLIC_BOOKING_VALUE_USD', { NEXT_PUBLIC_BOOKING_VALUE_USD: bad });
+      expect(got.state, bad).toBe('check');
+      expect(got.note).toBe('Needs an amount such as 150 or 149.50');
+      expect(parseBookingValue(bad), bad).toBeUndefined();
+    }
+    expect(one('NEXT_PUBLIC_BOOKING_VALUE_USD', { NEXT_PUBLIC_BOOKING_VALUE_USD: '' }).state).toBe('off');
+
+    // A conversion name the sale files would write their own default over.
+    const NAME = 'GOOGLE_ADS_SALE_CONVERSION_NAME';
+    expect(one(NAME, { [NAME]: 'Showroom purchase' }).state).toBe('on');
+    for (const bad of ['x'.repeat(101), '=SUM(A1)', '+1', '-1', '@name', 'two\nlines']) {
+      const got = one(NAME, { [NAME]: bad });
+      expect(got.state, bad).toBe('check');
+      expect(got.note).toBe(`Not usable as a name: the files say "${DEFAULT_CONVERSION_NAME}"`);
+      expect(conversionName(bad), bad).toBe(DEFAULT_CONVERSION_NAME);
+    }
+
+    // Email signups go to Meta only, so the switch needs Meta's token.
+    const LEADS = 'TRACK_SIGNUP_LEADS=on';
+    expect(one(LEADS, { TRACK_SIGNUP_LEADS: 'on' })).toMatchObject({ state: 'check', note: 'Needs META_CAPI_TOKEN' });
+    expect(one(LEADS, { TRACK_SIGNUP_LEADS: 'on', GA_MP_API_SECRET: 's' })).toMatchObject({ state: 'check', note: 'Needs META_CAPI_TOKEN' });
+    expect(one(LEADS, { TRACK_SIGNUP_LEADS: 'on', META_CAPI_TOKEN: ' ' }).state).toBe('check');
+    expect(one(LEADS, { TRACK_SIGNUP_LEADS: 'on', META_CAPI_TOKEN: 't' })).toEqual({
+      name: LEADS,
+      label: 'Email signups reach Meta as leads',
+      state: 'on',
+    });
+    expect(one(LEADS, { TRACK_SIGNUP_LEADS: 'off', META_CAPI_TOKEN: 't' }).state).toBe('off');
+
+    // Showroom sales go to either platform, so one password is enough and none is not.
+    const SALES = 'TRACK_STORE_SALES=on';
+    expect(one(SALES, { TRACK_STORE_SALES: 'on' })).toMatchObject({ state: 'check', note: 'Needs GA_MP_API_SECRET or META_CAPI_TOKEN' });
+    expect(one(SALES, { TRACK_STORE_SALES: 'on', GA_MP_API_SECRET: 's' }).state).toBe('on');
+    expect(one(SALES, { TRACK_STORE_SALES: 'on', META_CAPI_TOKEN: 't' }).state).toBe('on');
+    expect(one(SALES, { TRACK_STORE_SALES: 'ON', META_CAPI_TOKEN: 't' }).state).toBe('off');
+
+    // The words beside "check" are fixed. Nothing of the value is in them.
+    const leaky = switchStates({
+      NEXT_PUBLIC_GOOGLE_ADS_BOOKING_SEND_TO: 'AW-999999999/SeCrEt-LaBeL',
+      GOOGLE_ADS_PURCHASE_SEND_TO: 'purchase-SeCrEt',
+      NEXT_PUBLIC_BOOKING_VALUE_USD: '123456.789',
+      GOOGLE_ADS_SALE_CONVERSION_NAME: '=SeCrEt()',
+    });
+    expect(leaky.filter((s) => s.state === 'check')).toHaveLength(4);
+    expect(JSON.stringify(leaky)).not.toMatch(/SeCrEt|999999999|123456/);
+  });
+
+  test('the purchase setting is handed to the order page only when it passes the booking setting’s check', () => {
+    const OURS = `${GOOGLE_ADS_ID}/AbC-dEf_123`;
+    expect(adsSendTo(OURS)).toBe(OURS);
+    expect(adsSendTo(`  ${OURS} `)).toBe(OURS);
+    for (const wrong of [undefined, null, '', ' ', 7, 'AW-123456789/AbCdEfGh', GOOGLE_ADS_ID, `${GOOGLE_ADS_ID}/`, `${GOOGLE_ADS_ID}/a b`, `x${OURS}`, 'booking-label-only']) {
+      expect(adsSendTo(wrong), String(wrong)).toBeUndefined();
+    }
+    // The booking conversion asks the same question, so the two cannot disagree.
+    expect(adsConversion(OURS, 'booking-x', undefined, undefined)?.params.send_to).toBe(OURS);
+    // lib/order-tracking.ts cannot be loaded here (it is server code), so its
+    // one reading of the setting is checked where it is written.
+    const orderTracking = readFileSync(path.join(__dirname, '..', 'lib/order-tracking.ts'), 'utf8');
+    expect(orderTracking).toContain('const sendTo = adsSendTo(process.env.GOOGLE_ADS_PURCHASE_SEND_TO);');
+    expect(orderTracking.match(/process\.env\.GOOGLE_ADS_PURCHASE_SEND_TO/g)).toHaveLength(1);
+  });
+
+  test('a send the platform took is called "Accepted", since Google says yes to anything', () => {
+    expect(SEND_ENDS).toEqual([
+      { state: 'ok', name: 'Accepted' },
+      { state: 'failed', name: 'Failed' },
+      { state: 'unknown', name: 'No answer' },
+      { state: 'skipped', name: 'Skipped' },
+    ]);
+    // And the checklist has the one step that proves the password is right.
+    const analytics = ownerChecklist().find((g) => g.account === 'Google Analytics')!;
+    expect(analytics.items).toContainEqual({
+      check: 'After setting GA_MP_API_SECRET: a test booking from a private window shows generate_lead',
+      where: 'Reports › Realtime',
+    });
+    // Nothing the screen or the email says calls a send "delivered".
+    const page = readFileSync(path.join(__dirname, '..', 'app/admin/marketing/health/page.tsx'), 'utf8');
+    const shapes = readFileSync(path.join(__dirname, '..', 'lib/health-shapes.ts'), 'utf8');
+    expect(page).toContain('last accepted');
+    expect(page).not.toMatch(/delivered/i);
+    expect(shapes).not.toMatch(/name: 'Delivered'/);
   });
 
   test('the table of sends puts the last 7 and the last 30 days side by side', () => {
@@ -875,22 +1295,35 @@ test.describe('tracking health: the page’s own sums', () => {
   });
 
   test('the owner checklist covers each account, one line and one place per item', () => {
-    expect(OWNER_CHECKLIST.map((g) => g.account)).toEqual(['Google Ads', 'Google Analytics', 'Meta', 'Vercel']);
-    for (const group of OWNER_CHECKLIST) {
+    const checklist = ownerChecklist();
+    expect(checklist.map((g) => g.account)).toEqual(['Google Ads', 'Google Analytics', 'Meta', 'Vercel']);
+    for (const group of checklist) {
       expect(group.items.length, group.account).toBeGreaterThan(0);
+      // Each line is its own, so the page can tell them apart.
+      expect(new Set(group.items.map((item) => item.check)).size, group.account).toBe(group.items.length);
       for (const item of group.items) {
         expect(item.check.length, item.check).toBeLessThan(140);
         expect(item.where, item.check).toMatch(/›/);
+        // A line, not a paragraph: one sentence at most.
+        expect(item.check, item.check).not.toMatch(/\.\s/);
         // The house rule for anything staff read: no em dashes.
-        expect(item.check + item.where).not.toContain('—');
+        expect(item.check + item.where + (item.copy?.text ?? '')).not.toContain('—');
+        expect(Object.keys(item).sort(), item.check).toEqual(item.copy ? ['check', 'copy', 'where'] : ['check', 'where']);
+        if (item.copy) {
+          // Something to paste: no spaces, no line breaks, and a short name for its button.
+          expect(item.copy.text, item.check).toMatch(/^\S(.*\S)?$/);
+          expect(item.copy.what, item.check).toMatch(/^[A-Za-z ]{3,30}$/);
+        }
       }
     }
+    // The sample page shows the same list, with the name the files use by default.
+    expect(HEALTH_SAMPLE.checklist).toEqual(checklist);
   });
 
   test('the owner is asked whether Meta’s pixel stays on the page for guests 65 and older', () => {
     // The site keeps that page apart from customers' details in what it sends,
     // but the pixel itself still loads there. Keeping it or not is the owner's call.
-    const meta = OWNER_CHECKLIST.find((g) => g.account === 'Meta')!;
+    const meta = ownerChecklist().find((g) => g.account === 'Meta')!;
     const asked = meta.items.filter((item) => item.check.includes('/senior-booking'));
     expect(asked).toHaveLength(1);
     // One short line, like the rest of the list: what is so, and the choice.
@@ -898,19 +1331,350 @@ test.describe('tracking health: the page’s own sums', () => {
     expect(asked[0].where).toMatch(/^Events Manager › Busby Website › /);
   });
 
+  test('the checklist has the steps the dashboard needs to pay off', () => {
+    const items = (account: string, env: Record<string, string | undefined> = {}) =>
+      ownerChecklist(env).find((g) => g.account === account)!.items;
+    const line = (account: string, start: string, env: Record<string, string | undefined> = {}) => {
+      const found = items(account, env).filter((item) => item.check.startsWith(start));
+      expect(found, start).toHaveLength(1);
+      return found[0];
+    };
+
+    // Meta: every ad tagged, or it cannot be told from a post. The string is
+    // what Ads Manager takes, with Meta's own words in double braces.
+    expect(line('Meta', 'URL parameters on every ad')).toEqual({
+      check: 'URL parameters on every ad: without them an ad cannot be told from a post',
+      where: 'Ads Manager › Ad › Tracking › URL parameters',
+      copy: {
+        text:
+          'utm_source={{site_source_name}}&utm_medium=paid_social&utm_campaign={{campaign.name}}&utm_content={{ad.name}}' +
+          '&campaign_id={{campaign.id}}&adset_id={{adset.id}}&ad_id={{ad.id}}&placement={{placement}}',
+        what: 'URL parameters',
+      },
+    });
+    expect(items('Meta')[0].copy?.text).toBe(META_URL_PARAMETERS);
+    // It carries what makes a Meta click an ad to the site: a paid medium, and the ids of the campaign, ad set and ad.
+    const tags = new URLSearchParams(META_URL_PARAMETERS);
+    expect(tags.get('utm_medium')).toBe('paid_social');
+    expect([...tags.keys()]).toEqual(['utm_source', 'utm_medium', 'utm_campaign', 'utm_content', 'campaign_id', 'adset_id', 'ad_id', 'placement']);
+
+    // Google Ads: the click id, the keyword and the ad on every link.
+    expect(line('Google Ads', 'Auto-tagging')).toEqual({ check: 'Auto-tagging: on', where: 'Admin › Account settings › Auto-tagging' });
+    expect(line('Google Ads', 'Final URL suffix').copy).toEqual({ text: 'utm_term={keyword}&utm_content={creative}', what: 'final URL suffix' });
+    expect(GOOGLE_FINAL_URL_SUFFIX).toBe('utm_term={keyword}&utm_content={creative}');
+
+    // The conversion action's name: the one the sale files will really carry,
+    // so the default shows when nothing is set, and when what is set will not be used.
+    const NAMED = 'A conversion action named exactly';
+    expect(line('Google Ads', NAMED)).toEqual({
+      check: 'A conversion action named exactly as the showroom sale files name it',
+      where: 'Goals › Conversions › Summary',
+      copy: { text: 'Showroom sale', what: 'conversion name' },
+    });
+    expect(DEFAULT_CONVERSION_NAME).toBe('Showroom sale');
+    expect(line('Google Ads', NAMED, { GOOGLE_ADS_SALE_CONVERSION_NAME: ' Mattress sold in store ' }).copy?.text).toBe('Mattress sold in store');
+    for (const unusable of ['=SUM(A1)', 'x'.repeat(101), '   ']) {
+      expect(line('Google Ads', NAMED, { GOOGLE_ADS_SALE_CONVERSION_NAME: unusable }).copy?.text, unusable).toBe('Showroom sale');
+    }
+    // No other setting finds its way into the list.
+    const secret = 'EAABsbCS1iHgBAK-super-secret-token';
+    const withSecrets = ownerChecklist({ GA_MP_API_SECRET: secret, META_CAPI_TOKEN: secret, ADMIN_PASSWORD: secret, CRON_SECRET: secret });
+    expect(JSON.stringify(withSecrets)).not.toContain(secret);
+    expect(withSecrets).toEqual(ownerChecklist());
+
+    // Showroom sales: all three roads named, and one allowed.
+    const oneWay = line('Google Ads', 'Showroom sales imported one way only');
+    for (const road of ['the Google Ads file', 'the Data Manager file', 'the close_convert_lead key event']) expect(oneWay.check).toContain(road);
+    expect(line('Google Ads', 'Google Ads file:').check).toBe('Google Ads file: enhanced conversions for leads off for that conversion action');
+    expect(line('Google Ads', 'Data Manager file:').check).toBe(
+      'Data Manager file: email and phone match only with the booking conversion setting on'
+    );
+
+    // Vercel: the owner's own browser counts as staff, and nothing limits guesses at the password.
+    expect(line('Vercel', 'Test from a private window').check).toBe('Test from a private window: a browser that has opened /admin counts as staff');
+    expect(line('Vercel', 'ADMIN_PASSWORD')).toEqual({
+      check: 'ADMIN_PASSWORD long and random: nothing limits wrong guesses',
+      where: 'Project › Settings › Environment Variables',
+    });
+  });
+
+  // ── The words Google Analytics must be told about ──────────────────────────
+  //
+  // Google keeps an event's word out of its reports until it is registered as a
+  // custom dimension. The checklist lists the words; this test collects them
+  // from the code that sends them, so a word added later cannot be left off.
+  //
+  // Collected three ways, which between them see every Google Analytics event:
+  // 1. every helper of lib/events.ts and lib/track.ts is run with everything it
+  //    can be given, and what it sends is heard on the bus all of them go through;
+  // 2. the few places that send an event themselves, or add words of their own
+  //    to a helper's, are read where they are written;
+  // 3. what the server sends is built with the functions the server uses.
+
+  /** What Google Analytics knows without being told: its own names for money, orders and visits. */
+  const GOOGLE_OWN = ['currency', 'value', 'items', 'transaction_id', 'tax', 'shipping', 'send_to', 'engagement_time_msec', 'session_id'];
+
+  const ROOT_DIR = path.join(__dirname, '..');
+
+  /** Every .ts and .tsx file under a folder of the site, as a path from its root. */
+  function codeUnder(folder: string): string[] {
+    let entries;
+    try {
+      entries = readdirSync(path.join(ROOT_DIR, folder), { withFileTypes: true });
+    } catch {
+      return [];
+    }
+    return entries.flatMap((entry) => {
+      const file = `${folder}/${entry.name}`;
+      if (entry.isDirectory()) return codeUnder(file);
+      return /\.tsx?$/.test(entry.name) ? [file] : [];
+    });
+  }
+
+  /** What is inside the bracket that opens at `open`, up to the bracket that closes it. Text in quotes is passed over. */
+  function inside(text: string, open: number): string {
+    let depth = 0;
+    let quote = '';
+    for (let i = open; i < text.length; i++) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === '\\') i++;
+        else if (ch === quote) quote = '';
+      } else if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+      else if ('([{'.includes(ch)) depth++;
+      else if (')]}'.includes(ch) && --depth === 0) return text.slice(open + 1, i);
+    }
+    throw new Error(`no closing bracket after: ${text.slice(open, open + 60)}`);
+  }
+
+  /** `text` cut at its commas, leaving alone the commas inside brackets and quotes. */
+  function parts(text: string): string[] {
+    const out: string[] = [];
+    let depth = 0;
+    let quote = '';
+    let from = 0;
+    for (let i = 0; i < text.length; i++) {
+      const ch = text[i];
+      if (quote) {
+        if (ch === '\\') i++;
+        else if (ch === quote) quote = '';
+      } else if (ch === "'" || ch === '"' || ch === '`') quote = ch;
+      else if ('([{'.includes(ch)) depth++;
+      else if (')]}'.includes(ch)) depth--;
+      else if (ch === ',' && depth === 0) {
+        out.push(text.slice(from, i));
+        from = i + 1;
+      }
+    }
+    return [...out, text.slice(from)].map((part) => part.trim()).filter(Boolean);
+  }
+
+  /** What each call of `name(...)` in `text` is given, one list per call. A line that defines the function is not a call. */
+  function callsOf(text: string, name: string): string[][] {
+    const found: string[][] = [];
+    const call = new RegExp(`(?<![\\w.$])${name}\\(`, 'g');
+    for (let m = call.exec(text); m; m = call.exec(text)) {
+      if (/function\s+$/.test(text.slice(0, m.index))) continue;
+      found.push(parts(inside(text, m.index + name.length)));
+    }
+    return found;
+  }
+
+  const SAMPLE_ITEM = { id: 'studio-go', name: 'Studio Go', variant: 'Queen', price: 599, quantity: 1, brand: 'Busby', category: 'Studio', discount: 50 };
+  const SAMPLE_ORDER: TrackedOrder = {
+    id: 'BB-261223-ABCDEF',
+    value: 599,
+    tax: 41.93,
+    shipping: 0,
+    currency: 'USD',
+    items: [SAMPLE_ITEM],
+    fulfillment: 'pickup',
+  };
+  const SAMPLE_SEND_TO = `${GOOGLE_ADS_ID}/AbC-dEf_123`;
+
+  /**
+   * The functions that build an event's words somewhere else than where the
+   * event is sent, each run here with everything it can be given. A place that
+   * sends an event names one of these, or writes its words out in full.
+   */
+  const BUILT: Record<string, () => object> = {
+    'leadParams(': () => leadParams('booking-x', { mode: 'in-person', offer: 'sale', value: 150 }),
+    'gaPurchaseParams(': () => gaPurchaseParams(SAMPLE_ORDER),
+    // A full refund, which also lists the items.
+    'gaRefundParams(': () => gaRefundParams(SAMPLE_ORDER, 640.93, 640.93),
+    // The Google Ads booking conversion, as the confirmation page sends it.
+    'ads.params': () => adsConversion(SAMPLE_SEND_TO, 'booking-x', 150, undefined)?.params ?? {},
+  };
+
+  /** The words one written-out set of event parameters carries. */
+  function wordsOf(written: string | undefined, where: string): string[] {
+    const text = (written ?? '').trim();
+    if (!text) return [];
+    if (text.startsWith('{')) {
+      return parts(inside(text, 0)).map((part) => {
+        // "word: value", or the word alone when the value has the same name.
+        const word = /^([A-Za-z_]\w*)\s*(?::|$)/.exec(part)?.[1];
+        if (!word) throw new Error(`${where}: cannot read the word in "${part}". Write it as "word: value", or teach this test.`);
+        return word;
+      });
+    }
+    const builder = Object.keys(BUILT).find((start) => text.startsWith(start));
+    if (!builder) throw new Error(`${where}: "${text}" builds an event's words in a way this test does not know. Add it to BUILT.`);
+    return Object.keys(BUILT[builder]());
+  }
+
+  /**
+   * The words of every event a file sends by itself, one list per event, by the
+   * three ways one can be written. `helpers` is true for the files whose events
+   * are heard on the bus instead: only what they send from the server is read.
+   */
+  function writtenEvents(text: string, where: string, helpers = false): { direct: string[][]; added: string[][]; server: string[][] } {
+    return {
+      // Sent straight onto the bus, past the helpers.
+      direct: helpers ? [] : callsOf(text, 'google').map((given) => wordsOf(given[1], where)),
+      // Words a checkout page hands the checkout step to carry besides its own.
+      added: helpers ? [] : callsOf(text, 'trackBeginCheckout').map((given) => wordsOf(given[1], where)),
+      // What the server sends: each event is written as { name, params }.
+      server: [...text.matchAll(/(?<!\w)events: \[/g)].flatMap((list) =>
+        parts(inside(text, list.index + 'events: '.length)).map((event) => {
+          if (!event.startsWith('{')) throw new Error(`${where}: "${event}" is not an event written out as { name, params }. Teach this test.`);
+          const params = parts(inside(event, 0)).find((part) => part.startsWith('params:'));
+          if (!params) throw new Error(`${where}: an event with no params: "${event}"`);
+          return wordsOf(params.slice('params:'.length), where);
+        })
+      ),
+    };
+  }
+
+  test('the reading of event calls sees each way of writing one', () => {
+    const read = (text: string) => writtenEvents(text, 'a sample');
+    expect(read(`google('booking_view', { booking_type: booked.mode, offer });`).direct).toEqual([['booking_type', 'offer']]);
+    expect(read('google(`${OFFERS[offer].gaEvent}_view`);\n  google("x", {});').direct).toEqual([[], []]);
+    expect(read(`if (a) google(kind === 'b' ? 'c' : 'd', { cta: p.cta, placement: where(p, 'x, y') });`).direct).toEqual([['cta', 'placement']]);
+    expect(read(`google('generate_lead', leadParams(eid, facts));`).direct).toEqual([['lead_source', 'booking_type', 'transaction_id', 'value', 'currency']]);
+    expect(read(`google('conversion', ads.params);`).direct).toEqual([['send_to', 'transaction_id', 'value', 'currency']]);
+    // Not calls: the function itself, another thing's method, a longer name.
+    expect(read(`export function google(name: string, params: Params = {}): void {}\nmaps.google({ zoom });\nnotgoogle({ zoom });`).direct).toEqual([]);
+    expect(read(`const t = trackBeginCheckout(items);\nconst u = trackBeginCheckout([item], { fulfillment, speed: 'fast' });`).added).toEqual([[], ['fulfillment', 'speed']]);
+    expect(
+      read(`sendGa({ clientId, events: [{ name: 'close_convert_lead', params: { value, currency: 'USD' } }, { name: 'refund', params: gaRefundParams(o, 1, 2) }] })`).server
+    ).toEqual([['value', 'currency'], ['transaction_id', 'value', 'currency', 'items']]);
+    expect(read(`const enabled_events: [string] = ['a'];`).server).toEqual([]);
+    // What it cannot read stops the test, so a word can never slip by unread.
+    expect(() => read(`google('x', { ...extra });`)).toThrow(/cannot read the word/);
+    expect(() => read(`google('x', params);`)).toThrow(/does not know/);
+    expect(() => read(`google('x', madeUp(a));`)).toThrow(/does not know/);
+    expect(() => read(`sendGa({ events: [lead] })`)).toThrow(/not an event written out/);
+    expect(() => read(`sendGa({ events: [{ name: 'x' }] })`)).toThrow(/no params/);
+  });
+
+  /** What the site's helpers send from a visitor's browser, heard on the bus they all go through (lib/tracker.ts). */
+  function heard(run: () => void): SentEvent[] {
+    const events: SentEvent[] = [];
+    const stop = subscribe((e) => void events.push(e));
+    const info = console.info;
+    // The bus only looks at `window`, so a stand-in is enough: a visitor on a preview, not staff, not opted out.
+    Reflect.set(globalThis, 'window', {
+      location: { hostname: 'localhost', pathname: '/', search: '' },
+      __bb: { live: false, internal: false, gpc: false, consentRegion: false, optedOut: false, tags: false },
+    });
+    console.info = () => {};
+    try {
+      run();
+    } finally {
+      stop();
+      Reflect.deleteProperty(globalThis, 'window');
+      console.info = info;
+    }
+    return events;
+  }
+
   test('the checklist names every word of ours that Google Analytics must be told about', () => {
-    // Each parameter the site's events carry besides Google's own: the ones in
-    // lib/events.ts, `lead_source` on a booking and `sent_from` on what the
-    // server sends. One that is not registered never shows up in a report.
-    const ours = [
-      'booking_page', 'booking_type', 'lead_source', 'offer', 'error_code', 'step_number', 'sent_from',
-      'placement', 'cta', 'method', 'target', 'network', 'video_id',
-    ];
-    const lines = OWNER_CHECKLIST.find((g) => g.account === 'Google Analytics')!
+    const carried = new Set<string>();
+    const add = (words: Iterable<string>) => {
+      for (const word of words) carried.add(word);
+    };
+
+    // 1. Every helper, run. `anything` answers to whatever word a helper asks
+    //    it for, so a word a helper starts sending tomorrow is heard as well.
+    const anything = new Proxy({}, { get: () => 'x' }) as never;
+    const RUN: Record<string, () => void> = {
+      trackContactClick: () => siteEvents.trackContactClick(anything),
+      trackDirections: () => siteEvents.trackDirections(anything),
+      trackSocialClick: () => siteEvents.trackSocialClick(anything),
+      trackCta: () => siteEvents.trackCta(anything),
+      trackVideo: () => siteEvents.trackVideo('start', anything),
+      trackQuiz: () => siteEvents.trackQuiz('step', anything),
+      trackSignup: () => siteEvents.trackSignup(anything),
+      trackBookingStep: () => siteEvents.trackBookingStep('error', anything),
+      trackPageNotFound: () => siteEvents.trackPageNotFound(),
+      trackViewItem: () => shopEvents.trackViewItem(SAMPLE_ITEM),
+      trackAddToCart: () => shopEvents.trackAddToCart(SAMPLE_ITEM),
+      trackRemoveFromCart: () => shopEvents.trackRemoveFromCart([SAMPLE_ITEM]),
+      trackViewCart: () => shopEvents.trackViewCart([SAMPLE_ITEM]),
+      trackBeginCheckout: () => void shopEvents.trackBeginCheckout([SAMPLE_ITEM]),
+      trackPurchase: () => shopEvents.trackPurchase({ livemode: true, order: SAMPLE_ORDER, ads: { sendTo: SAMPLE_SEND_TO } }),
+      trackFulfillmentChoice: () => shopEvents.trackFulfillmentChoice('pickup'),
+      // Counted once per page load, so it is heard the first time it is run and not again.
+      trackCheckoutAbandon: () => shopEvents.trackCheckoutAbandon(),
+    };
+    // A helper added to either file has to be run here, or its words would go unheard.
+    const helpers = [...Object.entries(siteEvents), ...Object.entries(shopEvents)]
+      .filter(([, value]) => typeof value === 'function')
+      .map(([name]) => name);
+    expect(helpers.sort()).toEqual(Object.keys(RUN).sort());
+
+    for (const [name, run] of Object.entries(RUN)) {
+      const sent = heard(run).filter((e) => e.dest === 'google');
+      // Each helper was heard from, so none of them was quietly doing nothing.
+      expect(sent.length, name).toBeGreaterThan(0);
+      for (const e of sent) add(Object.keys(e.params));
+    }
+
+    // 2. The places that send an event themselves, or add to a helper's words.
+    const files = ['app', 'components', 'contexts', 'hooks', 'lib'].flatMap(codeUnder);
+    expect(files.length).toBeGreaterThan(100);
+    // The bus itself, and the two files of helpers that were just run: what they send has been heard.
+    const RAN = new Set(['lib/tracker.ts', 'lib/events.ts', 'lib/track.ts']);
+    const direct: string[] = [];
+    let added = 0;
+    let serverEvents = 0;
+    for (const file of files) {
+      const written = writtenEvents(readFileSync(path.join(ROOT_DIR, file), 'utf8'), file, RAN.has(file));
+      if (written.direct.length) direct.push(file);
+      added += written.added.length;
+      // 3. What the server sends.
+      serverEvents += written.server.length;
+      for (const words of [...written.direct, ...written.added, ...written.server]) add(words);
+    }
+    // The reading found what is known to be there, so it is not passing by seeing nothing.
+    expect(direct).toEqual(
+      expect.arrayContaining(['components/booking/BookingConfirmedTracker.tsx', 'components/booking/BookingPageView.tsx'])
+    );
+    expect(added).toBeGreaterThanOrEqual(2);
+    expect(serverEvents).toBeGreaterThanOrEqual(5);
+    // And the words every server event gets on its way out (a visit under a day old carries its number too).
+    const fresh = String(Math.floor(Date.now() / 1000) - 60);
+    const body = gaEventBody({ clientId: '1.2', sessionId: fresh, events: [{ name: 'generate_lead', params: {} }] }) as {
+      events: Array<{ params: Record<string, unknown> }>;
+    };
+    add(Object.keys(body.events[0].params));
+
+    // Sanity: the collection saw the words this change was made for, and Google's own.
+    for (const word of ['fulfillment', 'sent_from', 'lead_source', ...GOOGLE_OWN]) expect([...carried], word).toContain(word);
+
+    const ours = [...carried].filter((word) => !GOOGLE_OWN.includes(word)).sort();
+    expect([...GA_CUSTOM_DIMENSIONS].sort()).toEqual(ours);
+    expect(new Set(GA_CUSTOM_DIMENSIONS).size).toBe(GA_CUSTOM_DIMENSIONS.length);
+
+    // The checklist's lines hold exactly those words.
+    const lines = ownerChecklist()
+      .find((g) => g.account === 'Google Analytics')!
       .items.filter((item) => /custom dimensions/i.test(item.check))
       .map((item) => item.check);
+    expect(lines).toHaveLength(2);
     const listed = lines.flatMap((line) => line.slice(line.indexOf(':') + 1).split(',').map((word) => word.trim()));
-    expect([...listed].sort()).toEqual([...ours].sort());
+    expect([...listed].sort()).toEqual(ours);
   });
 });
 
@@ -930,47 +1694,126 @@ test.describe('the admin screens', () => {
       await expect(page.getByRole('heading', { level: 2, name: section })).toBeVisible();
     }
 
-    // Each setting is shown as On or Off, by name, never by value.
+    // The on-page list of events is one press away, in a tab of its own.
+    const watch = page.getByRole('link', { name: /^Watch events on the site/ });
+    await expect(watch).toBeVisible();
+    await expect(watch).toHaveAttribute('href', '/?bb_debug=1');
+    await expect(watch).toHaveAttribute('target', '_blank');
+
+    // Each setting is shown as On, Off or Check, by name, never by value.
     const switches = page.getByRole('region', { name: 'Switched on' }).getByRole('listitem');
     await expect(switches).toHaveCount(SWITCHES.length);
     await expect(switches.filter({ hasText: 'GA_MP_API_SECRET' })).toContainText('On');
     await expect(switches.filter({ hasText: 'TRACK_STORE_SALES=on' })).toContainText('Off');
+    // Set, and of no use as it stands: neither On nor Off, and it says what is needed.
+    const unusable = switches.filter({ hasText: 'NEXT_PUBLIC_GOOGLE_ADS_BOOKING_SEND_TO' });
+    await expect(unusable).toHaveText(new RegExp(`^Check\\s*A booking counts as a Google Ads conversion.*Needs the form ${GOOGLE_ADS_ID}/label$`));
+    await expect(switches.filter({ hasText: 'GOOGLE_ADS_PURCHASE_SEND_TO' })).toHaveText(/^On/);
+    for (const [word, count] of [['On', 6], ['Check', 1], ['Off', 3]] as const) {
+      await expect(switches.filter({ hasText: new RegExp(`^${word}(?![a-z])`) }), word).toHaveCount(count);
+    }
 
-    // The log of sends, in plain words.
+    // The log of sends, in plain words. "Accepted": the platform said yes, which is all the log knows.
     const sends = page.getByRole('region', { name: 'Sends table' });
-    for (const word of ['Delivered', 'Failed', 'No answer', 'Skipped']) {
+    for (const word of ['Accepted', 'Failed', 'No answer', 'Skipped']) {
       await expect(sends.getByRole('columnheader', { name: word })).toHaveCount(2);
     }
+    await expect(sends.getByRole('columnheader', { name: 'Delivered' })).toHaveCount(0);
     const metaBookings = sends.getByRole('row').filter({ hasText: 'Schedule' });
     await expect(metaBookings.getByRole('rowheader')).toHaveText('Meta');
     await expect(metaBookings.getByRole('cell')).toHaveText([/^Booking\s*Schedule$/, '10', '1', '0', '3', '44', '2', '1', '9']);
-    await expect(page.getByText('Google Analytics, last delivered')).toBeVisible();
+    await expect(page.getByText('Google Analytics, last accepted')).toBeVisible();
+    await expect(page.getByText('Meta, last accepted')).toBeVisible();
+
+    // Why: the sends behind the red counts, each with its reason.
+    await expect(page.getByRole('heading', { level: 3, name: 'Latest that failed or got no answer' })).toBeVisible();
+    const failed = page.getByRole('region', { name: 'Latest failures table' });
+    await expect(failed.getByRole('columnheader')).toHaveText(['When', 'Sent to', 'What', 'Outcome', 'Status', 'Reason']);
+    const problems = failed.getByRole('row').filter({ has: page.getByRole('cell') });
+    await expect(problems).toHaveCount(4);
+    await expect(problems.nth(0).getByRole('cell')).toHaveText([
+      /^Dec 21, 2026, 10:05\sAM$/,
+      'Meta',
+      /^Booking\s*Schedule$/,
+      'Failed',
+      '400',
+      /^Meta token expired or wrong\s*OAuthException_190$/,
+    ]);
+    await expect(problems.nth(1).getByRole('cell')).toHaveText([/Dec 12, 2026/, 'Meta', /^Booking/, 'No answer', 'None', /^No answer in time\s*timeout$/]);
+    // A reason with no plain name is shown as the log holds it.
+    await expect(problems.nth(2).getByRole('cell').last()).toHaveText('FacebookApiException_2');
+    await expect(problems.nth(3).getByRole('cell')).toHaveText([/Dec 3, 2026/, 'Google Analytics', /^Booking\s*generate_lead$/, 'No answer', 'None', /no_answer$/]);
+
+    // And what the "Skipped" column is made of.
+    await expect(page.getByRole('heading', { level: 3, name: 'Skipped in the last 30 days, by reason' })).toBeVisible();
+    await expect(page.getByRole('list', { name: 'Skipped sends by reason' }).getByRole('listitem')).toHaveText([
+      /^Visitor opted out\s*opted_out\s*14$/,
+      /^Staff browser\s*internal\s*4$/,
+      /^Robot\s*bot\s*2$/,
+      /^Sent from another site\s*cross_site\s*2$/,
+    ]);
 
     // Coverage: a name, a bar and a figure per row.
     const carried = page.getByRole('list', { name: 'What bookings carry' }).getByRole('listitem');
     await expect(carried).toHaveText([
       /^Google Analytics browser id\s*85%\s*39 of 46$/,
       /^Meta browser id\s*78%\s*36 of 46$/,
-      /^Meta ad click\s*30%\s*14 of 46$/,
-      /^Ad click id, any platform\s*46%\s*21 of 46$/,
+      /^Meta click id\s*30%\s*14 of 46$/,
+      /^Click id, any platform\s*46%\s*21 of 46$/,
     ]);
-    // On a phone the figures stay on the screen: the bar drops under the name.
+    // Beside them: the bookings where an ad could not be told from a post.
+    const matched = page.getByRole('region', { name: 'Bookings we could match' });
+    const untagged = matched.getByRole('term').filter({ hasText: UNTAGGED_LABEL });
+    await expect(untagged).toHaveText(UNTAGGED_LABEL);
+    await expect(matched.getByRole('definition').last()).toHaveText(/^5 of\s+58$/);
+
+    // The checklist: four accounts, each item with where to click.
+    const checklist = ownerChecklist();
+    for (const account of checklist.map((g) => g.account)) {
+      await expect(page.getByRole('heading', { level: 3, name: account, exact: true })).toBeVisible();
+    }
+    await expect(page.getByText('Automatic advanced matching: off')).toBeVisible();
+    await expect(page.getByText(/^Pixel still runs on \/senior-booking/)).toBeVisible();
+    const list = page.getByRole('region', { name: 'Account checklist' });
+    await expect(list.getByRole('listitem')).toHaveCount(checklist.reduce((n, g) => n + g.items.length, 0));
+    // Nothing in it looks like a box to tick: the page remembers no ticks.
+    await expect(list.locator('svg.lucide-square, input, [role="checkbox"]')).toHaveCount(0);
+    // What has to be pasted somewhere is shown whole, with a button that copies it.
+    await expect(list.getByText(META_URL_PARAMETERS, { exact: true })).toBeVisible();
+    await expect(list.getByText(GOOGLE_FINAL_URL_SUFFIX, { exact: true })).toBeVisible();
+    await expect(list.getByText('Showroom sale', { exact: true })).toBeVisible();
+    for (const what of ['URL parameters', 'final URL suffix', 'conversion name']) {
+      await expect(list.getByRole('button', { name: `Copy ${what}`, exact: true })).toBeVisible();
+    }
+    await expect(list.getByRole('button')).toHaveCount(3);
+
+    await expectNoSevereViolations(page, HEALTH_TITLE);
+
+    // On a phone nothing runs off the side: the bar drops under its name, the
+    // long values wrap, and the wide tables scroll inside their own frame.
     await page.setViewportSize({ width: 390, height: 844 });
     const row = carried.first();
     const figure = await row.getByText('85%').boundingBox();
     const outOf = await row.getByText('39 of 46').boundingBox();
     expect(figure && figure.x + figure.width).toBeLessThanOrEqual(390);
     expect(outOf && outOf.x + outOf.width).toBeLessThanOrEqual(390);
-    await page.setViewportSize({ width: 1280, height: 720 });
-
-    // The checklist: four accounts, each item with where to click.
-    for (const account of OWNER_CHECKLIST.map((g) => g.account)) {
-      await expect(page.getByRole('heading', { level: 3, name: account, exact: true })).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+    for (const part of [watch, unusable, untagged, list.getByText(META_URL_PARAMETERS, { exact: true })]) {
+      const box = await part.boundingBox();
+      expect(box && box.x >= 0 && box.x + box.width <= 390, await part.innerText()).toBe(true);
     }
-    await expect(page.getByText('Automatic advanced matching: off')).toBeVisible();
-    await expect(page.getByText(/^Pixel still runs on \/senior-booking/)).toBeVisible();
-
     await expectNoSevereViolations(page, HEALTH_TITLE);
+  });
+
+  test('a press on "Copy" in the checklist puts the whole value on the clipboard', async ({ page, context }) => {
+    await context.grantPermissions(['clipboard-read', 'clipboard-write'], { origin: LOCAL });
+    await page.goto('/admin/marketing/health?demo=1');
+    await hydrated(page);
+    const list = page.getByRole('region', { name: 'Account checklist' });
+    await list.getByRole('button', { name: 'Copy URL parameters', exact: true }).click();
+    await expect(list.getByRole('button', { name: 'Copied URL parameters', exact: true })).toBeVisible();
+    // Meta's own words in double braces arrive untouched: Ads Manager fills them in.
+    expect(await page.evaluate(() => navigator.clipboard.readText())).toBe(META_URL_PARAMETERS);
   });
 
   test('tracking health opens without a database, and says what it could not load', async ({ page }) => {
@@ -984,10 +1827,16 @@ test.describe('the admin screens', () => {
     // What needs no database is all there.
     await expect(page.getByRole('region', { name: 'Switched on' }).getByRole('listitem')).toHaveCount(SWITCHES.length);
     await expect(page.getByRole('heading', { level: 3, name: 'Google Ads', exact: true })).toBeVisible();
+    await expect(page.getByRole('link', { name: /^Watch events on the site/ })).toBeVisible();
+    // The conversion name is the one the server's own settings give: here, the default.
+    await expect(page.getByRole('region', { name: 'Account checklist' }).getByText('Showroom sale', { exact: true })).toBeVisible();
 
     // What needs one says so, each in its own place.
+    const sends = page.getByRole('region', { name: 'Sends', exact: true });
     await expect(page.getByRole('region', { name: 'Sends table' })).toContainText('This could not be loaded. Try again in a minute.');
     await expect(page.getByText('Could not be loaded', { exact: true })).toHaveCount(2);
+    // The table, the list of failed sends and the list of skips: three reads, three notes.
+    await expect(sends.getByText('This could not be loaded. Try again in a minute.')).toHaveCount(3);
     await expect(page.getByRole('region', { name: 'Bookings we could match' })).toContainText('This could not be loaded. Try again in a minute.');
 
     await expectNoSevereViolations(page, HEALTH_TITLE);
