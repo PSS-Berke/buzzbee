@@ -61,6 +61,8 @@ export function sampleBookings(now: Date): BookingListRow[] {
   const search: Touch = { referrer: 'https://www.google.com/', landing: '/locations/elmhurst', at: iso(-12, '08:15') };
   const direct: Touch = { landing: '/', at: iso(-8, '12:30') };
   const email: Touch = { utm_source: 'newsletter', utm_medium: 'email', utm_campaign: 'december-news', landing: '/appointment', at: iso(-11, '07:50') };
+  // The click behind the one sample sale in the Google Ads file (`sampleSold` below gives it the same time).
+  const earlierGoogleAd: Touch = { ...googleAd, at: iso(-12, '19:40') };
   const qr: Touch = { utm_source: 'showroom', utm_medium: 'qr', utm_campaign: 'window-poster', landing: '/appointment', at: iso(-13, '15:20') };
 
   return [
@@ -143,7 +145,8 @@ export function sampleBookings(now: Date): BookingListRow[] {
       utm_campaign: 'december-news',
       utm_term: null,
       page: '/appointment',
-      touches: [googleAd, email],
+      // Oldest first: the ad brought him, the newsletter brought him back to book.
+      touches: [earlierGoogleAd, email],
       outcome: 'sold',
       sale_cents: 214900,
       sold_on: day(-3),

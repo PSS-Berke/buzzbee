@@ -7,8 +7,6 @@ import {
   getBooking as getBookingWith,
   linkedOrders,
   listBookings as listBookingsWith,
-  markReported as markReportedWith,
-  setOutcome as setOutcomeWith,
   soldForExport as soldForExportWith,
   type BookingListRow,
   type BookingRecord,
@@ -17,8 +15,9 @@ import {
   type SetOutcomeInput,
   type SoldRow,
 } from './outcome-queries';
-import { planReport, type PlannedSend, type StopReason } from './outcome-shapes';
-import { recordSkip, sendOnce, type SendOutcome } from './send-once';
+import type { ReportFacts } from './outcome-shapes';
+import { reportSteps, saveSteps, type ReportResult } from './outcome-steps';
+import { recordSkip, sendOnce } from './send-once';
 import type { Q } from './sql-types';
 
 // What happened after a booking, and telling Google and Meta about it.
@@ -29,12 +28,15 @@ import type { Q } from './sql-types';
 // so the ad that brought the guest is credited with the sale. Without the
 // setting nothing leaves: the outcome is only kept in our own table.
 //
-// A report cannot be taken back, so each one goes out once per booking and
-// never again. Two things hold that line: the log of sends (lib/send-once.ts),
-// and the amount written on the booking the moment a sale report is accepted.
+// A report cannot be taken back, so each one goes out once per platform per
+// booking and never again. Two things hold that line: the log of sends
+// (lib/send-once.ts), and a window for reporting that closes before that log is
+// cleared. The amount of a sale is written on the booking the moment a platform
+// takes it, and is what any later report of that sale carries.
 //
-// The rules are in lib/outcome-shapes.ts and the SQL in lib/outcome-queries.ts,
-// both tested. This file hands them the live database and does the sending.
+// The rules are in lib/outcome-shapes.ts, the SQL in lib/outcome-queries.ts and
+// the steps of one report in lib/outcome-steps.ts, all tested. This file hands
+// them the live database and the real senders.
 
 const TAG = '[outcomes]';
 
@@ -112,13 +114,15 @@ const write: Q = async <T>(strings: TemplateStringsArray, ...values: unknown[]) 
 export type SaveResult = { saved: true } | { saved: false; reason: 'not_live' | 'no_booking' };
 
 /**
- * Save what staff recorded for a booking. Off the live site nothing is saved
- * (a preview may share the live database). Throws when the database cannot be
- * reached, so the screen can say the press did not take.
+ * Save what staff recorded for a booking (lib/outcome-steps.ts `saveSteps`).
+ * Off the live site nothing is saved: a preview may share the live database.
+ * Throws when the database cannot be reached, so the screen can say the press
+ * did not take.
  */
 export async function setOutcome(input: SetOutcomeInput): Promise<SaveResult> {
+  if (!isLive()) return { saved: false, reason: 'not_live' };
   try {
-    const row = await setOutcomeWith(write, input);
+    const row = await saveSteps(write, input);
     return row ? { saved: true } : { saved: false, reason: 'no_booking' };
   } catch (err) {
     if (err instanceof NotLive) return { saved: false, reason: 'not_live' };
@@ -128,112 +132,55 @@ export async function setOutcome(input: SetOutcomeInput): Promise<SaveResult> {
 
 // ── Reporting ───────────────────────────────────────────────────────────────
 
-function runSend(reservationId: number, send: PlannedSend): Promise<SendOutcome> {
-  // If the log of sends cannot be reached there is no telling whether this
-  // already went out, and a sale counted twice is worse than one counted late:
-  // skip, and let a later press try again.
-  const key = { platform: send.platform, event: send.event, ref: String(reservationId), onClaimError: 'skip' as const };
-  return send.platform === 'ga4' ? sendOnce(key, () => sendGa(send.ga)) : sendOnce(key, () => sendMeta(send.meta));
+/**
+ * What decides whether showroom sales are reported, and to whom: the owner's
+ * switch, the live site, and a password for each platform. Read when asked,
+ * never when this file loads.
+ */
+export function reportingFacts(): Pick<ReportFacts, 'switchOn' | 'production' | 'gaReady' | 'metaReady'> {
+  return {
+    switchOn: process.env.TRACK_STORE_SALES?.trim() === 'on',
+    production: isLive(),
+    gaReady: gaConfigured(),
+    metaReady: metaConfigured(),
+  };
 }
-
-/** How often writing the reported amount is tried, and how long to wait between tries. */
-const MARK_TRIES = 3;
-const MARK_WAIT_MS = 500;
 
 /**
- * Write the reported amount on the booking. Tried three times: the sale has
- * already gone out and cannot be taken back, so a database hiccup at this
- * moment must not leave the screen saying it was never reported. Returns
- * whether this call wrote it (false when an earlier one already had).
+ * The owner has switched on sharing showroom sales with Google and Meta, and
+ * this is the live site. The upload files for Google Ads hang on the same
+ * switch as the automatic reports: they carry the same sales to the same place.
  */
-async function writeReported(reservationId: number, cents: number): Promise<boolean> {
-  for (let attempt = 1; ; attempt++) {
-    try {
-      return await markReportedWith(write, reservationId, cents);
-    } catch (err) {
-      if (attempt >= MARK_TRIES) {
-        console.error(`${TAG} booking ${reservationId}: the sale was reported but could not be marked as reported`, why(err));
-        return false;
-      }
-      await new Promise((resolve) => setTimeout(resolve, MARK_WAIT_MS * attempt));
-    }
-  }
+export function storeSalesOn(): boolean {
+  const facts = reportingFacts();
+  return facts.switchOn && facts.production;
 }
 
-export interface ReportResult {
-  /** Why nothing went out, when nothing did. */
-  stopped?: StopReason | 'no_booking' | 'context_unreadable' | 'error';
-  /** How each report ended, e.g. { "meta store_purchase": "ok" }. */
-  sends: Record<string, SendOutcome['state']>;
-  /** A sale report was accepted and the amount is now written on the booking. */
-  reported: boolean;
-}
+export type { ReportResult };
 
 /**
  * Tell Google and Meta what happened after one booking, if that is switched on
- * and allowed (lib/outcome-shapes.ts `planReport` has the rules). Reads the
- * booking fresh from the database, so it always reports what is saved, not what
- * a form claimed.
+ * and allowed (lib/outcome-shapes.ts `planReport` has the rules, and
+ * lib/outcome-steps.ts the steps). Reads the booking fresh from the database,
+ * so it always reports what is saved, not what a form claimed.
  *
  * Call it after the outcome is saved, inside `after()`: staff do not wait for
  * Google. Never throws. Safe to call again for the same booking at any time:
- * what was sent is not sent twice, and what failed is tried again.
+ * what a platform took is not sent to it twice, and what it refused is tried
+ * again, also after the other platform took the sale.
  */
-export async function reportOutcome(reservationId: number): Promise<ReportResult> {
-  const result: ReportResult = { sends: {}, reported: false };
-  try {
-    const switchOn = process.env.TRACK_STORE_SALES?.trim() === 'on';
-    // Checked before anything is read: with the switch off this does no work at all.
-    if (!switchOn) return { ...result, stopped: 'switch_off' };
-    if (!isLive()) return { ...result, stopped: 'not_live' };
-
-    const record = await getBookingWith(mq, reservationId);
-    if (!record) return { ...result, stopped: 'no_booking' };
-
-    let context;
-    try {
-      context = await getContext('booking', String(reservationId));
-    } catch (err) {
-      // "Could not look" must never pass for "nothing there": the row says
-      // whether this visitor opted out. Nothing is sent. The outcome stays
-      // saved, so pressing the button again later reports it.
-      console.error(`${TAG} booking ${reservationId}: the visitor's record could not be read, nothing sent`, why(err));
-      return { ...result, stopped: 'context_unreadable' };
-    }
-
-    const plan = planReport({
-      switchOn,
-      production: true,
-      gaReady: gaConfigured(),
-      metaReady: metaConfigured(),
-      booking: record.booking,
-      context,
-      outcome: record.outcome,
-      now: new Date(),
-    });
-
-    for (const skip of plan.skips) {
-      await recordSkip({ platform: skip.platform, event: skip.event, ref: String(reservationId) }, skip.reason);
-    }
-    if (plan.stopped) result.stopped = plan.stopped;
-    if (!plan.sends.length) return result;
-
-    const outcomes = await Promise.all(plan.sends.map((send) => runSend(reservationId, send)));
-    plan.sends.forEach((send, i) => {
-      result.sends[`${send.platform} ${send.event}`] = outcomes[i].state;
-    });
-
-    // The amount is written on the booking as soon as one platform has taken
-    // the sale. From then on nothing more is sent for this booking, even after
-    // the log of sends has been cleared.
-    const accepted = plan.sends.some((send, i) => send.sale && outcomes[i].state === 'ok');
-    if (accepted && plan.saleCents !== undefined) {
-      result.reported = await writeReported(reservationId, plan.saleCents);
-    }
-    console.log(`${TAG} booking ${reservationId}`, JSON.stringify(result));
-    return result;
-  } catch (err) {
-    console.error(`${TAG} booking ${reservationId}: report stopped`, why(err));
-    return { ...result, stopped: 'error' };
-  }
+export function reportOutcome(reservationId: number): Promise<ReportResult> {
+  return reportSteps(
+    {
+      read: mq,
+      write,
+      context: (id) => getContext('booking', String(id)),
+      sendOnce,
+      recordSkip,
+      sendGa,
+      sendMeta,
+      ...reportingFacts(),
+    },
+    reservationId
+  );
 }

@@ -5,8 +5,18 @@ import { channelLabel } from '@/lib/channels';
 import { dataManagerFile, googleAdsFile, leftOutCount, type OfflineFile } from '@/lib/offline-conversions';
 import type { BookingListRow, SoldRow } from '@/lib/outcome-queries';
 import { sampleBookings, sampleSold } from '@/lib/outcome-sample';
-import { AMOUNT_PATTERN, OUTCOME_LABELS, PAID_VIAS, PAID_VIA_LABELS, chicagoDay, type Outcome } from '@/lib/outcome-shapes';
-import { countBookings, listBookings, soldForExport } from '@/lib/outcomes';
+import {
+  AMOUNT_PATTERN,
+  OUTCOME_LABELS,
+  PAID_VIAS,
+  PAID_VIA_LABELS,
+  REPORTING_LABELS,
+  chicagoDay,
+  reportingState,
+  storedPath,
+  type Outcome,
+} from '@/lib/outcome-shapes';
+import { countBookings, listBookings, reportingFacts, soldForExport, storeSalesOn } from '@/lib/outcomes';
 import { addDays, formatSlot, showroomToday } from '@/lib/slots';
 import { REPORT_TZ } from '@/lib/tracking-config';
 import { saveOutcome } from './actions';
@@ -134,8 +144,9 @@ function PathList({ touches }: { touches: Touch[] }) {
 
 function CameFrom({ row }: { row: BookingListRow }) {
   if (!row.has_context) return <span className="text-gray-600">Unknown</span>;
-  // The list is whatever was saved with the booking. Only real arrivals are shown.
-  const touches = Array.isArray(row.touches) ? row.touches.filter((t) => t && typeof t === 'object') : [];
+  // The list is whatever was saved with the booking. It is cleaned before it is
+  // shown, so one odd value in one row cannot take the whole screen down.
+  const touches = storedPath(row.touches);
   const detail = [row.utm_campaign, row.utm_term].filter(Boolean);
   return (
     <>
@@ -205,6 +216,32 @@ function OutcomeFacts({ row }: { row: BookingListRow }) {
 }
 
 const QUICK_OUTCOMES: readonly Outcome[] = ['showed', 'no_show', 'cancelled'];
+const SUMMARY_PILL = `${PILL} list-none [&::-webkit-details-marker]:hidden`;
+
+/** The three outcomes that take one press: Showed, No-show, Cancelled. */
+function QuickOutcomes({ row, place, className }: { row: BookingListRow; place: Place; className: string }) {
+  return (
+    <form action={saveOutcome} className={className}>
+      <PlaceFields id={row.id} place={place} />
+      {QUICK_OUTCOMES.map((outcome) => {
+        const on = row.outcome === outcome;
+        return (
+          <button
+            key={outcome}
+            type="submit"
+            name="outcome"
+            value={outcome}
+            aria-pressed={on}
+            className={`${PILL} ${on ? PILL_ON : PILL_OFF}`}
+          >
+            {on && <Check aria-hidden="true" className="w-3.5 h-3.5" />}
+            {OUTCOME_LABELS[outcome]}
+          </button>
+        );
+      })}
+    </form>
+  );
+}
 
 function OutcomeControls({ row, today, place }: { row: BookingListRow; today: string; place: Place }) {
   const sold = row.outcome === 'sold';
@@ -217,29 +254,9 @@ function OutcomeControls({ row, today, place }: { row: BookingListRow; today: st
     // The buttons are named for what they record. The group is named after the
     // guest, by pointing at the name cell, so a screen reader says whose they are.
     <div role="group" aria-labelledby={`booking-${row.id}-name`} className="flex flex-wrap items-start gap-1.5">
-      <form action={saveOutcome} className="contents">
-        <PlaceFields id={row.id} place={place} />
-        {QUICK_OUTCOMES.map((outcome) => {
-          const on = row.outcome === outcome;
-          return (
-            <button
-              key={outcome}
-              type="submit"
-              name="outcome"
-              value={outcome}
-              aria-pressed={on}
-              className={`${PILL} ${on ? PILL_ON : PILL_OFF}`}
-            >
-              {on && <Check aria-hidden="true" className="w-3.5 h-3.5" />}
-              {OUTCOME_LABELS[outcome]}
-            </button>
-          );
-        })}
-      </form>
+      {!sold && <QuickOutcomes row={row} place={place} className="contents" />}
       <details className="group/sale open:basis-full">
-        <summary
-          className={`${PILL} ${sold ? PILL_ON : PILL_OFF} list-none [&::-webkit-details-marker]:hidden`}
-        >
+        <summary className={`${SUMMARY_PILL} ${sold ? PILL_ON : PILL_OFF}`}>
           {sold && <Check aria-hidden="true" className="w-3.5 h-3.5" />}
           {OUTCOME_LABELS.sold}
           <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 group-open/sale:rotate-180" />
@@ -287,6 +304,17 @@ function OutcomeControls({ row, today, place }: { row: BookingListRow; today: st
           </button>
         </form>
       </details>
+      {sold && (
+        // A recorded sale is not undone by one stray tap: the other three
+        // outcomes, each of which wipes the amount, sit one press further away.
+        <details className="group/change open:basis-full">
+          <summary className={`${SUMMARY_PILL} ${PILL_OFF}`}>
+            Change outcome
+            <ChevronDown aria-hidden="true" className="w-3.5 h-3.5 group-open/change:rotate-180" />
+          </summary>
+          <QuickOutcomes row={row} place={place} className="mt-2 flex flex-wrap gap-1.5" />
+        </details>
+      )}
     </div>
   );
 }
@@ -396,6 +424,12 @@ export default async function MarketingBookingsPage({
   const today = showroomToday();
   const waiting = view === 'waiting';
 
+  const reporting = reportingState(reportingFacts());
+  const sending = reporting !== 'off' && reporting !== 'not_set_up';
+  // The upload files carry showroom sales to Google, so they hang on the same
+  // switch as the automatic reports. The sample has its own made-up files.
+  const files = demo || storeSalesOn();
+
   let rows: BookingListRow[] | null;
   let total: number | null;
   let sold: SoldRow[] | null;
@@ -408,13 +442,12 @@ export default async function MarketingBookingsPage({
     [rows, total, sold] = await Promise.all([
       listBookings({ limit: PAGE_SIZE, offset: (page - 1) * PAGE_SIZE, waiting, today }),
       countBookings({ waiting, today }),
-      soldForExport({ from: addDays(today, -FILE_DAYS), to: today }),
+      files ? soldForExport({ from: addDays(today, -FILE_DAYS), to: today }) : null,
     ]);
   }
 
   const pages = total === null ? null : Math.max(1, Math.ceil(total / PAGE_SIZE));
   const fileOpts = { conversionName: process.env.GOOGLE_ADS_SALE_CONVERSION_NAME?.trim(), now };
-  const reporting = process.env.TRACK_STORE_SALES?.trim() === 'on' && process.env.VERCEL_ENV === 'production';
   const statusShownOnRow = Boolean(status && statusRow && rows?.some((r) => r.id === statusRow));
 
   return (
@@ -433,25 +466,27 @@ export default async function MarketingBookingsPage({
             <p className="mt-2 inline-flex items-center gap-2 text-sm text-gray-600">
               <span
                 aria-hidden="true"
-                className={`w-2.5 h-2.5 rounded-full ${reporting ? 'bg-green-600' : 'bg-white border-2 border-gray-500'}`}
+                className={`w-2.5 h-2.5 rounded-full ${sending ? 'bg-green-600' : 'bg-white border-2 border-gray-500'}`}
               />
-              Showroom sales to Google and Meta: <strong className="text-navy">{reporting ? 'On' : 'Off'}</strong>
+              Showroom sales to Google and Meta: <strong className="text-navy">{REPORTING_LABELS[reporting]}</strong>
             </p>
           </div>
-          <div className="flex flex-wrap gap-2">
-            <FileLink
-              format="google-ads"
-              label="Google Ads file (CSV)"
-              file={sold ? googleAdsFile(sold, fileOpts) : null}
-              demo={demo}
-            />
-            <FileLink
-              format="data-manager"
-              label="Data Manager file (CSV)"
-              file={sold ? dataManagerFile(sold, fileOpts) : null}
-              demo={demo}
-            />
-          </div>
+          {files && (
+            <div className="flex flex-wrap gap-2">
+              <FileLink
+                format="google-ads"
+                label="Google Ads file (CSV)"
+                file={sold ? googleAdsFile(sold, fileOpts) : null}
+                demo={demo}
+              />
+              <FileLink
+                format="data-manager"
+                label="Data Manager file (CSV)"
+                file={sold ? dataManagerFile(sold, fileOpts) : null}
+                demo={demo}
+              />
+            </div>
+          )}
         </header>
 
         {status && !statusShownOnRow && (

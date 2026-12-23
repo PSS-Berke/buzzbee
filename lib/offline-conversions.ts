@@ -16,11 +16,10 @@
 // that was checked first (a click id), and a sale whose click id does not look
 // like one is left out and counted.
 
-import type { Touch } from './attribution';
 import { rawCell, toCsv } from './csv';
 import { googleContact } from './order-events';
 import type { SoldRow } from './outcome-queries';
-import { SALE_MAX_CENTS, SALE_MIN_CENTS, chicagoStamp, isRealDate, saleOrderId, saleTime } from './outcome-shapes';
+import { SALE_MAX_CENTS, SALE_MIN_CENTS, chicagoStamp, isRealDate, saleOrderId, saleTime, storedPath } from './outcome-shapes';
 import { HASH_RE, REPORT_TZ } from './tracking-config';
 
 /** The name of the conversion in Google Ads, unless GOOGLE_ADS_SALE_CONVERSION_NAME gives another. Must match Google Ads letter for letter. */
@@ -120,9 +119,9 @@ export function exportable(row: SoldRow): boolean {
  */
 function clickTime(row: SoldRow, key: GoogleClickKey, id: string): number {
   let latest = NaN;
-  const touches: Touch[] = Array.isArray(row.touches) ? row.touches : [];
-  for (const t of touches) {
-    if (!t || t[key] !== id || !t.at) continue;
+  // Cleaned first: a saved arrival that is not what it should be counts as no arrival.
+  for (const t of storedPath(row.touches)) {
+    if (t[key] !== id || !t.at) continue;
     const at = Date.parse(t.at);
     if (!Number.isNaN(at) && (Number.isNaN(latest) || at > latest)) latest = at;
   }

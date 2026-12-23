@@ -1,5 +1,6 @@
 import AxeBuilder from '@axe-core/playwright';
 import type { APIRequestContext, Page } from '@playwright/test';
+import { channelLabel } from '../lib/channels';
 import type { TrackingContextInput } from '../lib/marketing-db';
 import { insertContext, selectContext } from '../lib/marketing-queries';
 import {
@@ -18,12 +19,15 @@ import {
   linkedOrders,
   listBookings,
   markReported,
+  markReportedFromLog,
+  saleAcceptedAt,
   setOutcome,
   soldForExport,
   type SoldRow,
 } from '../lib/outcome-queries';
 import { sampleBookings, sampleSold } from '../lib/outcome-sample';
 import {
+  REPORTING_LABELS,
   REPORT_WINDOW_DAYS,
   chicagoDay,
   chicagoStamp,
@@ -32,15 +36,21 @@ import {
   parseAmount,
   parseOutcomeForm,
   planReport,
+  reportingState,
   saleTime,
   soldOnAllowed,
+  storedPath,
   type ReportBooking,
   type ReportContext,
   type ReportFacts,
   type ReportOutcome,
 } from '../lib/outcome-shapes';
+import { reportSteps, saveSteps, type ReportResult, type ReportTools } from '../lib/outcome-steps';
+import type { SendResult } from '../lib/send-once';
+import { recordSkipWith, sendOnceWith } from '../lib/send-steps';
 import { gaEventBody, metaEventBody } from '../lib/server-event-shapes';
 import { addDays } from '../lib/slots';
+import type { Q } from '../lib/sql-types';
 import { RETENTION } from '../lib/tracking-config';
 import { ADMIN, LOCAL, expect, hydrated, test } from './helpers';
 import { makeTestDb, type TestDb } from './pg';
@@ -49,10 +59,12 @@ import { makeTestDb, type TestDb } from './pg';
  * What happens after a booking: the outcome staff record, the report of a
  * showroom sale to Google and Meta, and the two upload files for Google Ads.
  *
- * Three kinds of test:
+ * Four kinds of test:
  * - the rules, with plain values (what staff may type, when a sale happened,
  *   which reports go out, every character of the files);
  * - the SQL, run against a real Postgres inside the test;
+ * - one report from start to finish, against that Postgres and made-up
+ *   platforms that accept, refuse or time out;
  * - the screen itself, opened in a browser with its sample bookings.
  *
  * Run with: npm run build && npm run test:tracking
@@ -489,12 +501,56 @@ test.describe('what is reported to Google and Meta for one booking', () => {
     ]);
   });
 
-  test('once a sale was reported, nothing is ever sent for that booking again', () => {
+  test('a sale one platform took stays open to the other, for the amount that was reported', () => {
     const reported = { ...soldInShowroom, reported_cents: 214900 };
-    expect(planReport(facts({ outcome: reported }))).toEqual({ stopped: 'already_reported', sends: [], skips: [] });
-    // A corrected amount, a changed outcome: our own record only.
-    expect(planReport(facts({ outcome: { ...reported, sale_cents: 189900 } })).stopped).toBe('already_reported');
-    expect(planReport(facts({ outcome: { ...showed, reported_cents: 214900 } })).stopped).toBe('already_reported');
+    // Everything is planned again. The log of sends lets through only what has not gone out.
+    const again = planReport(facts({ outcome: reported, reportInLog: true }));
+    expect(again.stopped).toBeUndefined();
+    expect(again.skips).toEqual([]);
+    expect(names(again)).toEqual(ALL);
+    expect(again.saleCents).toBe(214900);
+    expect(again.sends).toEqual(planReport(facts()).sends);
+
+    // The amount was corrected on the screen since: the reports still carry what was reported.
+    const corrected = planReport(facts({ outcome: { ...reported, sale_cents: 189900 }, reportInLog: true }));
+    expect(corrected.saleCents).toBe(214900);
+    expect(corrected.sends).toEqual(again.sends);
+    // With one platform's password missing, the other is still planned.
+    expect(names(planReport(facts({ outcome: reported, reportInLog: true, gaReady: false })))).toEqual(['meta store_purchase']);
+  });
+
+  test('a reported sale that staff changed since is our own record: nothing more of the sale goes out', () => {
+    const reported = { ...soldInShowroom, reported_cents: 214900 };
+    // Paid on the website after all: the visit still counts, the sale goes nowhere else.
+    const website = planReport(facts({ outcome: { ...reported, paid_via: 'website' }, reportInLog: true }));
+    expect(names(website)).toEqual(['ga4 qualify_lead']);
+    expect(website.saleCents).toBeUndefined();
+    // Changed to "showed": the same.
+    const visit = planReport(facts({ outcome: { ...showed, reported_cents: 214900 }, reportInLog: true }));
+    expect(names(visit)).toEqual(['ga4 qualify_lead']);
+    expect(visit.saleCents).toBeUndefined();
+    // Changed to a no-show or a cancellation: nothing at all.
+    for (const outcome of ['no_show', 'cancelled'] as const) {
+      expect(planReport(facts({ outcome: { ...showed, outcome, reported_cents: 214900 }, reportInLog: true }))).toEqual({
+        stopped: 'already_reported',
+        sends: [],
+        skips: [],
+      });
+    }
+  });
+
+  test('without the log of sends to vouch for it, a reported sale is closed for good', () => {
+    const reported = { ...soldInShowroom, reported_cents: 214900 };
+    for (const reportInLog of [false, undefined]) {
+      expect(planReport(facts({ outcome: reported, reportInLog }))).toEqual({ stopped: 'already_reported', sends: [], skips: [] });
+      expect(planReport(facts({ outcome: { ...reported, sale_cents: 189900 }, reportInLog })).stopped).toBe('already_reported');
+      expect(planReport(facts({ outcome: { ...showed, reported_cents: 214900 }, reportInLog })).stopped).toBe('already_reported');
+    }
+    // Past the window it is closed whatever the log says.
+    const longAgo = new Date(now.getTime() - (REPORT_WINDOW_DAYS + 1) * 24 * 60 * 60 * 1000);
+    expect(planReport(facts({ outcome: { ...reported, outcome_at: longAgo }, reportInLog: true }))).toEqual({ stopped: 'too_late', sends: [], skips: [] });
+    // A booking with nothing reported yet never needs the log's word.
+    expect(names(planReport(facts({ reportInLog: false })))).toEqual(ALL);
   });
 
   test('reports stop before the log of sends forgets them', () => {
@@ -539,6 +595,101 @@ test.describe('what is reported to Google and Meta for one booking', () => {
     if (qualify.platform !== 'ga4' || close.platform !== 'ga4') throw new Error('unexpected plan');
     expect(close.ga.at?.toISOString()).toBe('2026-12-17T20:30:00.000Z');
     expect(qualify.ga.at).toEqual(close.ga.at);
+  });
+});
+
+// ── What the screen says ────────────────────────────────────────────────────
+
+test.describe('what the screen says, from plain values', () => {
+  const label = (switchOn: boolean, production: boolean, gaReady: boolean, metaReady: boolean) =>
+    REPORTING_LABELS[reportingState({ switchOn, production, gaReady, metaReady })];
+  const BOTH = [true, false] as const;
+
+  test('reporting is "On" only when there is somebody to report to', () => {
+    expect(label(true, true, true, true)).toBe('On');
+    expect(label(true, true, true, false)).toBe('Google only');
+    expect(label(true, true, false, true)).toBe('Meta only');
+    // The switch is on and no password is set: nothing can leave, and the screen does not say "On".
+    expect(label(true, true, false, false)).toBe('Not set up');
+    for (const ga of BOTH) {
+      for (const meta of BOTH) {
+        expect(label(false, true, ga, meta)).toBe('Off');
+        expect(label(true, false, ga, meta)).toBe('Off');
+        expect(label(false, false, ga, meta)).toBe('Off');
+      }
+    }
+  });
+
+  test('the word on the screen matches what a showroom sale would really send', () => {
+    const sale: ReportFacts = {
+      switchOn: true,
+      production: true,
+      gaReady: true,
+      metaReady: true,
+      booking: { id: 7, name: 'Dana Smith', email: 'dana@example.com', phone: null, visit_date: '2026-12-19', time_slot: '14:30', created_at: new Date('2026-12-15T16:00:00Z') },
+      context: { opted_out: false, internal: false, ga_client_id: '1234567890.1765000000', fbp: null, fbc: null, event_id: null },
+      outcome: { outcome: 'sold', sale_cents: 214900, sold_on: '2026-12-19', paid_via: 'showroom', reported_cents: null, outcome_at: new Date('2026-12-19T22:00:00Z') },
+      now: new Date('2026-12-20T18:00:00Z'),
+    };
+    const expected: Record<string, string[]> = { On: ['ga4', 'meta'], 'Google only': ['ga4'], 'Meta only': ['meta'], 'Not set up': [], Off: [] };
+    for (const switchOn of BOTH) {
+      for (const production of BOTH) {
+        for (const gaReady of BOTH) {
+          for (const metaReady of BOTH) {
+            const platforms = [...new Set(planReport({ ...sale, switchOn, production, gaReady, metaReady }).sends.map((s) => s.platform))].sort();
+            expect(platforms, JSON.stringify({ switchOn, production, gaReady, metaReady })).toEqual(expected[label(switchOn, production, gaReady, metaReady)]);
+          }
+        }
+      }
+    }
+  });
+
+  test('a saved path with odd values in it is cleaned, never fatal', () => {
+    const saved: unknown[] = [
+      // As a row edited by hand might look: a number and an object where text belongs.
+      { utm_source: 5, utm_medium: {}, at: 20261212 },
+      { utm_source: 'google', utm_medium: ['cpc'], gclid: 'abc', at: '2026-12-10T00:00:00.000Z' },
+      null,
+      'text',
+      42,
+      [],
+      {},
+      { utm_source: 'newsletter', utm_medium: 'email', at: '2026-12-11T00:00:00.000Z', extra: '<b>' },
+    ];
+    const path = storedPath(saved);
+    expect(path).toEqual([
+      { utm_source: 'google', gclid: 'abc', at: '2026-12-10T00:00:00.000Z' },
+      { utm_source: 'newsletter', utm_medium: 'email', at: '2026-12-11T00:00:00.000Z' },
+    ]);
+    // The name of each arrival can be worked out without an error.
+    for (const touch of path) expect(typeof channelLabel(touch)).toBe('string');
+    for (const notAList of [null, undefined, 'x', 7, {}, { 0: { utm_source: 'google' } }]) expect(storedPath(notAList)).toEqual([]);
+    // A well-formed path comes back as it was saved.
+    const good = [
+      { utm_source: 'instagram', utm_medium: 'paid_social', fbclid: 'fb-click-1', landing: '/products/dream', at: '2026-12-02T01:00:00.000Z' },
+      { referrer: 'https://www.google.com/', landing: '/', at: '2026-12-10T14:50:00.000Z' },
+    ];
+    expect(storedPath(good)).toEqual(good);
+  });
+
+  test('every sample path runs oldest first and ends before its booking was made', () => {
+    for (const at of [new Date('2026-12-23T18:00:00Z'), new Date('2027-03-08T07:30:00Z'), new Date('2027-11-07T06:30:00Z'), new Date()]) {
+      const bookings = sampleBookings(at);
+      for (const booking of bookings) {
+        const times = storedPath(booking.touches).map((t) => Date.parse(t.at ?? ''));
+        expect(times.every((t) => !Number.isNaN(t)), booking.name).toBe(true);
+        expect(times, booking.name).toEqual([...times].sort((a, b) => a - b));
+        for (const t of times) expect(t, booking.name).toBeLessThan(booking.created_at.getTime());
+        // The row is named after the arrival that gets the credit: the last one that is not a direct visit.
+        const credited = storedPath(booking.touches).filter((t) => channelLabel(t) !== channelLabel({})).at(-1);
+        if (credited && !booking.internal) expect(channelLabel(credited), booking.name).toBe(booking.channel);
+      }
+      // The click in the sample Google Ads file is the first arrival on that sample booking's path.
+      const sale = sampleSold(at).find((s) => s.reservation_id === 409);
+      const carlos = bookings.find((b) => b.id === 409);
+      expect(carlos?.touches?.map((t) => channelLabel(t))).toEqual(['Google ad', 'Email']);
+      expect(carlos?.touches?.[0]).toMatchObject({ gclid: sale?.click_ids.gclid, at: sale?.touches[0].at });
+    }
   });
 });
 
@@ -777,6 +928,41 @@ test.describe('the upload files for Google Ads', () => {
 
 // ── The SQL, against a real Postgres ────────────────────────────────────────
 
+/** What is saved about a visitor when they book: one who may be reported, unless `over` says otherwise. */
+function contextFor(id: number, over: Partial<TrackingContextInput> = {}): TrackingContextInput {
+  return {
+    kind: 'booking',
+    ref: String(id),
+    event_id: `booking-test-${id}`,
+    opted_out: false,
+    internal: false,
+    ga_client_id: '1234567890.1765000000',
+    ga_session_id: null,
+    fbp: 'fb.1.1765000000000.123456789',
+    fbc: null,
+    click_ids: {},
+    channel_group: 'Direct',
+    channel: null,
+    utm_source: null,
+    utm_medium: null,
+    utm_campaign: null,
+    utm_content: null,
+    utm_term: null,
+    utm_id: null,
+    campaign_id: null,
+    adset_id: null,
+    ad_id: null,
+    referrer: null,
+    landing: null,
+    touches: [],
+    page: '/appointment',
+    device: 'phone',
+    region: 'US-IL',
+    value_cents: null,
+    ...over,
+  };
+}
+
 test.describe('the bookings in the database', () => {
   // One database for the group, and the tests in order: later ones build on the rows of earlier ones.
   test.describe.configure({ mode: 'serial' });
@@ -796,40 +982,6 @@ test.describe('the bookings in the database', () => {
       returning id
     `;
     return Number(rows[0].id);
-  }
-
-  function contextFor(id: number, over: Partial<TrackingContextInput> = {}): TrackingContextInput {
-    return {
-      kind: 'booking',
-      ref: String(id),
-      event_id: `booking-test-${id}`,
-      opted_out: false,
-      internal: false,
-      ga_client_id: '1234567890.1765000000',
-      ga_session_id: null,
-      fbp: 'fb.1.1765000000000.123456789',
-      fbc: null,
-      click_ids: {},
-      channel_group: 'Direct',
-      channel: null,
-      utm_source: null,
-      utm_medium: null,
-      utm_campaign: null,
-      utm_content: null,
-      utm_term: null,
-      utm_id: null,
-      campaign_id: null,
-      adset_id: null,
-      ad_id: null,
-      referrer: null,
-      landing: null,
-      touches: [],
-      page: '/appointment',
-      device: 'phone',
-      region: 'US-IL',
-      value_cents: null,
-      ...over,
-    };
   }
 
   async function addOrder(o: { number: string; email: string | null; paidAt: string; subtotal: number; discount?: number }): Promise<void> {
@@ -1045,11 +1197,12 @@ test.describe('the bookings in the database', () => {
     expect(await getBooking(db.q, 987654)).toBeNull();
   });
 
-  test('a reported sale is locked: the amount that went out is written once, and later presses change our record only', async () => {
+  test('the amount that went out is written once, and later presses change our record only', async () => {
     const context = await selectContext(db.q, 'booking', String(ana));
     const facts = async (): Promise<ReportFacts> => {
       const record = (await getBooking(db.q, ana))!;
-      return { switchOn: true, production: true, gaReady: true, metaReady: true, booking: record.booking, context, outcome: record.outcome, now: new Date() };
+      const reportInLog = (await saleAcceptedAt(db.q, ana)) !== null;
+      return { switchOn: true, production: true, gaReady: true, metaReady: true, booking: record.booking, context, outcome: record.outcome, reportInLog, now: new Date() };
     };
     // Straight from the database, the plan is the full report.
     const plan = planReport(await facts());
@@ -1065,7 +1218,9 @@ test.describe('the bookings in the database', () => {
     expect(await markReported(db.q, ana, 999)).toBe(false);
     expect((await outcomeRow(ana)).reported_cents).toBe(214900);
 
-    // From now on the plan is empty, whatever is pressed.
+    // Nothing was really sent in this test, so the log of sends holds no report
+    // to vouch for: the booking is closed, whatever is pressed.
+    expect(await saleAcceptedAt(db.q, ana)).toBeNull();
     expect(planReport(await facts()).stopped).toBe('already_reported');
 
     // Staff correct the amount and where it was paid: our record follows.
@@ -1137,6 +1292,37 @@ test.describe('the bookings in the database', () => {
 
     expect(await soldForExport(db.q, { from: '2027-01-01', to: '2027-01-31' })).toEqual([]);
   });
+
+  test('an online order that was refunded in full does not count as bought online', async () => {
+    const id = await addBooking({ name: 'Rae Refund', email: 'rae@example.com', date: '2026-10-05', slot: '09:00', created: '2026-10-01T12:00:00Z' });
+    // Goods $900 (total $1,009 with shipping and tax), then goods $500 (total $609).
+    await addOrder({ number: 'BB-BACK', email: 'rae@example.com', paidAt: '2026-10-02T12:00:00Z', subtotal: 100000, discount: 10000 });
+    await addOrder({ number: 'BB-KEPT', email: 'rae@example.com', paidAt: '2026-10-03T12:00:00Z', subtotal: 50000 });
+    const refund = (refundId: string, order: string, cents: number, status: string) => db.q`
+      insert into web_order_refunds (stripe_refund_id, stripe_session_id, amount_cents, status, refunded_at)
+      values (${refundId}, ${`cs_${order}`}, ${cents}, ${status}, '2026-10-04T12:00:00Z')
+    `;
+    const linked = async () => (await linkedOrders(db.q, [id])).get(id);
+
+    expect(await linked()).toMatchObject({ order_number: 'BB-BACK', goods_cents: 90000 });
+    // A refund that failed or was called off is no refund.
+    await refund('re_failed', 'BB-BACK', 90000, 'failed');
+    await refund('re_canceled', 'BB-BACK', 90000, 'canceled');
+    expect(await linked()).toMatchObject({ order_number: 'BB-BACK', goods_cents: 90000 });
+    // Part of the money back: still bought online, for what was kept.
+    await refund('re_part', 'BB-BACK', 30000, 'succeeded');
+    expect(await linked()).toEqual({ order_number: 'BB-BACK', paid_at: new Date('2026-10-02T12:00:00Z'), goods_cents: 60000 });
+    // The rest back as well, one refund still on its way: not a purchase any more. The next order takes its place.
+    await refund('re_more', 'BB-BACK', 50000, 'succeeded');
+    await refund('re_rest', 'BB-BACK', 20900, 'pending');
+    expect(await linked()).toEqual({ order_number: 'BB-KEPT', paid_at: new Date('2026-10-03T12:00:00Z'), goods_cents: 50000 });
+    // That one refunded in full too: nothing was bought online, and the list says the same.
+    await refund('re_all', 'BB-KEPT', 60900, 'succeeded');
+    expect(await linked()).toBeUndefined();
+    expect((await listBookings(db.q, { limit: 50, offset: 0 })).find((r) => r.id === id)).toMatchObject({ name: 'Rae Refund', linked_order: null });
+    // Somebody else's order is untouched by all this.
+    expect((await linkedOrders(db.q, [ana])).get(ana)).toMatchObject({ order_number: 'BB-AFTER', goods_cents: 139900 });
+  });
 });
 
 test('before the first online order there is no orders table, and the list still works', async () => {
@@ -1156,6 +1342,510 @@ test('before the first online order there is no orders table, and the list still
   } finally {
     await db.close();
   }
+});
+
+// ── One report, start to finish ─────────────────────────────────────────────
+
+const ACCEPTED: SendResult = { ok: true, status: 204 };
+const REFUSED: SendResult = { ok: false, status: 400, detail: 'OAuthException_190' };
+const TIMED_OUT: SendResult = { ok: false, timeout: true, detail: 'timeout' };
+
+/** A database that is down. */
+const down: Q = async () => {
+  throw new Error('fetch failed');
+};
+/** A database that drops out in the middle of a write. */
+const lost: Q = async () => {
+  throw new Error('connection lost: update on table "booking_outcomes"');
+};
+
+/** Keeps expected log lines out of the test output, and hands back the error lines. */
+async function quietly<T>(run: () => Promise<T>): Promise<{ result: T; errors: string[] }> {
+  const errors: string[] = [];
+  const real = { log: console.log, error: console.error };
+  console.log = () => {};
+  console.error = (...parts: unknown[]) => void errors.push(parts.map(String).join(' '));
+  try {
+    return { result: await run(), errors };
+  } finally {
+    console.log = real.log;
+    console.error = real.error;
+  }
+}
+
+test.describe('one report to Google and Meta, start to finish', () => {
+  // One database for the group. The real steps (lib/outcome-steps.ts) and the
+  // real log of sends (lib/send-steps.ts) run against it; only the platforms
+  // are made up.
+  test.describe.configure({ mode: 'serial' });
+
+  let db: TestDb;
+  test.beforeAll(async () => {
+    db = await makeTestDb();
+  });
+  test.afterAll(async () => {
+    await db.close();
+  });
+
+  const DAY_MS = 24 * 60 * 60 * 1000;
+  const visitDay = chicagoDay(new Date(Date.now() - 2 * DAY_MS));
+  let made = 0;
+
+  /** A booking made six days ago for a visit two days ago, with the visitor's record saved unless `context` is null. */
+  async function booked(context: Partial<TrackingContextInput> | null = {}): Promise<number> {
+    made += 1;
+    // The table takes one booking per date and time, so each gets its own minute.
+    const slot = `${String(9 + Math.floor(made / 60)).padStart(2, '0')}:${String(made % 60).padStart(2, '0')}`;
+    const rows = await db.q<{ id: string }>`
+      insert into reservations (name, email, phone, preferred_date, time_slot, source, location, created_at)
+      values ('Dana Q. Smith', 'dana.smith@example.com', '+16305550142', ${visitDay}, ${slot}, 'reserve-elmhurst', 'elmhurst',
+              ${new Date(Date.now() - 6 * DAY_MS).toISOString()})
+      returning id
+    `;
+    const id = Number(rows[0].id);
+    if (context !== null) await insertContext(db.q, contextFor(id, context));
+    return id;
+  }
+
+  const sale = (id: number, cents = 214900, paidVia: 'showroom' | 'website' = 'showroom') =>
+    setOutcome(db.q, { reservationId: id, outcome: 'sold', saleCents: cents, soldOn: visitDay, paidVia, webOrderNumber: null });
+  const visit = (id: number, outcome: 'showed' | 'no_show' | 'cancelled') =>
+    setOutcome(db.q, { reservationId: id, outcome, saleCents: null, soldOn: null, paidVia: null, webOrderNumber: null });
+
+  /** Made-up platforms. They note what they were sent, and accept it unless told to answer otherwise. */
+  function platforms() {
+    const sent: string[] = [];
+    const answers: { google: (name: string) => SendResult | Promise<SendResult>; meta: () => SendResult | Promise<SendResult> } = {
+      google: () => ACCEPTED,
+      meta: () => ACCEPTED,
+    };
+    const tools: ReportTools = {
+      read: db.q,
+      write: db.q,
+      context: (id) => selectContext(db.q, 'booking', String(id)),
+      sendOnce: (key, send) => sendOnceWith(db.q, key, send),
+      recordSkip: (key, reason) => recordSkipWith(db.q, key, reason),
+      sendGa: async (event) => {
+        const { name, params } = event.events[0];
+        sent.push(params.value === undefined ? `google ${name}` : `google ${name} ${String(params.value)}`);
+        return answers.google(name);
+      },
+      sendMeta: async (event) => {
+        sent.push(`meta ${event.name} ${String(event.customData.value)}`);
+        return answers.meta();
+      },
+      switchOn: true,
+      production: true,
+      gaReady: true,
+      metaReady: true,
+      markWaitMs: 0,
+    };
+    const run = (id: number, other: Partial<ReportTools> = {}) => quietly(() => reportSteps({ ...tools, ...other }, id));
+    return { sent, answers, tools, run };
+  }
+
+  const ledger = async (id: number) =>
+    (
+      await db.q<{ platform: string; event: string; state: string; detail: string | null; attempts: number }>`
+        select platform, event, state, detail, attempts from tracking_sends where ref = ${String(id)} order by platform, event
+      `
+    ).map((r) => `${r.platform} ${r.event} ${r.state}${r.detail ? ` ${r.detail}` : ''} x${r.attempts}`);
+  const saved = async (id: number) =>
+    (
+      await db.q<{ outcome: string; sale_cents: number | null; reported_cents: number | null; updated_at: Date }>`
+        select outcome, sale_cents, reported_cents, updated_at from booking_outcomes where reservation_id = ${id}
+      `
+    )[0];
+
+  const ALL_THREE = ['google close_convert_lead 2149', 'google qualify_lead', 'meta Purchase 2149'];
+  const ONCE = { 'ga4 qualify_lead': 'ok', 'ga4 close_convert_lead': 'ok', 'meta store_purchase': 'ok' };
+  const AGAIN = { 'ga4 qualify_lead': 'duplicate', 'ga4 close_convert_lead': 'duplicate', 'meta store_purchase': 'duplicate' };
+
+  test('a showroom sale goes out once: three reports, the amount written on the booking, nothing on a second run', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, run } = platforms();
+
+    const first = await run(id);
+    expect(first.result).toEqual({ sends: ONCE, reported: true });
+    expect(first.errors).toEqual([]);
+    expect([...sent].sort()).toEqual(ALL_THREE);
+    expect(await saved(id)).toMatchObject({ outcome: 'sold', sale_cents: 214900, reported_cents: 214900 });
+    expect(await ledger(id)).toEqual(['ga4 close_convert_lead ok x1', 'ga4 qualify_lead ok x1', 'meta store_purchase ok x1']);
+
+    // The same press again, then a correction of the amount: nothing more leaves.
+    expect((await run(id)).result).toEqual({ sends: AGAIN, reported: true });
+    await sale(id, 189900);
+    expect((await run(id)).result).toEqual({ sends: AGAIN, reported: true });
+    expect(sent).toHaveLength(3);
+    expect(await saved(id)).toMatchObject({ sale_cents: 189900, reported_cents: 214900 });
+  });
+
+  test('the platform that refused the sale gets it on a later run, and the one that took it does not get it twice', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, answers, run } = platforms();
+
+    // Meta's password has expired. Google takes the sale.
+    answers.meta = () => REFUSED;
+    expect((await run(id)).result).toEqual({ sends: { ...ONCE, 'meta store_purchase': 'failed' }, reported: true });
+    expect(await saved(id)).toMatchObject({ reported_cents: 214900 });
+    expect(await ledger(id)).toContain('meta store_purchase failed OAuthException_190 x1');
+
+    // Still expired at the next press: Meta is tried again, Google is left alone.
+    sent.length = 0;
+    expect((await run(id)).result.sends).toEqual({ ...AGAIN, 'meta store_purchase': 'failed' });
+    expect(sent).toEqual(['meta Purchase 2149']);
+
+    // The password is renewed. In between, staff corrected the amount on the screen.
+    await sale(id, 189900);
+    answers.meta = () => ACCEPTED;
+    sent.length = 0;
+    expect((await run(id)).result).toEqual({ sends: { ...AGAIN, 'meta store_purchase': 'ok' }, reported: true });
+    // Meta is told the amount Google was told, not the corrected one.
+    expect(sent).toEqual(['meta Purchase 2149']);
+    expect(await ledger(id)).toEqual(['ga4 close_convert_lead ok x1', 'ga4 qualify_lead ok x1', 'meta store_purchase ok x3']);
+    expect(await saved(id)).toMatchObject({ sale_cents: 189900, reported_cents: 214900 });
+
+    // And from here on, nothing.
+    sent.length = 0;
+    expect((await run(id)).result.sends).toEqual(AGAIN);
+    expect(sent).toEqual([]);
+  });
+
+  test('a platform whose password is added later still gets the sale', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, run } = platforms();
+
+    // Only Meta is set up.
+    expect((await run(id, { gaReady: false })).result).toEqual({ sends: { 'meta store_purchase': 'ok' }, reported: true });
+    expect(sent).toEqual(['meta Purchase 2149']);
+    expect(await ledger(id)).toEqual(['meta store_purchase ok x1']);
+
+    // Google's password is added.
+    sent.length = 0;
+    expect((await run(id)).result).toEqual({
+      sends: { 'ga4 qualify_lead': 'ok', 'ga4 close_convert_lead': 'ok', 'meta store_purchase': 'duplicate' },
+      reported: true,
+    });
+    expect([...sent].sort()).toEqual(['google close_convert_lead 2149', 'google qualify_lead']);
+  });
+
+  test('a "showed" that Google refused is tried again, also after the sale was reported', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, answers, run } = platforms();
+
+    answers.google = (name) => (name === 'qualify_lead' ? { ok: false, status: 500 } : ACCEPTED);
+    expect((await run(id)).result).toEqual({ sends: { ...ONCE, 'ga4 qualify_lead': 'failed' }, reported: true });
+
+    answers.google = () => ACCEPTED;
+    sent.length = 0;
+    expect((await run(id)).result.sends).toEqual({ ...AGAIN, 'ga4 qualify_lead': 'ok' });
+    expect(sent).toEqual(['google qualify_lead']);
+  });
+
+  test('a report that got no answer in time is never repeated: the platform may have it', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, answers, run } = platforms();
+    answers.meta = () => TIMED_OUT;
+    expect((await run(id)).result).toEqual({ sends: { ...ONCE, 'meta store_purchase': 'unknown' }, reported: true });
+    answers.meta = () => ACCEPTED;
+    expect((await run(id)).result.sends).toEqual(AGAIN);
+    expect(sent).toHaveLength(3);
+
+    // Nobody answered in time: nothing is known to be reported, and nothing is sent again.
+    const other = await booked();
+    await sale(other);
+    const silent = platforms();
+    silent.answers.google = () => TIMED_OUT;
+    silent.answers.meta = () => TIMED_OUT;
+    expect((await silent.run(other)).result).toEqual({
+      sends: { 'ga4 qualify_lead': 'unknown', 'ga4 close_convert_lead': 'unknown', 'meta store_purchase': 'unknown' },
+      reported: false,
+    });
+    expect((await silent.run(other)).result).toEqual({ sends: AGAIN, reported: false });
+    expect(silent.sent).toHaveLength(3);
+    expect((await saved(other)).reported_cents).toBeNull();
+  });
+
+  test('six runs at once send one of each and write the amount once', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, tools } = platforms();
+    const { result: results } = await quietly(() => Promise.all(Array.from({ length: 6 }, () => reportSteps(tools, id))));
+    expect([...sent].sort()).toEqual(ALL_THREE);
+    for (const name of Object.keys(ONCE)) expect(results.filter((r) => r.sends[name] === 'ok'), name).toHaveLength(1);
+    expect(await saved(id)).toMatchObject({ reported_cents: 214900 });
+    expect(await ledger(id)).toEqual(['ga4 close_convert_lead ok x1', 'ga4 qualify_lead ok x1', 'meta store_purchase ok x1']);
+  });
+
+  test('a visit goes to Google once, and a sale recorded afterwards adds only the sale', async () => {
+    const id = await booked();
+    const { sent, run } = platforms();
+    await visit(id, 'showed');
+    expect((await run(id)).result).toEqual({ sends: { 'ga4 qualify_lead': 'ok' }, reported: false });
+    await visit(id, 'no_show');
+    expect((await run(id)).result).toEqual({ stopped: 'nothing_to_report', sends: {}, reported: false });
+    // Paid on the website: that order was reported as a website order, so not from here.
+    await sale(id, 214900, 'website');
+    expect((await run(id)).result).toEqual({ sends: { 'ga4 qualify_lead': 'duplicate' }, reported: false });
+    // Corrected: it was paid in the showroom.
+    await sale(id);
+    expect((await run(id)).result).toEqual({
+      sends: { 'ga4 qualify_lead': 'duplicate', 'ga4 close_convert_lead': 'ok', 'meta store_purchase': 'ok' },
+      reported: true,
+    });
+    expect([...sent].sort()).toEqual(ALL_THREE);
+  });
+
+  test('if the amount cannot be written down after the sale went out, the next run catches it up from the log of sends', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, run } = platforms();
+
+    const first = await run(id, { write: lost });
+    expect(first.result).toEqual({ sends: ONCE, reported: false });
+    expect(first.errors).toEqual([`[outcomes] booking ${id}: the sale was reported but could not be marked as reported connection lost`]);
+    expect((await saved(id)).reported_cents).toBeNull();
+
+    // The same press again. The log of sends says all three went out: nothing is sent, and the amount is written now.
+    expect((await run(id)).result).toEqual({ sends: AGAIN, reported: true });
+    expect(sent).toHaveLength(3);
+    const row = await saved(id);
+    expect(row.reported_cents).toBe(214900);
+    // Dated when the platform took the sale, not when it was caught up.
+    expect(row.updated_at).toEqual(await saleAcceptedAt(db.q, id));
+
+    expect((await run(id)).result).toEqual({ sends: AGAIN, reported: true });
+    expect(sent).toHaveLength(3);
+  });
+
+  test('a corrected amount never becomes the reported one: a press catches the booking up before it changes anything', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, run } = platforms();
+    await run(id, { write: lost });
+    expect((await saved(id)).reported_cents).toBeNull();
+
+    // The next press on the screen corrects the amount. The save catches the
+    // booking up first, from the row as it stood when the sale went out.
+    const pressed = await saveSteps(db.q, { reservationId: id, outcome: 'sold', saleCents: 999900, soldOn: visitDay, paidVia: 'showroom', webOrderNumber: null });
+    expect(pressed).toMatchObject({ sale_cents: 999900, reported_cents: 214900 });
+    expect(pressed?.updated_at).toEqual(await saleAcceptedAt(db.q, id));
+
+    expect((await run(id)).result).toEqual({ sends: AGAIN, reported: true });
+    expect(sent).toHaveLength(3);
+    expect(await saved(id)).toMatchObject({ sale_cents: 999900, reported_cents: 214900 });
+
+    // For a booking with nothing to catch up, a press is just the save.
+    const plain = await booked();
+    expect(await saveSteps(db.q, { reservationId: plain, outcome: 'showed', saleCents: null, soldOn: null, paidVia: null, webOrderNumber: null })).toMatchObject({
+      reservation_id: plain,
+      outcome: 'showed',
+      reported_cents: null,
+    });
+    expect(await saveSteps(db.q, { reservationId: 987654, outcome: 'showed', saleCents: null, soldOn: null, paidVia: null, webOrderNumber: null })).toBeNull();
+    // If the log of sends cannot be asked, the press is still saved, or fails as a save would.
+    const noLog: Q = <T>(strings: TemplateStringsArray, ...values: unknown[]) =>
+      strings.join(' ').includes('tracking_sends') ? down<T>(strings, ...values) : db.q<T>(strings, ...values);
+    const anyway = await quietly(() => saveSteps(noLog, { reservationId: plain, outcome: 'no_show', saleCents: null, soldOn: null, paidVia: null, webOrderNumber: null }));
+    expect(anyway.result).toMatchObject({ outcome: 'no_show' });
+    expect(anyway.errors).toEqual([`[outcomes] booking ${plain}: could not check the log of sends before saving fetch failed`]);
+    await expect(quietly(() => saveSteps(down, { reservationId: plain, outcome: 'showed', saleCents: null, soldOn: null, paidVia: null, webOrderNumber: null }))).rejects.toThrow('fetch failed');
+  });
+
+  test('a booking changed since its sale went out is never caught up on a guess', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, run } = platforms();
+    await run(id, { write: lost });
+
+    // A change that went around the screen's own order of steps: the row no
+    // longer holds what was sent, and nothing else does.
+    await sale(id, 999900);
+    expect(await markReportedFromLog(db.q, id)).toBeNull();
+    expect((await run(id)).result).toEqual({ sends: AGAIN, reported: false });
+    expect(sent).toHaveLength(3);
+    expect(await saved(id)).toMatchObject({ sale_cents: 999900, reported_cents: null });
+  });
+
+  test('a second press with another amount, made while the first is still on its way, cannot become the reported amount', async () => {
+    const id = await booked();
+    await sale(id);
+    const first = platforms();
+    const second = platforms();
+    let secondResult: ReportResult | undefined;
+
+    // While Google is taking the sale, somebody saves another amount for the same booking.
+    first.answers.google = async (name) => {
+      if (name === 'close_convert_lead') {
+        await saveSteps(db.q, { reservationId: id, outcome: 'sold', saleCents: 250000, soldOn: visitDay, paidVia: 'showroom', webOrderNumber: null });
+      }
+      return ACCEPTED;
+    };
+    // And while Meta is still taking it, that second press runs its own report.
+    first.answers.meta = async () => {
+      while ((await saleAcceptedAt(db.q, id)) === null) await new Promise((resolve) => setTimeout(resolve, 5));
+      secondResult = await reportSteps(second.tools, id);
+      return ACCEPTED;
+    };
+
+    const { result } = await quietly(() => reportSteps(first.tools, id));
+    expect(result).toEqual({ sends: ONCE, reported: true });
+    // The second press found everything sent or on its way. It sent nothing, and wrote no amount of its own.
+    expect(secondResult).toEqual({ sends: AGAIN, reported: false });
+    expect(second.sent).toEqual([]);
+    expect([...first.sent].sort()).toEqual(ALL_THREE);
+    // The platforms were told $2,149, and that is what the booking says was reported.
+    expect(await saved(id)).toMatchObject({ sale_cents: 250000, reported_cents: 214900 });
+  });
+
+  test('only an accepted report of the sale itself counts as "the sale was taken"', async () => {
+    const id = await booked();
+    await sale(id);
+    const line = (platform: string, event: string, state: string, ref = String(id)) => db.q`
+      insert into tracking_sends (platform, event, ref, state) values (${platform}, ${event}, ${ref}, ${state})
+      on conflict (platform, event, ref) do update set state = excluded.state
+    `;
+    const taken = async () => [await saleAcceptedAt(db.q, id), await markReportedFromLog(db.q, id)];
+
+    expect(await taken()).toEqual([null, null]);
+    // "Showed" went out. The sale failed, or timed out.
+    await line('ga4', 'qualify_lead', 'ok');
+    await line('ga4', 'close_convert_lead', 'failed');
+    await line('meta', 'store_purchase', 'unknown');
+    expect(await taken()).toEqual([null, null]);
+    // The sale was written off, or is on its way right now.
+    await line('ga4', 'close_convert_lead', 'skipped');
+    await line('meta', 'store_purchase', 'pending');
+    expect(await taken()).toEqual([null, null]);
+    // Another booking's sale, and other events that happen to carry this booking's number.
+    await line('meta', 'store_purchase', 'ok', String(id + 1000));
+    await line('meta', 'Purchase', 'ok');
+    await line('ga4', 'purchase', 'ok');
+    await line('meta', 'close_convert_lead', 'ok');
+    expect(await taken()).toEqual([null, null]);
+    expect((await saved(id)).reported_cents).toBeNull();
+
+    // Meta takes it.
+    await line('meta', 'store_purchase', 'ok');
+    const at = await saleAcceptedAt(db.q, id);
+    expect(at).toBeInstanceOf(Date);
+    expect(await markReportedFromLog(db.q, id)).toBe(214900);
+    expect(await saved(id)).toMatchObject({ reported_cents: 214900, updated_at: at });
+    // Once only: a later press corrects our record, not the reported amount or its date.
+    await sale(id, 100000);
+    expect(await markReportedFromLog(db.q, id)).toBeNull();
+    expect(await saved(id)).toMatchObject({ sale_cents: 100000, reported_cents: 214900, updated_at: at });
+
+    // A booking that is not a sale has no amount to write, whatever the log says.
+    const visitOnly = await booked();
+    await visit(visitOnly, 'showed');
+    await line('meta', 'store_purchase', 'ok', String(visitOnly));
+    expect(await markReportedFromLog(db.q, visitOnly)).toBeNull();
+    expect((await saved(visitOnly)).reported_cents).toBeNull();
+    // And a booking nobody recorded anything for has no row to write on.
+    expect(await markReportedFromLog(db.q, 987654)).toBeNull();
+  });
+
+  test('once the log of sends no longer holds the report, a reported sale is closed', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, answers, run } = platforms();
+    answers.meta = () => REFUSED;
+    expect((await run(id)).result).toEqual({ sends: { ...ONCE, 'meta store_purchase': 'failed' }, reported: true });
+
+    // The log is cleared (by hand: the nightly clean-up only clears what is older than the window).
+    await db.q`delete from tracking_sends where ref = ${String(id)}`;
+    answers.meta = () => ACCEPTED;
+    sent.length = 0;
+    for (const press of [() => sale(id), () => sale(id, 555500), () => visit(id, 'showed'), () => sale(id)]) {
+      await press();
+      expect((await run(id)).result).toEqual({ stopped: 'already_reported', sends: {}, reported: true });
+    }
+    expect(sent).toEqual([]);
+    expect(await ledger(id)).toEqual([]);
+  });
+
+  test('after the reporting window nothing goes out, reported or not', async () => {
+    const later = new Date(Date.now() + (REPORT_WINDOW_DAYS + 1) * DAY_MS);
+    const untouched = await booked();
+    await sale(untouched);
+    const half = await booked();
+    await sale(half);
+    const { sent, answers, run } = platforms();
+    answers.meta = () => REFUSED;
+    await run(half);
+    answers.meta = () => ACCEPTED;
+    sent.length = 0;
+
+    expect((await run(untouched, { now: later })).result).toEqual({ stopped: 'too_late', sends: {}, reported: false });
+    expect((await run(half, { now: later })).result).toEqual({ stopped: 'too_late', sends: {}, reported: true });
+    expect(sent).toEqual([]);
+    // One day before the window closes, Meta would still get the half-reported sale.
+    const intime = new Date(Date.now() + (REPORT_WINDOW_DAYS - 1) * DAY_MS);
+    expect((await run(half, { now: intime })).result.sends).toEqual({ ...AGAIN, 'meta store_purchase': 'ok' });
+  });
+
+  test('a visitor who opted out, a staff booking and a booking with no saved record are never reported', async () => {
+    const cases = [
+      ['opted_out', { opted_out: true }],
+      ['internal', { internal: true }],
+      ['no_context', null],
+    ] as const;
+    for (const [reason, context] of cases) {
+      const id = await booked(context);
+      await sale(id);
+      const { sent, run } = platforms();
+      for (let press = 0; press < 2; press++) {
+        expect((await run(id)).result, reason).toEqual({ stopped: reason, sends: {}, reported: false });
+      }
+      expect(sent).toEqual([]);
+      expect(await ledger(id)).toEqual([
+        `ga4 close_convert_lead skipped ${reason} x1`,
+        `ga4 qualify_lead skipped ${reason} x1`,
+        `meta store_purchase skipped ${reason} x1`,
+      ]);
+      expect((await saved(id)).reported_cents).toBeNull();
+    }
+  });
+
+  test('with the switch off nothing is even read, and when something cannot be read nothing is sent on a guess', async () => {
+    const id = await booked();
+    await sale(id);
+    const { sent, run } = platforms();
+
+    expect((await run(id, { switchOn: false, read: down, write: down })).result).toEqual({ stopped: 'switch_off', sends: {}, reported: false });
+    expect((await run(id, { production: false, read: down, write: down })).result).toEqual({ stopped: 'not_live', sends: {}, reported: false });
+    expect((await run(987654)).result).toEqual({ stopped: 'no_booking', sends: {}, reported: false });
+
+    // The visitor's record says whether they opted out. Unreadable is not "did not opt out".
+    const unreadable = await run(id, { context: () => Promise.reject(new Error('fetch failed')) });
+    expect(unreadable.result).toEqual({ stopped: 'context_unreadable', sends: {}, reported: false });
+    expect(unreadable.errors).toEqual([`[outcomes] booking ${id}: the visitor's record could not be read, nothing sent fetch failed`]);
+    expect((await run(id, { read: down })).result).toEqual({ stopped: 'error', sends: {}, reported: false });
+    // The log of sends cannot be reached: nothing could stop a second copy, so nothing is sent.
+    const noLog = await run(id, { sendOnce: (key, send) => sendOnceWith(down, key, send) });
+    expect(noLog.result).toEqual({
+      sends: { 'ga4 qualify_lead': 'failed', 'ga4 close_convert_lead': 'failed', 'meta store_purchase': 'failed' },
+      reported: false,
+    });
+    expect(sent).toEqual([]);
+    expect(await ledger(id)).toEqual([]);
+
+    // The outcome stayed saved through all of that, so the next press reports it.
+    expect((await run(id)).result).toEqual({ sends: ONCE, reported: true });
+
+    // Now it is a reported sale. If the log of sends cannot be read, nothing is sent on a guess either.
+    const blind: Q = <T>(strings: TemplateStringsArray, ...values: unknown[]) =>
+      strings.join(' ').includes('tracking_sends') ? down<T>(strings, ...values) : db.q<T>(strings, ...values);
+    sent.length = 0;
+    expect((await run(id, { read: blind })).result).toEqual({ stopped: 'error', sends: {}, reported: true });
+    expect(sent).toEqual([]);
+  });
 });
 
 // ── The screen ──────────────────────────────────────────────────────────────
@@ -1211,6 +1901,16 @@ test.describe('the bookings screen', () => {
     for (const name of ['Showed', 'No-show', 'Cancelled']) await expect(mayas.getByRole('button', { name })).toBeVisible();
     await expect(mayas.locator('summary')).toHaveText('Bought');
 
+    // A recorded sale is not undone by one stray tap: its other outcomes are one press further away.
+    const carlos = row(page, 409);
+    await expect(carlos.getByRole('button', { name: 'Cancelled' })).toBeHidden();
+    await carlos.locator('summary', { hasText: 'Change outcome' }).click();
+    for (const name of ['Showed', 'No-show', 'Cancelled']) {
+      await expect(carlos.getByRole('button', { name })).toBeVisible();
+      await expect(carlos.getByRole('button', { name })).toHaveAttribute('aria-pressed', 'false');
+    }
+    await expect(page.locator('summary', { hasText: 'Change outcome' })).toHaveCount(sample.filter((b) => b.outcome === 'sold').length);
+
     // A reported sale, a sale paid online, an online order waiting to be matched.
     await expect(row(page, 409)).toContainText('Bought $2,149.00 · In showroom');
     await expect(row(page, 409)).toContainText(/Reported \$2,149\.00 on [A-Z][a-z]{2} \d{1,2}/);
@@ -1239,6 +1939,10 @@ test.describe('the bookings screen', () => {
     await expect(path.locator('li')).toHaveCount(3);
     await expect(path.locator('li').nth(0)).toHaveText(/^[A-Z][a-z]{2} \d{1,2}Instagram ad$/);
     await expect(path.locator('li').nth(1)).toHaveText(/^[A-Z][a-z]{2} \d{1,2}Google ad$/);
+    // Oldest first: the ad that brought him, then the email he booked from.
+    const carlosPath = row(page, 409).locator('details', { has: page.locator('summary', { hasText: 'Path' }) });
+    await carlosPath.locator('summary').click();
+    await expect(carlosPath.locator('li')).toHaveText([/Google ad$/, /Email$/]);
     // A staff booking with no arrivals has no path to open.
     await expect(row(page, 407).locator('summary', { hasText: 'Path' })).toHaveCount(0);
   });
@@ -1295,7 +1999,7 @@ test.describe('the bookings screen', () => {
       // The form may still be open from the press before.
       if (!(await r.getByLabel('Amount ($)').isVisible())) await r.locator('summary', { hasText: 'Bought' }).click();
       // Take away the browser's own checks, as a meddling visitor could.
-      await r.locator('form').last().evaluate((form) => {
+      await r.locator('form', { has: page.getByLabel('Amount ($)') }).evaluate((form) => {
         form.setAttribute('novalidate', '');
         for (const input of form.querySelectorAll('input')) {
           input.removeAttribute('pattern');
@@ -1360,9 +2064,10 @@ test.describe('the bookings screen', () => {
       await expect(page.getByText('Sample data')).toHaveCount(0);
       await expect(page.locator('table')).toHaveCount(0);
     }
-    // The links to the files stay, without a count, and without the sample.
-    await expect(page.getByRole('link', { name: 'Google Ads file (CSV)', exact: true })).toHaveAttribute('href', `${FILES}?format=google-ads&days=90`);
-    await expect(page.getByRole('link', { name: 'Data Manager file (CSV)', exact: true })).toHaveAttribute('href', `${FILES}?format=data-manager&days=90`);
+    // Showroom reporting is off here, so there are no files to offer: no link to either.
+    await expect(page.getByText('Showroom sales to Google and Meta: Off')).toBeVisible();
+    await expect(page.getByRole('link', { name: /file \(CSV\)/ })).toHaveCount(0);
+    await expect(page.locator(`a[href*="${FILES}"]`)).toHaveCount(0);
     // A result with no booking on screen to hang it on is shown at the top.
     await expect(page.getByRole('status').filter({ hasText: 'Saved' })).toHaveText('Saved');
   });
@@ -1437,17 +2142,20 @@ test.describe('downloading the files', () => {
     for (const typed of ['@', 'example.com', '6305550', '=SUM']) expect(body, typed).not.toContain(typed);
   });
 
-  test('a format it does not know is refused, and without a database it says so instead of sending an empty file', async ({ request }) => {
+  test('a format it does not know is refused, and with showroom reporting switched off there is no file of real sales', async ({ request }) => {
     for (const query of ['', '?format=xlsx', '?format=google-ads%0d%0a', '?demo=1']) {
       const res = await request.get(`${LOCAL}${FILES}${query}`, { maxRedirects: 0 });
       expect(res.status(), query).toBe(400);
       expect(await res.json()).toEqual({ ok: false, error: 'Pass ?format=google-ads or ?format=data-manager.' });
     }
-    for (const query of ['?format=google-ads', '?format=data-manager&days=7', '?format=google-ads&days=abc', '?format=google-ads&demo=true']) {
+    // The test server is not the live site and has no TRACK_STORE_SALES: the
+    // switch is off. Only the made-up sample (demo=1, exactly) can be downloaded.
+    for (const query of ['?format=google-ads', '?format=data-manager', '?format=data-manager&days=7', '?format=google-ads&days=abc', '?format=google-ads&demo=true']) {
       const res = await request.get(`${LOCAL}${FILES}${query}`, { maxRedirects: 0 });
-      expect(res.status(), query).toBe(503);
+      expect(res.status(), query).toBe(403);
       expect(res.headers()['content-disposition']).toBeUndefined();
-      expect(await res.text()).toBe('The sales could not be read. Try again in a minute.');
+      expect(res.headers()['cache-control']).toBe('no-store');
+      expect(await res.text()).toBe('Showroom sales are switched off, so there is no file to download.');
     }
   });
 });

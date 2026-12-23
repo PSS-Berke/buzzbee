@@ -3,7 +3,7 @@ import { isAdminAuthorized } from '@/lib/admin-auth';
 import { csvResponse } from '@/lib/csv';
 import { dataManagerFile, googleAdsFile } from '@/lib/offline-conversions';
 import { sampleSold } from '@/lib/outcome-sample';
-import { soldForExport } from '@/lib/outcomes';
+import { soldForExport, storeSalesOn } from '@/lib/outcomes';
 import { addDays, showroomToday } from '@/lib/slots';
 
 export const runtime = 'nodejs';
@@ -18,6 +18,11 @@ export const dynamic = 'force-dynamic';
 // `days` is how far back to look by sale date (90 unless given, 365 at most).
 // Staff only: proxy.ts asks for the admin password on every /api/admin address.
 // Downloading sends nothing anywhere. The owner uploads the file to Google.
+//
+// The files exist only while the owner has showroom reporting switched on
+// (TRACK_STORE_SALES=on, on the live site). They hold customers' hashed email
+// addresses and phone numbers, made for handing to Google: with the switch off
+// that is exactly what must not be made.
 
 const DEFAULT_DAYS = 90;
 const MAX_DAYS = 365;
@@ -43,10 +48,17 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ ok: false, error: 'Pass ?format=google-ads or ?format=data-manager.' }, { status: 400 });
   }
 
-  const now = new Date();
-  const today = showroomToday();
   // Made-up sales for checking the screen's links without a database. Never on the live site.
   const demo = process.env.VERCEL_ENV !== 'production' && params.get('demo') === '1';
+  if (!demo && !storeSalesOn()) {
+    return new NextResponse('Showroom sales are switched off, so there is no file to download.', {
+      status: 403,
+      headers: { 'Cache-Control': 'no-store' },
+    });
+  }
+
+  const now = new Date();
+  const today = showroomToday();
   const sales = demo
     ? sampleSold(now)
     : await soldForExport({ from: addDays(today, -daysFrom(params.get('days'))), to: today });

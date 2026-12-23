@@ -22,7 +22,7 @@ import type { Q } from './sql-types';
 export interface LinkedOrder {
   order_number: string;
   paid_at: Date;
-  /** What the goods cost: subtotal less discount, no tax or shipping. */
+  /** What the goods cost and was kept: subtotal less discount and refunds, no tax or shipping. */
   goods_cents: number;
 }
 
@@ -86,7 +86,13 @@ function isMissingTable(err: unknown): boolean {
  * It is there to stop one sale being reported twice: a guest who books, visits
  * and then pays on the website is already counted as a website order.
  *
- * The orders table is made the first time an order is saved. Until then there
+ * An order that was refunded in full is passed over: the guest did not buy
+ * online after all, and the row must not steer staff to "On the website". A
+ * part refund comes off the amount shown. Refunds are counted the way the
+ * orders screen counts them (lib/db.ts): every refund Stripe has not marked
+ * failed or canceled.
+ *
+ * The orders tables are made the first time an order is saved. Until then there
  * are no orders to find, which is what this answers.
  */
 export async function linkedOrders(q: Q, reservationIds: number[]): Promise<Map<number, LinkedOrder>> {
@@ -95,15 +101,22 @@ export async function linkedOrders(q: Q, reservationIds: number[]): Promise<Map<
   let rows: Array<LinkedOrder & { reservation_id: number }>;
   try {
     rows = await q<LinkedOrder & { reservation_id: number }>`
-      select r.id::int as reservation_id, w.order_number, w.paid_at,
-             (w.subtotal_cents - w.discount_cents)::int as goods_cents
+      select r.id::int as reservation_id, w.order_number, w.paid_at, w.goods_cents
         from reservations r
        cross join lateral (
-              select o.order_number, o.paid_at, o.subtotal_cents, o.discount_cents
+              select o.order_number, o.paid_at,
+                     (o.subtotal_cents - o.discount_cents - coalesce(back.cents, 0))::int as goods_cents
                 from web_orders o
+                left join lateral (
+                       select sum(f.amount_cents) as cents
+                         from web_order_refunds f
+                        where f.stripe_session_id = o.stripe_session_id
+                          and f.status not in ('failed', 'canceled')
+                     ) back on true
                where lower(o.email) = lower(r.email)
                  and o.paid_at > r.created_at
                  and o.paid_at <= r.created_at + interval '90 days'
+                 and (coalesce(back.cents, 0) = 0 or o.subtotal_cents - o.discount_cents - back.cents > 0)
                order by o.paid_at asc
                limit 1
             ) w
@@ -222,7 +235,7 @@ export interface SetOutcomeInput {
  *
  * What it never touches:
  * - `reported_cents`, the amount that went to Google and Meta. Only
- *   `markReported` writes it, once.
+ *   `markReported` and `markReportedFromLog` write it, once.
  * - `outcome_at`, when the first outcome was recorded. The window for reporting
  *   is counted from it (lib/outcome-shapes.ts REPORT_WINDOW_DAYS).
  * - `updated_at`, once a sale has been reported. From then on it stands for the
@@ -268,6 +281,61 @@ export async function markReported(q: Q, reservationId: number, cents: number): 
     returning reservation_id
   `;
   return rows.length > 0;
+}
+
+// The two reports that carry a sale, as the log of sends names them: Google
+// Analytics' close_convert_lead and Meta's store_purchase (lib/outcome-shapes.ts
+// plans them, and marks them `sale: true`). The log's `ref` for both is the
+// booking's id, as text.
+
+/**
+ * When Google or Meta first took this booking's sale, by the log of sends. Null
+ * when neither has, or when the log no longer holds it.
+ */
+export async function saleAcceptedAt(q: Q, reservationId: number): Promise<Date | null> {
+  const rows = await q<{ accepted_at: Date | null }>`
+    select min(last_at) as accepted_at
+      from tracking_sends
+     where ref = ${String(reservationId)}
+       and state = 'ok'
+       and ((platform = 'ga4' and event = 'close_convert_lead') or (platform = 'meta' and event = 'store_purchase'))
+  `;
+  return rows[0]?.accepted_at ?? null;
+}
+
+/**
+ * Catch up a booking whose sale reached Google or Meta without the amount being
+ * written on it (the database dropped out in the moment between the two). The
+ * log of sends says the sale was taken, so the amount on the booking becomes
+ * the reported amount, dated when the platform took it. Returns that amount, or
+ * null when there was nothing to catch up.
+ *
+ * Only a booking that has not been changed since that report was first tried
+ * is caught up: then the amount on the row is the amount that went out. If it
+ * was changed in between, nobody can say any more what the platform was told,
+ * and a guess must not be written down as fact. The screen does not get there:
+ * lib/outcome-steps.ts `saveSteps` runs this before every change it saves.
+ */
+export async function markReportedFromLog(q: Q, reservationId: number): Promise<number | null> {
+  const rows = await q<{ reported_cents: number }>`
+    update booking_outcomes o
+       set reported_cents = o.sale_cents, updated_at = taken.accepted_at
+      from (
+            select last_at as accepted_at, first_at as first_tried_at
+              from tracking_sends
+             where ref = ${String(reservationId)}
+               and state = 'ok'
+               and ((platform = 'ga4' and event = 'close_convert_lead') or (platform = 'meta' and event = 'store_purchase'))
+             order by last_at asc
+             limit 1
+           ) taken
+     where o.reservation_id = ${reservationId}::bigint
+       and o.reported_cents is null
+       and o.sale_cents is not null
+       and o.updated_at <= taken.first_tried_at
+    returning o.reported_cents
+  `;
+  return rows.length ? Number(rows[0].reported_cents) : null;
 }
 
 // ── Sales for Google's upload files ─────────────────────────────────────────

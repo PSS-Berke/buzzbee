@@ -8,9 +8,12 @@
 // - what staff may type (the amount, the sale date)
 // - when a sale happened, as a moment in time (showroom clocks, Chicago)
 // - which reports go out for one booking, and which must not
+// - what the screen says about where sales are being reported
 //
-// lib/outcome-queries.ts holds the SQL, lib/outcomes.ts does the sending.
+// lib/outcome-queries.ts holds the SQL, lib/outcome-steps.ts the steps of one
+// report, and lib/outcomes.ts hands both the live database and the real senders.
 
+import { sanitizeTouch, type Touch } from './attribution';
 import type { TrackingContextRow } from './marketing-db';
 import type { MetaVisitor } from './meta-server';
 import { metaContact } from './order-events';
@@ -220,7 +223,8 @@ const DAY_MS = 24 * 60 * 60 * 1000;
  * after 90 days. Past that, the log could no longer tell that "showed" had
  * already gone to Google. Reports stop five days before the log forgets, so a
  * booking is reported once and never again, however often its buttons are
- * pressed later.
+ * pressed later. Every line the log holds for a booking was written after its
+ * first outcome, so inside the window none of them has been cleared yet.
  */
 export const REPORT_WINDOW_DAYS = RETENTION.sendsDays - 5;
 
@@ -244,7 +248,11 @@ export interface ReportOutcome {
   /** YYYY-MM-DD. */
   sold_on: string | null;
   paid_via: PaidVia | null;
-  /** Set once a sale has gone to Google or Meta. From then on nothing more is sent. */
+  /**
+   * The amount of the sale, once Google or Meta has taken it. From then on that
+   * is the amount every report of this sale carries, whatever is corrected on
+   * the screen afterwards.
+   */
   reported_cents: number | null;
   /** When the first outcome was recorded. Never changes after that. */
   outcome_at: Date;
@@ -267,6 +275,11 @@ export interface ReportFacts {
   context: ReportContext | null;
   /** Null when staff have recorded nothing yet. */
   outcome: ReportOutcome | null;
+  /**
+   * For a sale that was already reported: the log of sends still holds the
+   * report that was accepted. Not asked, and not needed, for any other booking.
+   */
+  reportInLog?: boolean;
   now: Date;
 }
 
@@ -299,7 +312,11 @@ export interface ReportPlan {
    * that log is final.
    */
   skips: Array<{ platform: Platform; event: string; reason: string }>;
-  /** The amount a sale report carries, in cents. Kept on the booking once a sale report is accepted. */
+  /**
+   * The amount a sale report carries, in cents: the recorded amount, or for a
+   * sale that was already reported, the amount it was reported for. Kept on the
+   * booking once a sale report is accepted.
+   */
   saleCents?: number;
 }
 
@@ -310,14 +327,20 @@ export function saleOrderId(reservationId: number): string {
 
 /**
  * Decide what is reported to Google and Meta for one booking. Sends nothing
- * itself: lib/outcomes.ts carries the plan out.
+ * itself: lib/outcome-steps.ts carries the plan out, and the log of sends
+ * (lib/send-once.ts) lets each report through once.
  *
  * The rules, in the order they are checked:
  * - Nothing unless the owner switched showroom reporting on, on the live site.
- * - A booking whose sale was already reported is never reported again. Later
- *   changes on the screen correct our own record only.
  * - Only "showed" and "bought" are news. Bought counts as showed too.
  * - Nothing once the reporting window has passed (REPORT_WINDOW_DAYS).
+ * - A sale that Google or Meta already took stays open, inside the window, to
+ *   whatever has not gone out yet: a platform that refused it that day, or one
+ *   whose password was added later. It goes out for the amount that was
+ *   reported, so both platforms hold the same sale even if the amount on the
+ *   screen was corrected since. This leans on the log of sends to stop a second
+ *   copy, so it holds only while that log still has the accepted report. If it
+ *   does not, nothing more is sent for the booking.
  * - Nothing for a visitor who opted out, for a staff booking, or when no record
  *   of the visitor was saved with the booking: we could not know they agreed.
  * - Google Analytics: "showed" (qualify_lead), and for a showroom sale the sale
@@ -334,11 +357,18 @@ export function planReport(f: ReportFacts): ReportPlan {
   if (!f.production) return stop('not_live');
   const o = f.outcome;
   if (!o) return stop('no_outcome');
-  if (o.reported_cents !== null) return stop('already_reported');
-  if (o.outcome !== 'showed' && o.outcome !== 'sold') return stop('nothing_to_report');
+  const reportedCents = o.reported_cents;
+  const reported = reportedCents !== null;
+  // A sale that was reported and then changed to a no-show or a cancellation:
+  // what went out cannot be taken back, and nothing more goes out.
+  if (o.outcome !== 'showed' && o.outcome !== 'sold') return stop(reported ? 'already_reported' : 'nothing_to_report');
   if (f.now.getTime() - o.outcome_at.getTime() > REPORT_WINDOW_DAYS * DAY_MS) return stop('too_late');
+  // The log of sends is what tells "Meta has this sale" from "Meta never got
+  // it". If the accepted report is no longer in it, the log was cleared, and
+  // sending on its word could count the sale twice.
+  if (reported && !f.reportInLog) return stop('already_reported');
 
-  const saleCents = o.sale_cents;
+  const saleCents = reported ? reportedCents : o.sale_cents;
   const sale = o.outcome === 'sold' && o.paid_via === 'showroom' && validSaleCents(saleCents) && isRealDate(o.sold_on);
 
   // A platform with no password set is left alone entirely. Writing "skipped"
@@ -422,4 +452,42 @@ export function planReport(f: ReportFacts): ReportPlan {
   }
   if (sale && validSaleCents(saleCents) && plan.sends.some((s) => s.sale)) plan.saleCents = saleCents;
   return plan;
+}
+
+// ── What the screen says ────────────────────────────────────────────────────
+
+/** Where showroom sales are being reported right now. */
+export type ReportingState = 'off' | 'not_set_up' | 'google' | 'meta' | 'both';
+
+/**
+ * Whether showroom sales reach anybody, and whom. The switch alone is not
+ * enough: with no password for Google Analytics and none for Meta there is
+ * nobody to report to, and the screen must not say "On".
+ */
+export function reportingState(f: Pick<ReportFacts, 'switchOn' | 'production' | 'gaReady' | 'metaReady'>): ReportingState {
+  if (!f.switchOn || !f.production) return 'off';
+  if (f.gaReady && f.metaReady) return 'both';
+  if (f.gaReady) return 'google';
+  if (f.metaReady) return 'meta';
+  return 'not_set_up';
+}
+
+/** The word shown after "Showroom sales to Google and Meta:". */
+export const REPORTING_LABELS: Readonly<Record<ReportingState, string>> = {
+  off: 'Off',
+  not_set_up: 'Not set up',
+  google: 'Google only',
+  meta: 'Meta only',
+  both: 'On',
+};
+
+/**
+ * The arrivals saved with a booking, oldest first, cleaned the same way they
+ * were when they came in. The column is ours, but a row edited by hand or
+ * written by older code can hold anything, and one odd value must not take the
+ * whole screen of bookings down with it.
+ */
+export function storedPath(raw: unknown): Touch[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.map(sanitizeTouch).filter((t): t is Touch => Boolean(t));
 }

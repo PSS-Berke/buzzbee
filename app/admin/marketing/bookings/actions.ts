@@ -66,7 +66,8 @@ async function save(input: OutcomeInput, today: string): Promise<Status> {
 
   // Staff do not wait for Google and Meta. `reportOutcome` reads the saved row
   // itself, never throws, and sends each report once however often it is called,
-  // so a double press cannot report a sale twice.
+  // so a double press cannot report a sale twice. A report a platform refused
+  // earlier is tried again by this same call.
   after(() => reportOutcome(input.reservationId));
   revalidatePath(PATH);
   revalidatePath('/admin/marketing');
