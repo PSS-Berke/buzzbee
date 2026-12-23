@@ -1,10 +1,12 @@
 'use client';
 
+import { Fragment } from 'react';
 import { usePathname } from 'next/navigation';
 import Link from 'next/link';
 import Image from 'next/image';
 import { Phone, Mail, Facebook, Twitter, Instagram, MapPin, Clock, ArrowRight } from 'lucide-react';
 import EmailCaptureForm from '@/components/forms/EmailCaptureForm';
+import PrivacyChoices from '@/components/privacy/PrivacyChoices';
 import { elmhurstStore, formatAddress } from '@/data/store';
 
 const shopLinks = [
@@ -164,14 +166,24 @@ export default function Footer() {
             <h2 className="font-semibold mb-4 text-sm uppercase tracking-wider text-gray-400">Company</h2>
             <ul className="space-y-2">
               {companyLinks.map((link) => (
-                <li key={link.name}>
-                  <Link
-                    href={link.href}
-                    className="text-gray-300 hover:text-gold text-sm transition-colors"
-                  >
-                    {link.name}
-                  </Link>
-                </li>
+                <Fragment key={link.name}>
+                  <li>
+                    <Link
+                      href={link.href}
+                      className="text-gray-300 hover:text-gold text-sm transition-colors"
+                    >
+                      {link.name}
+                    </Link>
+                  </li>
+                  {/* The opt-out switch sits with the policy it belongs to. */}
+                  {link.href === '/privacy-policy' && (
+                    <li>
+                      <span className="text-gray-300 hover:text-gold text-sm transition-colors">
+                        <PrivacyChoices variant="link" />
+                      </span>
+                    </li>
+                  )}
+                </Fragment>
               ))}
             </ul>
           </nav>

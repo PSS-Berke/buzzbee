@@ -5,6 +5,16 @@ const nextConfig: NextConfig = {
   turbopack: {
     root: process.cwd(),
   },
+  async headers() {
+    return [
+      {
+        // The opt-out switch works with one click, so no other site may show
+        // this page inside a frame of its own and trick a visitor into pressing it.
+        source: '/privacy-choices',
+        headers: [{ key: 'Content-Security-Policy', value: "frame-ancestors 'self'" }],
+      },
+    ];
+  },
   async redirects() {
     return [
       {

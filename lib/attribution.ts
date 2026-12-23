@@ -1,24 +1,32 @@
 /**
- * Where a visitor came from, so every booking can say which ad (or search,
- * or link) brought that person to the site.
+ * Where a visitor came from, so every booking, order and signup can say which
+ * ad (or search, or link) brought that person to the site.
  *
- * The browser side (`captureTouch`, run once per page load by
- * AttributionCapture in the root layout) remembers two "touches" in
- * localStorage:
+ * The browser side (`captureArrival`, run once per page load, before the first
+ * event is sent) remembers three things in localStorage:
  * - first: the first time this browser reached the site (kept 90 days)
  * - last: the latest arrival that carried an ad click id, UTM tags or a
  *   referrer from another site
- * Every booking form sends both (`readAttribution`) with the booking. The
- * server cleans them (`sanitizeAttribution`), writes a one-line summary into
- * the reservation notes and shows a "Came from" row in the team email
- * (`describeAttribution`).
+ * - the path: every such arrival, oldest first, up to 20
+ * An arrival older than 90 days is dropped the next time the site is opened and
+ * is never sent. Every booking form, checkout and signup sends all three
+ * (`readAttribution`). The server cleans them (`sanitizeAttribution`), saves
+ * them next to the booking, order or signup, and shows a "Came from" row in the
+ * team email (`describeAttribution`).
  *
- * Nothing personal is kept: only ad tags, click ids, the referring site and
- * the landing page path (no query string).
+ * What is kept: ad tags, the referring site, the landing page path (no query
+ * string), and ad click ids. A click id is the ad platform's own id for one
+ * click, so it can point at one person. Click ids stay on the device and are
+ * sent to our server only with a booking, an order or a signup. While a visitor
+ * is opted out (our switch, Global Privacy Control, or a visit from Europe) no
+ * new click id is stored, and pressing the switch also forgets the ones stored
+ * before (`stripClickIds`). The tags and the referring site are still kept, so
+ * we still know which ad or link it was, only not which click. Nothing the
+ * visitor typed is kept here.
  */
 
-import { channelLabel } from './channels';
-import { CLICK_ID_KEYS, MAX_PATH_TOUCHES, STORAGE } from './tracking-config';
+import { channelLabel, isDirect, isPaymentReferrer } from './channels';
+import { CLICK_ID_KEYS, MAX_PATH_TOUCHES, STORAGE, TOUCH_MAX_AGE_DAYS, UTM_VOCAB } from './tracking-config';
 
 export interface Touch {
   utm_source?: string;
@@ -80,7 +88,8 @@ type TouchTextKey = Exclude<keyof Touch, 'owned'>;
 
 const FIRST_KEY = STORAGE.firstTouch;
 const LAST_KEY = STORAGE.lastTouch;
-const FIRST_TOUCH_DAYS = 90;
+const PATH_KEY = STORAGE.touches;
+const MAX_AGE_MS = TOUCH_MAX_AGE_DAYS * 24 * 60 * 60 * 1000;
 const MAX_LEN = 200;
 // Click ids run long, and a cut-off one matches no click.
 const MAX_CLICK_ID_LEN = 500;
@@ -93,8 +102,8 @@ CLICK_ID_KEYS satisfies readonly TouchTextKey[];
 
 const CLICK_IDS = new Set<string>(CLICK_ID_KEYS);
 
-// What a page load records from its address today. Step B1 widens this to
-// every key below, when the browser side learns the new ad platforms.
+// What a page load records from its address. The first ten stay first so a
+// touch saved before the newer keys existed reads back exactly as it was.
 const PARAM_KEYS = [
   'utm_source',
   'utm_medium',
@@ -106,12 +115,6 @@ const PARAM_KEYS = [
   'gbraid',
   'wbraid',
   'fbclid',
-] as const;
-
-// Everything a stored or submitted touch may hold. The first ten stay first so
-// a touch saved before the new keys existed reads back exactly as it was.
-const TOUCH_KEYS: readonly TouchTextKey[] = [
-  ...PARAM_KEYS,
   'msclkid',
   'ttclid',
   'twclid',
@@ -132,10 +135,26 @@ const TOUCH_KEYS: readonly TouchTextKey[] = [
   'ad_id',
   'placement',
   'site_source_name',
-  'referrer',
-  'landing',
-  'at',
-];
+] as const satisfies readonly TouchTextKey[];
+
+// A few platforms spell their parameter with capitals. Snapchat adds `ScCid`.
+const PARAM_SPELLINGS: Partial<Record<(typeof PARAM_KEYS)[number], string>> = { sccid: 'ScCid' };
+
+// The tags a marketer writes into a link, as opposed to the ids an ad platform adds.
+const UTM_KEYS = [
+  'utm_source',
+  'utm_medium',
+  'utm_campaign',
+  'utm_content',
+  'utm_term',
+  'utm_id',
+  'utm_source_platform',
+  'utm_creative_format',
+  'utm_marketing_tactic',
+] as const satisfies readonly TouchTextKey[];
+
+// Everything a stored or submitted touch may hold.
+const TOUCH_KEYS: readonly TouchTextKey[] = [...PARAM_KEYS, 'referrer', 'landing', 'at'];
 
 function clean(value: unknown, max = MAX_LEN): string | undefined {
   if (typeof value !== 'string') return undefined;
@@ -182,6 +201,21 @@ export function sanitizeAttribution(raw: unknown): Attribution | undefined {
 
 // ── Browser side ────────────────────────────────────────────────────────────
 
+// A device's clock can be off by hours (a wrong time zone), not by days.
+const CLOCK_SLACK_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * Younger than 90 days. A touch with no readable time cannot be shown to be that
+ * young, so it is treated as old. So is one dated more than a day ahead: the
+ * clock was wrong when it was stored, and trusting it would keep the touch for
+ * as long as the clock was ahead, on top of the 90 days.
+ */
+function fresh(t: Touch | undefined, now: number): t is Touch {
+  if (!t?.at) return false;
+  const age = now - Date.parse(t.at);
+  return Number.isFinite(age) && age <= MAX_AGE_MS && age > -CLOCK_SLACK_MS;
+}
+
 function readStored(key: string): Touch | undefined {
   try {
     const raw = localStorage.getItem(key);
@@ -199,62 +233,214 @@ function writeStored(key: string, touch: Touch) {
   }
 }
 
-function externalReferrer(): string | undefined {
+function removeStored(key: string) {
   try {
-    if (!document.referrer) return undefined;
-    const ref = new URL(document.referrer);
-    const host = ref.hostname.replace(/^www\./, '');
-    const self = window.location.hostname.replace(/^www\./, '');
-    if (host === self) return undefined;
-    // Coming back from Stripe's payment page is not a new arrival. Counting it as
-    // one would replace the ad that brought this buyer.
-    if (host === 'stripe.com' || host.endsWith('.stripe.com')) return undefined;
-    return `${ref.origin}${ref.pathname}`;
+    localStorage.removeItem(key);
   } catch {
-    return undefined;
+    /* storage unavailable: nothing was stored */
   }
 }
 
-/**
- * Record this page load as a touch if it is a new arrival. Call once per full
- * page load (client-side navigations keep the same URL tags and referrer).
- */
-export function captureTouch(): void {
-  if (typeof window === 'undefined') return;
+function readPath(): Touch[] {
+  try {
+    const raw = localStorage.getItem(PATH_KEY);
+    const list: unknown = raw ? JSON.parse(raw) : undefined;
+    if (!Array.isArray(list)) return [];
+    return list.map(sanitizeTouch).filter((t): t is Touch => Boolean(t));
+  } catch {
+    return [];
+  }
+}
+
+/** The latest arrivals are kept when there are too many. */
+function writePath(path: Touch[]) {
+  try {
+    localStorage.setItem(PATH_KEY, JSON.stringify(path.slice(-MAX_PATH_TOUCHES)));
+  } catch {
+    /* storage unavailable: attribution is best effort */
+  }
+}
+
+/** What this page's address says about where the visitor came from. */
+function readTags(): Touch {
   const params = new URLSearchParams(window.location.search);
-  const touch: Touch = {};
+  const tags: Touch = {};
   for (const k of PARAM_KEYS) {
-    const v = clean(params.get(k), CLICK_IDS.has(k) ? MAX_CLICK_ID_LEN : MAX_LEN);
-    if (v) touch[k] = v;
+    const other = PARAM_SPELLINGS[k];
+    const raw = params.get(k) ?? (other ? params.get(other) : null);
+    const v = CLICK_IDS.has(k) ? cleanClickId(raw) : clean(raw);
+    if (v) tags[k] = v;
   }
-  const referrer = externalReferrer();
-  if (referrer) touch.referrer = referrer;
-  const arrived = Object.keys(touch).length > 0;
-  touch.landing = clean(window.location.pathname);
-  touch.at = new Date().toISOString();
-
-  const first = readStored(FIRST_KEY);
-  const firstExpired =
-    !first?.at || Date.now() - Date.parse(first.at) > FIRST_TOUCH_DAYS * 24 * 60 * 60 * 1000;
-  // A direct visit (no tags, no referrer) still counts as the first touch.
-  if (!first || firstExpired) writeStored(FIRST_KEY, touch);
-  if (arrived) writeStored(LAST_KEY, touch);
+  return tags;
 }
 
+type Referrer = { from: 'nowhere' | 'this-site' | 'payment-page' } | { from: 'outside'; url: string };
+
+function readReferrer(): Referrer {
+  try {
+    if (!document.referrer) return { from: 'nowhere' };
+    const ref = new URL(document.referrer);
+    const host = ref.hostname.replace(/^www\./, '').toLowerCase();
+    const self = window.location.hostname.replace(/^www\./, '').toLowerCase();
+    if (host === self) return { from: 'this-site' };
+    // Coming back from a payment page (Stripe, Klarna, PayPal...) is not a new
+    // arrival. Counting it as one would replace the ad that brought this buyer.
+    if (isPaymentReferrer(host)) return { from: 'payment-page' };
+    // An app's link (android-app://...) has no web origin; keep its own form.
+    const origin = ref.origin && ref.origin !== 'null' ? ref.origin : `${ref.protocol}//${ref.host}`;
+    return { from: 'outside', url: `${origin}${ref.pathname}` };
+  } catch {
+    return { from: 'nowhere' };
+  }
+}
+
+/** A reload or the back button shows the same address again. That is not arriving again. */
+function isRepeatLoad(): boolean {
+  try {
+    const nav = performance.getEntriesByType('navigation')[0] as PerformanceNavigationTiming | undefined;
+    if (nav) return nav.type === 'reload' || nav.type === 'back_forward';
+    // Older phones only have the earlier form of the same answer: 1 is a reload, 2 is back or forward.
+    const kind = (performance as unknown as { navigation?: { type?: number } }).navigation?.type;
+    return kind === 1 || kind === 2;
+  } catch {
+    return false;
+  }
+}
+
+function recordArrival(): void {
+  const now = Date.now();
+  const tags = readTags();
+  // A visitor who has opted out (the page head worked that out, `window.__bb`):
+  // the ad platform's id for this one click is not kept. What is left still
+  // says which ad or link it was. Read from `window` here because lib/privacy.ts
+  // loads this file.
+  if (window.__bb?.optedOut) for (const k of CLICK_ID_KEYS) delete tags[k];
+  const referrer = readReferrer();
+  const tagged = Object.keys(tags).length > 0;
+  // Our own emails and printed pieces. They show up in the path, but must not
+  // take the credit from the ad that first brought the visitor.
+  const owned = tags.utm_source?.toLowerCase() === UTM_VOCAB.ownedSource;
+
+  const touch: Touch = { ...tags };
+  if (referrer.from === 'outside') touch.referrer = referrer.url;
+  const landing = clean(window.location.pathname);
+  if (landing) touch.landing = landing;
+  touch.at = new Date(now).toISOString();
+  if (owned) touch.owned = true;
+
+  // First: the first visit ever, replaced once it is 90 days old. A direct
+  // visit (no tags, no referrer) still counts as the first touch.
+  const first = readStored(FIRST_KEY);
+  if (!fresh(first, now)) writeStored(FIRST_KEY, touch);
+
+  // What is stored, with anything older than 90 days dropped.
+  const storedLast = readStored(LAST_KEY);
+  let last = fresh(storedLast, now) ? storedLast : undefined;
+  const storedPath = readPath();
+  let path = storedPath.filter((t) => fresh(t, now));
+  let lastChanged = false;
+  let pathChanged = path.length !== storedPath.length;
+  if (storedLast && !last) removeStored(LAST_KEY);
+
+  // A browser that was here before the path was kept: start it from the two
+  // arrivals that were.
+  if (!path.length) {
+    const known: Touch[] = [];
+    if (fresh(first, now) && !isDirect(first)) known.push(first);
+    if (last && !known.some((t) => sameArrival(t, last as Touch))) known.push(last);
+    if (known.length) {
+      path = known;
+      pathChanged = true;
+    }
+  }
+
+  const cameFromSomewhere = tagged || referrer.from === 'outside';
+  if (cameFromSomewhere && !isRepeatLoad()) {
+    if (referrer.from === 'this-site') {
+      // A tagged link on one of our own pages (the Instagram bio page tags its
+      // buttons). The visitor is already here, so this is not a new arrival and
+      // must not replace the ad that brought them. It only says where the visit
+      // came from when nothing else does.
+      if (!owned) {
+        if (!last) {
+          last = touch;
+          path = [...path, touch];
+          lastChanged = pathChanged = true;
+        } else if (isDirect(last)) {
+          const before = last;
+          const filled: Touch = { ...last };
+          for (const k of UTM_KEYS) if (tags[k]) filled[k] = tags[k];
+          path = path.map((t) => (sameArrival(t, before) ? { ...t, ...filled } : t));
+          last = filled;
+          lastChanged = pathChanged = true;
+        }
+      }
+    } else {
+      // A real arrival joins the path. Unless it is one of our own links, it is
+      // also the new "last".
+      path = [...path, touch];
+      pathChanged = true;
+      if (!owned) {
+        last = touch;
+        lastChanged = true;
+      }
+    }
+  }
+
+  if (lastChanged && last) writeStored(LAST_KEY, last);
+  if (pathChanged) writePath(path);
+}
+
+let arrivalRecorded = false;
+
 /**
- * The name the rest of the tracking code uses for `captureTouch`. Step B1 makes
- * this the real one (safe to call more than once per page load) and keeps
- * `captureTouch` as the old name for it.
+ * Look at this page load and, if the visitor has just arrived from somewhere,
+ * remember it. Safe to call any number of times: it acts once per full page load
+ * (moving between pages inside the site keeps the same tags and referrer).
+ *
+ * What counts as arriving:
+ * - an address with ad tags or a click id, or a referrer from another site
+ * - never a referrer from a payment page, by itself
+ * - never a reload or the back button
+ * - a tagged link on our own pages only fills in a visit that had no source
+ * - one of our own links (utm_source=busby) joins the path but never becomes "last"
+ * - for a visitor who has opted out, the click id is left out, so an address
+ *   with a click id and nothing else is not an arrival
  */
 export function captureArrival(): void {
-  captureTouch();
+  if (typeof window === 'undefined' || arrivalRecorded) return;
+  arrivalRecorded = true;
+  try {
+    recordArrival();
+  } catch {
+    /* attribution is best effort and must never break a page */
+  }
 }
 
-/** Both touches, for a booking form to send with the booking. */
+/** The older name for `captureArrival`. */
+export function captureTouch(): void {
+  captureArrival();
+}
+
+/**
+ * Where this visitor came from, for a form to send with a booking, an order or a
+ * signup: the first arrival, the latest one, and the path between them. Nothing
+ * older than 90 days is returned.
+ */
 export function readAttribution(): Attribution {
+  // A form on the landing page can ask before anything else has run.
+  captureArrival();
+  const now = Date.now();
   const first = readStored(FIRST_KEY);
   const last = readStored(LAST_KEY);
-  return { ...(first ? { first } : {}), ...(last ? { last } : {}) };
+  const path = readPath()
+    .filter((t) => fresh(t, now))
+    .slice(-MAX_PATH_TOUCHES);
+  return {
+    ...(fresh(first, now) ? { first } : {}),
+    ...(fresh(last, now) ? { last } : {}),
+    ...(path.length ? { path } : {}),
+  };
 }
 
 function withoutClickIds(t: Touch): Touch {
@@ -264,8 +450,10 @@ function withoutClickIds(t: Touch): Touch {
 }
 
 /**
- * Forget the ad click ids this browser has stored. Run when a visitor opts out:
- * a click id is what lets an ad platform tie a later booking to one person's click.
+ * Forget the ad click ids this browser has stored. Run when a visitor presses
+ * the opt-out switch: a click id is what lets an ad platform tie a later booking
+ * to one person's click. While the opt-out stands, `captureArrival` stores no
+ * new one.
  */
 export function stripClickIds(): void {
   if (typeof window === 'undefined') return;
@@ -274,14 +462,14 @@ export function stripClickIds(): void {
     if (touch) writeStored(key, withoutClickIds(touch));
   }
   try {
-    const raw = localStorage.getItem(STORAGE.touches);
+    const raw = localStorage.getItem(PATH_KEY);
     const list: unknown = raw ? JSON.parse(raw) : undefined;
     if (!Array.isArray(list)) return;
     const kept = list
       .map(sanitizeTouch)
       .filter((t): t is Touch => Boolean(t))
       .map(withoutClickIds);
-    localStorage.setItem(STORAGE.touches, JSON.stringify(kept));
+    localStorage.setItem(PATH_KEY, JSON.stringify(kept));
   } catch {
     /* storage unavailable or unreadable: nothing usable is stored */
   }

@@ -34,6 +34,7 @@ const ROUTES = [
   '/warranty',
   '/terms',
   '/privacy-policy',
+  '/privacy-choices',
 ];
 
 const SEVERE_IMPACTS = new Set(['critical', 'serious']);
@@ -101,6 +102,19 @@ test('axe: cart drawer open', async ({ page }) => {
   await page.goto('/');
   await page.getByRole('button', { name: /shopping cart/i }).first().click();
   await page.getByRole('dialog', { name: /your cart/i }).waitFor();
+  const violations = await severeViolations(page);
+  expect(violations, report(violations)).toEqual([]);
+});
+
+test('axe: privacy choices dialog open', async ({ page }) => {
+  await page.goto('/');
+  const link = page.getByRole('contentinfo').getByRole('button', { name: 'Your privacy choices' });
+  const dialog = page.getByRole('dialog', { name: 'Your privacy choices' });
+  // Retried because the button only works once the page has hydrated.
+  await expect(async () => {
+    await link.click();
+    await expect(dialog).toBeVisible({ timeout: 1_000 });
+  }).toPass();
   const violations = await severeViolations(page);
   expect(violations, report(violations)).toEqual([]);
 });

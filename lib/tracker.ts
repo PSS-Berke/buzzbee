@@ -1,21 +1,28 @@
 import { captureArrival } from './attribution';
-import { LIVE_HOST_RE, STORAGE } from './tracking-config';
+import { bbState } from './privacy';
+import { GA_RESERVED_EVENTS, LIVE_HOST_RE, STORAGE } from './tracking-config';
 
 /**
  * The one door every browser event goes through on its way to Google and Meta.
  *
- * What this module will do (Step B1 fills it in): decide once per page load
- * whether anything may be sent (live site, not staff, not opted out), refuse
- * event names Google collects by itself, make sure the visitor's arrival is
- * recorded before the first event, and tell the on-page debug list about every
- * event. Off the live site each event is printed to the console instead, as
- * `[tracking preview] <dest> <name> <json>`, so it can be checked without adding
- * fake numbers to the live ad data.
+ * It decides, from the switches the page head worked out (`window.__bb`,
+ * lib/head-snippet.ts), whether an event may be sent at all: only on the live
+ * site, never from a staff browser, never for a visitor who opted out. It
+ * refuses event names Google collects by itself, makes sure the visitor's
+ * arrival is recorded before the first event, and tells the on-page debug list
+ * about every event.
  *
- * Step A (foundation): the signatures are final. The bodies do exactly what
- * lib/track.ts does today, so calling them changes nothing: on mybusby.com the
- * event goes to `window.gtag` / `window.fbq`, anywhere else it is printed.
- * Opt-out and staff are not looked at yet.
+ * Whenever an event is not sent it is printed to the console instead, so it can
+ * be checked without adding fake numbers to the live ad data:
+ *   [tracking preview] google <name> <json>    a preview or a local run
+ *   [tracking preview] meta <name> <json>
+ *   [tracking preview] skipped <name> <json>   opted out, or a staff browser
+ *
+ * Every event must go through here. The only direct calls to the Google tag and
+ * the Meta pixel that belong anywhere else are not events: the page head starts
+ * the tags (lib/head-snippet.ts), and the opt-out switch tells both to stop the
+ * moment it is pressed (lib/privacy.ts `setOptOut`). Those consent calls live
+ * there because this file loads lib/privacy.ts, so it cannot be loaded by it.
  */
 
 declare global {
@@ -43,9 +50,13 @@ export function isLiveSite(): boolean {
   return typeof window !== 'undefined' && LIVE_HOST_RE.test(window.location.hostname);
 }
 
-/** May Google and Meta tags run on this page? Placeholder until Step B1: the same answer as `isLiveSite`. */
+/**
+ * May Google and Meta tags run on this page? Only when the page head said so:
+ * the live site, not a staff browser, not opted out. If that script did not
+ * run, the answer is no.
+ */
 export function tagsAllowed(): boolean {
-  return isLiveSite();
+  return typeof window !== 'undefined' && window.__bb?.tags === true;
 }
 
 /** A random id in the usual 8-4-4-4-12 form. */
@@ -98,29 +109,113 @@ export function ensureArrival(): void {
   }
 }
 
+// ── The debug list ──────────────────────────────────────────────────────────
+
+const RECENT_MAX = 50;
+// Replaced, never changed in place, so a list on screen can tell when it moved.
+let recent: readonly SentEvent[] = [];
 const listeners = new Set<(e: SentEvent) => void>();
 
 function tell(dest: Dest, name: string, params: Params) {
+  const event: SentEvent = { dest, name, params, at: Date.now() };
+  recent = [...recent.slice(-(RECENT_MAX - 1)), event];
   for (const listener of listeners) {
     try {
-      listener({ dest, name, params, at: Date.now() });
+      listener(event);
     } catch {
       /* a broken listener must not stop an event */
     }
   }
 }
 
+/** Be told about every event as it is sent (the on-page debug list). Returns the way to stop. */
+export function subscribe(listener: (e: SentEvent) => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+/**
+ * The last 50 events of this page load, oldest first. The debug list opens after
+ * the first events have gone out, and reads them from here.
+ */
+export function recentEvents(): readonly SentEvent[] {
+  return recent;
+}
+
+const DEBUG_CHANGED = 'bb-debug-changed';
+
+/** Is the on-page debug list switched on? The page head sets the flag from `?bb_debug=1`, never for a customer on the live site. */
+export function debugOn(): boolean {
+  try {
+    return typeof window !== 'undefined' && sessionStorage.getItem(STORAGE.debug) === '1';
+  } catch {
+    return false;
+  }
+}
+
+/** Switch the debug list off for this tab. */
+export function closeDebug(): void {
+  try {
+    sessionStorage.removeItem(STORAGE.debug);
+  } catch {
+    /* storage blocked: there was no flag to clear */
+  }
+  if (typeof window !== 'undefined') window.dispatchEvent(new Event(DEBUG_CHANGED));
+}
+
+/** Be told when the debug list is switched off. Returns the way to stop. */
+export function subscribeDebug(onChange: () => void): () => void {
+  window.addEventListener(DEBUG_CHANGED, onChange);
+  return () => window.removeEventListener(DEBUG_CHANGED, onChange);
+}
+
+// ── Sending ─────────────────────────────────────────────────────────────────
+
+const RESERVED = new Set<string>(GA_RESERVED_EVENTS);
+
+/**
+ * What to do with one event: send it, or print it. Opted-out and staff browsers
+ * print under `skipped`, so a test can see that nothing would have been sent.
+ */
+function route(): 'send' | 'skipped' | 'preview' {
+  if (tagsAllowed()) return 'send';
+  const state = bbState();
+  return state.optedOut || state.internal ? 'skipped' : 'preview';
+}
+
+function preview(dest: Dest, name: string, params: Params) {
+  console.info(`[tracking preview] ${dest} ${name} ${JSON.stringify(params)}`);
+}
+
 /** Send one event to Google Analytics (and through it to Google Ads). */
 export function google(name: string, params: Params = {}): void {
   if (typeof window === 'undefined') return;
-  if (isLiveSite()) window.gtag?.('event', name, params);
-  else console.info('[tracking preview] google', name, JSON.stringify(params));
-  tell('google', name, params);
+  if (RESERVED.has(name)) {
+    // Google counts these by itself. Our own copy would count each one twice.
+    if (!isLiveSite()) console.error(`[tracking] "${name}" is collected by Google itself, so it was not sent`);
+    return;
+  }
+  ensureArrival();
+  const to = route();
+  if (to === 'send') {
+    window.gtag?.('event', name, params);
+    tell('google', name, params);
+  } else {
+    const dest: Dest = to === 'skipped' ? 'skipped' : 'google';
+    preview(dest, name, params);
+    tell(dest, name, params);
+  }
 }
 
-/** Hand Google the hashed contact details that go with the next conversion. Live site only. */
+/**
+ * Hand Google the hashed contact details that go with the next conversion. Only
+ * when tags may run: an opted-out visitor's details never reach the page's tags.
+ */
 export function googleUserData(data?: Params): void {
-  if (data && isLiveSite()) window.gtag?.('set', 'user_data', data);
+  if (!data || !Object.keys(data).length || !tagsAllowed()) return;
+  window.gtag?.('set', 'user_data', data);
 }
 
 /**
@@ -129,15 +224,20 @@ export function googleUserData(data?: Params): void {
  */
 export function meta(name: string, params: Params, opts: { eventId?: string; custom?: boolean } = {}): void {
   if (typeof window === 'undefined') return;
+  ensureArrival();
   const shown = opts.eventId ? { ...params, eventID: opts.eventId } : params;
-  if (isLiveSite()) {
+  const to = route();
+  if (to === 'send') {
     const kind = opts.custom ? 'trackCustom' : 'track';
+    // The pixel reads a fourth argument even when it is undefined, so leave it off.
     if (opts.eventId) window.fbq?.(kind, name, params, { eventID: opts.eventId });
     else window.fbq?.(kind, name, params);
+    tell('meta', name, shown);
   } else {
-    console.info('[tracking preview] meta', name, JSON.stringify(shown));
+    const dest: Dest = to === 'skipped' ? 'skipped' : 'meta';
+    preview(dest, name, shown);
+    tell(dest, name, shown);
   }
-  tell('meta', name, shown);
 }
 
 /**
@@ -155,12 +255,4 @@ export function firstTime(key: string): boolean {
   } catch {
     return true;
   }
-}
-
-/** Be told about every event as it is sent (the on-page debug list). Returns the way to stop. */
-export function subscribe(listener: (e: SentEvent) => void): () => void {
-  listeners.add(listener);
-  return () => {
-    listeners.delete(listener);
-  };
 }
