@@ -1,3 +1,7 @@
+import { elmhurstStore, formatAddress } from '@/data/store';
+import { studioGoProduct } from '@/data/products';
+import { firmnessAnswer, priceAnswer, usd } from '@/lib/site-facts';
+
 export interface FAQ {
   question: string;
   answer: string;
@@ -6,6 +10,36 @@ export interface FAQ {
 
 export const faqs: FAQ[] = [
   {
+    question: "How much does a Busby mattress cost?",
+    answer: priceAnswer(),
+    link: { text: "Shop all mattresses", href: "/products" },
+  },
+  {
+    question: "How firm are Busby mattresses?",
+    answer: firmnessAnswer(),
+    link: { text: "Shop by feel", href: "/shop-by-feel" },
+  },
+  {
+    question: "Where can I try a Busby mattress near Chicago?",
+    answer: `At our showroom in the western suburbs: ${formatAddress(elmhurstStore.address)}, with free parking on site. Prices there are the same as online.`,
+    link: { text: "See the showroom", href: "/locations/elmhurst" },
+  },
+  {
+    question: "How do I book a showroom visit?",
+    answer: `Pick a time online, at least a day ahead, and a Sleep Guide will meet you at the door. The fitting is free and there is no obligation to buy. You can also call us at ${elmhurstStore.phone}.`,
+    link: { text: "Book a free fitting", href: "/appointment" },
+  },
+  {
+    question: "What is Studio Go?",
+    answer: `Studio Go is our online special: an all-foam, medium-firm queen mattress for ${usd(studioGoProduct.price)}, made in the USA. It is sold only on our website. Pick it up at our Elmhurst showroom or have it delivered free.`,
+    link: { text: "See Studio Go", href: "/products/studio-go" },
+  },
+  {
+    question: "Do you offer financing?",
+    answer:
+      "Yes. We offer flexible payment options through Afterpay and Klarna on eligible orders.",
+  },
+  {
     question: "How long will it take to receive my mattress?",
     answer:
       "Busby mattresses are made to order, with typical delivery in 5–7 business days. Studio Go, our online special, is ready for pickup in 72 hours or delivered in 96.",
@@ -13,7 +47,7 @@ export const faqs: FAQ[] = [
   {
     question: "Where are Busby mattresses made?",
     answer:
-      "All Busby mattresses are made in the USA. Our mattresses are crafted in Chicago and manufactured in Wisconsin.",
+      "Our adult mattresses are made in Wisconsin, in the USA.",
   },
   {
     question: "Do you offer expedited shipping?",

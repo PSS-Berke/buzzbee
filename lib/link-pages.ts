@@ -29,7 +29,6 @@ export const PAGES_OFF_THE_SITEMAP: readonly string[] = [
   '/book-a-fitting',
   '/virtual-consultation',
   '/studio-go',
-  '/studio',
   '/shop/sleep-accessories',
   '/linkinbio',
   '/press',

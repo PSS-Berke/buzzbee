@@ -1,7 +1,7 @@
 import type { Metadata } from 'next';
 import Link from 'next/link';
 import Image from 'next/image';
-import { Quote, BookOpen, Search, Compass, ArrowRight } from 'lucide-react';
+import { BookOpen, Search, Compass, ArrowRight } from 'lucide-react';
 import { SITE_URL } from '@/lib/site';
 import EmailCaptureForm from '@/components/forms/EmailCaptureForm';
 import PrivacyChoices from '@/components/privacy/PrivacyChoices';
@@ -113,14 +113,15 @@ export default function SleepGuidePage() {
               </p>
             </div>
 
-            <div className="relative aspect-[4/5] rounded-3xl overflow-hidden bg-gradient-to-br from-gray-100 to-gray-200 border border-gold/20">
-              <div className="absolute inset-0 flex items-center justify-center text-center p-8">
-                <div>
-                  <BookOpen className="w-12 h-12 text-gold mx-auto mb-3" />
-                  <p className="text-navy font-semibold">[REPLACE: Hero bedroom photo]</p>
-                  <p className="text-sm text-gray-600 mt-1">Real bedroom, late-morning light</p>
-                </div>
-              </div>
+            <div className="relative aspect-[4/5] rounded-3xl overflow-hidden bg-gray-100 border border-gold/20">
+              <Image
+                src="/images/products/new photos/i-want-you-to-put-this-mattress-in-a-high-rise-som.png"
+                alt="Busby mattress in a sunlit bedroom overlooking the Chicago skyline"
+                fill
+                className="object-cover"
+                sizes="(max-width: 1024px) 100vw, 50vw"
+                priority
+              />
             </div>
           </div>
         </div>
@@ -167,25 +168,6 @@ export default function SleepGuidePage() {
               );
             })}
           </div>
-        </div>
-      </section>
-
-      {/* A4 — Attributed quote */}
-      <section className="py-20 md:py-24 bg-white border-y border-gold/10">
-        <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 text-center">
-          <Quote className="w-10 h-10 text-gold mx-auto mb-6" />
-          <p className="text-xl md:text-2xl font-serif italic text-navy leading-relaxed mb-6">
-            “I’d tried four other online mattresses before Busby. The one that finally let me stop
-            waking up at 4 a.m. with a sore lower back. I should have started here.”
-          </p>
-          <p className="text-sm text-gray-600">
-            <span className="font-semibold text-navy">— [Jenna], [Oak Park]</span>
-            <span className="mx-2">·</span>side sleeper
-            <span className="mx-2">·</span>Busby Slumber
-            <span className="ml-2 text-[10px] uppercase tracking-wider text-gold-dark">
-              Placeholder
-            </span>
-          </p>
         </div>
       </section>
 
@@ -246,8 +228,8 @@ export default function SleepGuidePage() {
                 mattress, and why most people never get one.
               </p>
               <p>
-                Too many middlemen. Too much markup. Too little transparency. So we built our own
-                factory in the USA and went back to the fundamentals.
+                Too many middlemen. Too much markup. Too little transparency. So we went back to
+                the fundamentals and built our mattresses in the USA.
               </p>
               <p>
                 If you’re shopping for a mattress — Busby or otherwise — this guide is the one we

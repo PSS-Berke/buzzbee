@@ -1,5 +1,6 @@
 import type { Metadata, Viewport } from "next";
 import { SITE_URL } from "@/lib/site";
+import { elmhurstStore } from "@/data/store";
 import localFont from "next/font/local";
 import "./globals.css";
 import Header from "@/components/layout/Header";
@@ -105,10 +106,10 @@ const organizationSchema = {
   url: SITE_URL,
   logo: `${SITE_URL}/logo-busby-footer.svg`,
   description: 'Premium American-made mattresses handcrafted with 25+ years of expertise.',
-  telephone: '+18443753376',
+  telephone: elmhurstStore.phoneE164,
   contactPoint: {
     '@type': 'ContactPoint',
-    telephone: '+18443753376',
+    telephone: elmhurstStore.phoneE164,
     contactType: 'customer service',
     areaServed: 'US',
     availableLanguage: 'English',

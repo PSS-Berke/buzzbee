@@ -50,8 +50,8 @@ const reasons = [
     body: 'Your guide is there to help you choose. Prices are the same as online whether you buy or not.',
   },
   {
-    title: 'Made by us, in the USA',
-    body: 'Busby beds are built in our own USA factory, so your guide can tell you what is actually inside them.',
+    title: 'Made in Wisconsin',
+    body: 'Busby beds are built in the Midwest, not imported, and your guide can tell you what is actually inside them.',
   },
 ];
 

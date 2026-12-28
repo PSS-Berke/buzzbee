@@ -66,12 +66,18 @@ export async function generateMetadata({ params }: ProductPageProps) {
     };
   }
 
+  // The crib mattress's type already ends in "Mattress".
+  const kind = /mattress$/i.test(product.type) ? product.type : `${product.type} Mattress`;
+  const title = isStudioGo(product)
+    ? `${product.name} | $${product.price} Queen ${kind} | Busby`
+    : `${product.name} | American-Made ${kind} | Busby`;
+
   return {
-    title: `${product.name} | American-Made ${product.type} Mattress | Busby`,
+    title,
     description: product.description,
     keywords: [
       product.name,
-      `${product.type} mattress`,
+      kind.toLowerCase(),
       'American made mattress',
       'USA mattress',
       ...product.bestFor,
@@ -80,7 +86,7 @@ export async function generateMetadata({ params }: ProductPageProps) {
       canonical: `/products/${slug}`,
     },
     openGraph: {
-      title: `${product.name} | American-Made ${product.type} Mattress | Busby`,
+      title,
       description: product.description,
       url: `${SITE_URL}/products/${slug}`,
       images: product.images[0]

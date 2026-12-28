@@ -1,7 +1,7 @@
 import { Check, X } from 'lucide-react';
 
 const comparisons = [
-  { ours: 'Handcrafted in our USA factory', theirs: 'Mass-produced overseas' },
+  { ours: 'Handcrafted in Wisconsin, USA', theirs: 'Mass-produced overseas' },
   { ours: 'Better sourced materials', theirs: 'Mystery materials from unknown sources' },
   { ours: 'Direct-to-consumer pricing', theirs: 'Retail markup built into the price' },
   { ours: 'Expert craftspeople with 25+ years', theirs: 'Anonymous assembly lines' },
@@ -73,7 +73,7 @@ export default function TheDifference() {
 
         <div className="mt-12 text-center">
           <p className="text-lg text-gray-600 mb-6">
-            Made in our own factory. <span className="font-semibold text-navy">Sold directly to you.</span>
+            Made in Wisconsin. <span className="font-semibold text-navy">Sold directly to you.</span>
             <br />
             <span className="text-navy font-semibold">No shortcuts. No hype. Just real comfort.</span>
           </p>
