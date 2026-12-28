@@ -3,8 +3,8 @@ import { Clock, Layers, MonitorSmartphone, Tag, Moon, CalendarCheck } from 'luci
 const tiles = [
   {
     icon: Clock,
-    title: 'Open whenever you are',
-    body: 'The showroom is open 24/7 — just text to enter. Stop in at 11 a.m. or 11 p.m. We’re staffed Mon–Thu, 10 AM–2 PM.',
+    title: 'Two ways to visit',
+    body: 'Walk in Monday through Thursday, 10 AM–2 PM, when we’re staffed. Or book a time between 9 AM and 7 PM, and a Sleep Guide will meet you at the door.',
   },
   {
     icon: Layers,

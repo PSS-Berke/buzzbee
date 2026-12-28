@@ -320,7 +320,7 @@ export default function CompareClient() {
                 <p className="font-heading text-sm font-semibold uppercase tracking-widest text-gold">Elmhurst showroom</p>
                 <p className="mt-1 text-xl font-semibold">Feel the difference in person.</p>
                 <p className="mt-1 text-white/80">
-                  Try {inShowroom.map(shortName).join(', ')} side by side. Book a free fitting, or stop by anytime — we&rsquo;re open 24/7.
+                  Try {inShowroom.map(shortName).join(', ')} side by side. Book a free fitting and a Sleep Guide will meet you at the door.
                 </p>
               </div>
               {/* "?try=" ticks these beds on the booking form. A list that came from

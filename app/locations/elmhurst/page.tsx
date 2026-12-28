@@ -10,13 +10,13 @@ import GettingHere from '@/components/locations/GettingHere';
 import LocationFAQ from '@/components/locations/LocationFAQ';
 
 export const metadata: Metadata = {
-  title: 'Mattress Store in Elmhurst, IL — Busby Showroom, Open 24/7',
-  description: `Try Busby mattresses side-by-side at our 24/7 showroom at ${formatAddress(elmhurstStore.address)} — just text to enter. Staffed Mon–Thu 10 AM–2 PM. Serving Elmhurst, Oak Brook, Hinsdale, and the western Chicago suburbs. American-made, 100-night trial.`,
+  title: 'Mattress Store in Elmhurst, IL | Busby Showroom by Appointment',
+  description: `Try Busby mattresses side-by-side at our showroom at ${formatAddress(elmhurstStore.address)}. Staffed Mon–Thu 10 AM–2 PM, and by appointment 9 AM–7 PM daily. Serving Elmhurst, Oak Brook, Hinsdale, and the western Chicago suburbs. American-made, 100-night trial.`,
   alternates: { canonical: '/locations/elmhurst' },
   openGraph: {
-    title: 'Mattress Store in Elmhurst, IL — Busby Showroom, Open 24/7',
+    title: 'Mattress Store in Elmhurst, IL | Busby Showroom by Appointment',
     description:
-      'Try Busby mattresses side-by-side at our Elmhurst showroom. Open 24/7 — just text to enter.',
+      'Try Busby mattresses side-by-side at our Elmhurst showroom. Staffed Mon–Thu 10 AM–2 PM, and by appointment 9 AM–7 PM daily.',
     url: `${SITE_URL}/locations/elmhurst`,
     type: 'website',
   },
@@ -44,26 +44,16 @@ const localBusinessSchema = {
     latitude: elmhurstStore.geo.lat,
     longitude: elmhurstStore.geo.lng,
   },
-  openingHoursSpecification: [
-    {
-      '@type': 'OpeningHoursSpecification',
-      dayOfWeek: [
-        'Monday',
-        'Tuesday',
-        'Wednesday',
-        'Thursday',
-        'Friday',
-        'Saturday',
-        'Sunday',
-      ],
-      opens: '00:00',
-      closes: '23:59',
-    },
-  ],
+  openingHoursSpecification: elmhurstStore.openingHours?.map(({ day, opens, closes }) => ({
+    '@type': 'OpeningHoursSpecification',
+    dayOfWeek: day,
+    opens,
+    closes,
+  })),
   areaServed: ['Elmhurst', 'Oak Brook', 'Hinsdale', 'Chicago', 'DuPage County'],
   priceRange: '$$$',
   description:
-    'Busby mattress showroom in Elmhurst, IL. Open 24/7 — just text to enter. Staffed Mon–Thu 10 AM–2 PM. Try American-made Busby mattresses side-by-side, same prices as online.',
+    'Busby mattress showroom in Elmhurst, IL. Staffed Mon–Thu 10 AM–2 PM, and by appointment 9 AM–7 PM daily. Try American-made Busby mattresses side-by-side, same prices as online.',
   hasMap: elmhurstStore.mapsLink,
   parentOrganization: {
     '@type': 'Organization',
