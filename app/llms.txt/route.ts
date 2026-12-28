@@ -39,6 +39,7 @@ export function GET(): Response {
     `- Name: ${elmhurstStore.name}`,
     `- Address: ${formatAddress(elmhurstStore.address)}`,
     `- Hours: ${elmhurstStore.hours}`,
+    '- Sleep Guide visits: by appointment, any day, 9 AM–7 PM',
     `- Phone: ${elmhurstStore.phone}`,
     `- Email: ${elmhurstStore.email}`,
     `- [Book a free mattress fitting](${SITE_URL}/appointment)`,

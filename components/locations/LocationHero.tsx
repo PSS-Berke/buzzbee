@@ -20,11 +20,11 @@ export default function LocationHero() {
         </div>
 
         <h1 className="text-4xl md:text-6xl font-serif leading-tight mb-4">
-          A showroom <span className="text-gold">built around you</span>.
+          A showroom that&rsquo;s <span className="text-gold">always open</span>.
         </h1>
         <p className="text-lg md:text-xl text-gray-300 max-w-2xl leading-relaxed mb-12">
-          Try Busby mattresses in person. We&rsquo;re staffed Mon–Thu, 10 AM–2 PM, or book a
-          time between 9 AM and 7 PM and a Sleep Guide will meet you at the door.
+          Try Busby mattresses 24/7 — just text to enter. We&rsquo;re staffed Mon–Thu,
+          10 AM–2 PM, and you can book a Sleep Guide any day, 9 AM–7 PM.
         </p>
 
         <div className="relative aspect-[16/9] w-full rounded-2xl overflow-hidden border border-gold/20 shadow-2xl shadow-navy/50 mb-10 bg-white">
@@ -90,7 +90,7 @@ export default function LocationHero() {
             <div>
               <p className="text-xs text-gray-400 uppercase tracking-wide mb-1">Visits</p>
               <p className="text-sm text-white">
-                Walk in when we&rsquo;re staffed ·{' '}
+                Walk-ins welcome ·{' '}
                 <Link href="/appointment" data-track="store_hero_book" className="text-gold underline">
                   Book a visit
                 </Link>

@@ -533,7 +533,7 @@ test.describe('every email the site sends', () => {
     const guide = renderUserSleepGuideEmail(SAMPLE_SLEEP_GUIDE_TO);
     expect(guide.subject).toBe('The Busby Sleep Guide.');
     expect(htmlLinks(guide.html).filter(toSite)).toEqual([`https://mybusby.com/appointment?${TAGS}sleep_guide`]);
-    expect(guide.text).toContain(`at our Elmhurst showroom: https://mybusby.com/locations/elmhurst?${TAGS}sleep_guide\n`);
+    expect(guide.text).toContain(`just text to enter: https://mybusby.com/locations/elmhurst?${TAGS}sleep_guide\n`);
     // In the HTML the "&" between tags is written the way HTML requires.
     expect(guide.html).toContain(`href="https://mybusby.com/appointment?utm_source=busby&amp;utm_medium=email&amp;utm_campaign=sleep_guide"`);
     expect(guide.headers['List-Unsubscribe']).toMatch(/^<mailto:/);

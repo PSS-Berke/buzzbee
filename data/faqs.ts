@@ -21,12 +21,12 @@ export const faqs: FAQ[] = [
   },
   {
     question: "Where can I try a Busby mattress near Chicago?",
-    answer: `At our showroom in the western suburbs: ${formatAddress(elmhurstStore.address)}, with free parking on site. Prices there are the same as online.`,
+    answer: `At our showroom in the western suburbs: ${formatAddress(elmhurstStore.address)}, with free parking on site. It is open 24/7, just text to enter, and staffed Mon–Thu, 10 AM–2 PM. Prices there are the same as online.`,
     link: { text: "See the showroom", href: "/locations/elmhurst" },
   },
   {
     question: "How do I book a showroom visit?",
-    answer: `Pick a time online, at least a day ahead, and a Sleep Guide will meet you at the door. The fitting is free and there is no obligation to buy. You can also call us at ${elmhurstStore.phone}.`,
+    answer: `You can stop by without booking: the showroom is open 24/7, just text to enter. To have a Sleep Guide meet you at the door, pick a time online for any day, 9 AM–7 PM, at least a day ahead. The fitting is free and there is no obligation to buy. You can also call us at ${elmhurstStore.phone}.`,
     link: { text: "Book a free fitting", href: "/appointment" },
   },
   {

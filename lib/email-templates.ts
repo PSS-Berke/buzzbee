@@ -276,7 +276,7 @@ export function renderUserSleepGuideEmail(toEmail: string): {
           <!-- Closing -->
           <tr>
             <td class="px" style="padding:0 40px;font-family:Georgia,'Times New Roman',serif;font-style:italic;font-size:18px;line-height:1.6;color:#203552;">
-              That's the guide. If you want to talk through any of it, hit reply — we read every message. And if you want to feel the difference, come and lie on them at our Elmhurst showroom. Pick a time and a Sleep Guide will meet you at the door.
+              That's the guide. If you want to talk through any of it, hit reply — we read every message. And if you want to feel the difference, the Elmhurst showroom is open 24/7 — just text to enter.
             </td>
           </tr>
 
@@ -362,7 +362,7 @@ export function renderUserSleepGuideEmail(toEmail: string): {
     'In-bed readers — Edge support matters more than for anyone else.',
     '',
     "That's the guide. Reply to this email if you want to talk through any of it.",
-    `And if you want to feel the difference, come and lie on them at our Elmhurst showroom: ${showroomUrl}`,
+    `And if you want to feel the difference, the Elmhurst showroom is open 24/7 — just text to enter: ${showroomUrl}`,
     '',
     '— The Busby team',
     '',
