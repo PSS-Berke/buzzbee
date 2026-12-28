@@ -35,13 +35,14 @@ export default function LocationFAQ() {
                 </button>
               </h3>
               {/* Closed answers stay in the page, so search engines and AI
-                  assistants can read them. `hidden` keeps them off screen. */}
+                  assistants can read them. They are hidden by style, not by the
+                  `hidden` attribute: page readers that turn HTML into plain text
+                  throw `hidden` elements away. */}
               <div
                 id={`showroom-faq-panel-${i}`}
                 role="region"
                 aria-labelledby={`showroom-faq-button-${i}`}
-                hidden={open !== i}
-                className="px-5 pb-5 text-gray-600 leading-relaxed"
+                className={open === i ? 'px-5 pb-5 text-gray-600 leading-relaxed' : 'hidden'}
               >
                 {f.a}
               </div>

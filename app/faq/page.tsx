@@ -51,8 +51,9 @@ function FAQItem({
         id={panelId}
         role="region"
         aria-labelledby={buttonId}
-        hidden={!isOpen}
-        className="pb-5"
+        // Hidden by style, not by the `hidden` attribute: page readers that turn
+        // HTML into plain text for AI assistants throw `hidden` elements away.
+        className={isOpen ? "pb-5" : "hidden"}
       >
         <p className="text-gray-600 leading-relaxed px-1">{faq.answer}</p>
         {faq.link && (
