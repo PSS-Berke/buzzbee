@@ -4,7 +4,7 @@ import { Users, Factory, Award, Heart } from 'lucide-react';
 
 const stats = [
   { icon: Users, value: '25+', label: 'Years Experience' },
-  { icon: Factory, value: '1', label: 'American Factory' },
+  { icon: Factory, value: 'WI', label: 'Made in Wisconsin' },
   { icon: Award, value: '10', label: 'Year Warranty' },
   { icon: Heart, value: '100', label: 'Night Home Trial' },
 ];
@@ -66,9 +66,9 @@ export default function OurStoryTeaser() {
             </p>
 
             <p className="text-gray-600 mb-8">
-              Too many middlemen. Too much markup. Too little transparency. So we built
-              our own factory right here in the USA and went back to the fundamentals —
-              the 6 essential components every mattress needs.
+              Too many middlemen. Too much markup. Too little transparency. So we went
+              back to the fundamentals: the 6 essential components every mattress needs,
+              built right here in the USA.
             </p>
 
             <blockquote className="border-l-4 border-gold pl-6 mb-8">

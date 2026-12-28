@@ -8,7 +8,7 @@ export interface ShowroomFaq {
 export const showroomFaqs: ShowroomFaq[] = [
   {
     q: 'Wait — is the store really open 24/7?',
-    a: 'Yes. Text to enter any time, day or night. We’re staffed Monday through Thursday, 10 AM–2 PM; the rest of the time the showroom is yours to try in peace, on your own schedule.',
+    a: 'Yes. Text to enter any time, day or night. We’re staffed Monday through Thursday, 10 AM–2 PM; the rest of the time the showroom is yours to try in peace, on your own schedule. You can also book a Sleep Guide any day, 9 AM–7 PM.',
   },
   {
     q: 'How do I get help if I have questions?',
@@ -16,7 +16,7 @@ export const showroomFaqs: ShowroomFaq[] = [
   },
   {
     q: 'How do I actually buy a mattress at the showroom?',
-    a: 'You can order from the kiosk, from your phone in store, or from home after you visit — same prices, same 100-night home trial, same warranty. Nothing is sold off the showroom floor; each bed is built to order in our USA factory.',
+    a: 'You can order from the kiosk, from your phone in store, or from home after you visit — same prices, same 100-night home trial, same warranty. Nothing is sold off the showroom floor; each bed is built to order in Wisconsin.',
   },
   {
     q: 'Are prices the same as online?',

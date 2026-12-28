@@ -44,22 +44,12 @@ const localBusinessSchema = {
     latitude: elmhurstStore.geo.lat,
     longitude: elmhurstStore.geo.lng,
   },
-  openingHoursSpecification: [
-    {
-      '@type': 'OpeningHoursSpecification',
-      dayOfWeek: [
-        'Monday',
-        'Tuesday',
-        'Wednesday',
-        'Thursday',
-        'Friday',
-        'Saturday',
-        'Sunday',
-      ],
-      opens: '00:00',
-      closes: '23:59',
-    },
-  ],
+  openingHoursSpecification: elmhurstStore.openingHours?.map(({ day, opens, closes }) => ({
+    '@type': 'OpeningHoursSpecification',
+    dayOfWeek: day,
+    opens,
+    closes,
+  })),
   areaServed: ['Elmhurst', 'Oak Brook', 'Hinsdale', 'Chicago', 'DuPage County'],
   priceRange: '$$$',
   description:

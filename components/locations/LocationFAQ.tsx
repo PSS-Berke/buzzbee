@@ -34,16 +34,17 @@ export default function LocationFAQ() {
                   />
                 </button>
               </h3>
-              {open === i && (
-                <div
-                  id={`showroom-faq-panel-${i}`}
-                  role="region"
-                  aria-labelledby={`showroom-faq-button-${i}`}
-                  className="px-5 pb-5 text-gray-600 leading-relaxed"
-                >
-                  {f.a}
-                </div>
-              )}
+              {/* Closed answers stay in the page, so search engines and AI
+                  assistants can read them. `hidden` keeps them off screen. */}
+              <div
+                id={`showroom-faq-panel-${i}`}
+                role="region"
+                aria-labelledby={`showroom-faq-button-${i}`}
+                hidden={open !== i}
+                className="px-5 pb-5 text-gray-600 leading-relaxed"
+              >
+                {f.a}
+              </div>
             </div>
           ))}
         </div>

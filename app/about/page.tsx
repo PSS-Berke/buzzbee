@@ -24,7 +24,7 @@ export const metadata = {
 
 const stats = [
   { icon: Users, value: '25+', label: 'Years Experience' },
-  { icon: Factory, value: '1', label: 'American Factory' },
+  { icon: Factory, value: 'WI', label: 'Made in Wisconsin' },
   { icon: Shield, value: '10', label: 'Year Warranty' },
   { icon: Moon, value: '100', label: 'Night Home Trial' },
 ];
@@ -58,7 +58,7 @@ const promises = [
   {
     icon: Flag,
     title: 'Made in USA',
-    description: 'Built by American workers. Every mattress is handcrafted in our own factory.',
+    description: 'Built by American workers. Our mattresses are handcrafted in Wisconsin.',
   },
 ];
 

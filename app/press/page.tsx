@@ -148,7 +148,7 @@ const sampleQuestions = [
 
 const quickFacts = [
   { value: '25+', label: 'Years in the Industry' },
-  { value: 'Chicago', label: 'Headquarters & Factory' },
+  { value: 'Chicago', label: 'Headquarters' },
   { value: '100', label: 'Night Home Trial' },
   { value: 'Abt.', label: 'National Retail Partner' },
   { value: '2', label: 'Brands: Sleep6 & Busby' },
