@@ -3,10 +3,13 @@ import { CalendarCheck, CheckCircle, MapPin, Phone, ArrowRight } from 'lucide-re
 import { elmhurstStore, formatAddress } from '@/data/store';
 import ReserveForm from '@/components/locations/ReserveForm';
 import BookingPageView from '@/components/booking/BookingPageView';
+import PrivateVisitLanding from '@/components/booking/PrivateVisitLanding';
+import { sale, seniorDiscount } from '@/data/sale';
 
 // Senior Booking: landing page for the senior discount ads. Bookings made here
 // are saved with source `senior-booking` and tagged on /appointment/confirmed,
 // so they count separately from every other booking.
+// Once the discount is off, old links here get the plain private-visit page.
 
 const perks = [
   {
@@ -28,6 +31,8 @@ const perks = [
 ];
 
 export default function SeniorBookingPage() {
+  if (!seniorDiscount.active) return <PrivateVisitLanding offer="senior" />;
+
   return (
     <div className="min-h-screen bg-[#faf8f5]">
       <BookingPageView offer="senior" />
@@ -48,8 +53,9 @@ export default function SeniorBookingPage() {
               <span className="block text-3xl md:text-5xl mt-3">applied to your order.</span>
             </h1>
             <p className="text-lg md:text-xl text-gray-300 max-w-xl leading-relaxed mt-6">
-              Book your visit on this page and an extra $300 off any showroom bed is saved to your
-              booking. It comes on top of 30% off every showroom bed through December 31.
+              {sale.active
+                ? 'Book your visit on this page and an extra $300 off any showroom bed is saved to your booking. It comes on top of 30% off every showroom bed through December 31.'
+                : 'Book your visit on this page and $300 off any showroom bed is saved to your booking.'}
             </p>
             <div className="mt-8">
               <a
@@ -62,6 +68,7 @@ export default function SeniorBookingPage() {
               </a>
               <p className="text-sm text-gray-400 mt-3">
                 For guests 65 and older. Takes about a minute.
+                {!sale.active && ' Applies to showroom beds. Studio Go is not included.'}
               </p>
             </div>
           </div>
@@ -91,7 +98,8 @@ export default function SeniorBookingPage() {
         </div>
       </section>
 
-      {/* How the savings stack */}
+      {/* How the savings stack, while there is a sale to stack on */}
+      {sale.active && (
       <section className="pt-16 pb-4">
         <div className="max-w-4xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="bg-white rounded-3xl border-2 border-gold/20 shadow-sm p-6 md:p-8">
@@ -117,6 +125,7 @@ export default function SeniorBookingPage() {
           </div>
         </div>
       </section>
+      )}
 
       {/* Booking form + where */}
       <section className="py-16 md:py-20">

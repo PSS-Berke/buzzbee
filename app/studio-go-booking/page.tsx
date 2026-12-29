@@ -1,6 +1,7 @@
 import Link from 'next/link';
 import { ArrowRight, Star } from 'lucide-react';
 import BookingLanding from '@/components/booking/BookingLanding';
+import { sale } from '@/data/sale';
 
 // Studio Go Booking: landing page for Google Ads "BUS | Search | Studio Go".
 // Bookings made here are saved with source `studio-go-booking` and tagged on
@@ -49,7 +50,9 @@ export default function StudioGoBookingPage() {
         },
         {
           title: 'Compare it properly',
-          body: 'See how Studio Go stacks up against our showroom beds, which are 30% off through December 31.',
+          body: sale.active
+            ? 'See how Studio Go stacks up against our showroom beds, which are 30% off through December 31.'
+            : 'See how Studio Go stacks up against our showroom beds.',
         },
         {
           title: 'The showroom to yourself',
@@ -60,7 +63,11 @@ export default function StudioGoBookingPage() {
           body: 'If Studio Go is the one, your Sleep Guide can order it for you. Pickup in 72 hours or free delivery in 96.',
         },
       ]}
-      finePrint="Studio Go is always $599 and is not part of the showroom sale."
+      finePrint={
+        sale.active
+          ? 'Studio Go is always $599 and is not part of the showroom sale.'
+          : 'Studio Go is always $599.'
+      }
     />
   );
 }
