@@ -6,7 +6,7 @@ const title = seniorDiscount.active
   ? 'Senior Discount: $300 Off Your Bed | Busby Elmhurst'
   : 'Book a Private Showroom Visit | Busby Elmhurst';
 const description = seniorDiscount.active
-  ? `Book a private visit to the Busby showroom in Elmhurst. Guests 65 and older get an extra $300 off any showroom bed${sale.active ? ', on top of 30% off through December 31' : ''}.`
+  ? `Book a private visit to the Busby showroom in Elmhurst. Guests 65 and older get ${sale.active ? 'an extra $300 off any showroom bed, on top of 30% off through December 31' : '$300 off any showroom bed'}.`
   : 'Book a free private visit to the Busby mattress showroom in Elmhurst. One visit at a time, with free parking right outside.';
 
 export const metadata: Metadata = {

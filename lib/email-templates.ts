@@ -647,7 +647,7 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
                     <div style="font-family:Georgia,'Times New Roman',serif;color:#F3A51D;font-size:11px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;">Senior discount</div>
                     <div style="margin-top:6px;font-family:Georgia,'Times New Roman',serif;color:#ffffff;font-size:26px;line-height:1.2;">$300 off is on your booking.</div>
                     <div style="margin-top:8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#d6dbe3;font-size:14px;line-height:1.5;">
-                      An extra $300 off any showroom bed for guests 65 and older${mattressSale.active ? ', on top of 30% off showroom beds through December 31' : ''}. Your Sleep Guide takes it off your order at the visit.
+                      ${mattressSale.active ? 'An extra $300 off any showroom bed for guests 65 and older, on top of 30% off showroom beds through December 31.' : '$300 off any showroom bed for guests 65 and older.'} Your Sleep Guide takes it off your order at the visit.
                     </div>
                   </td>
                 </tr>
@@ -891,10 +891,12 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
       ? [
           '',
           'SENIOR DISCOUNT',
-          '$300 off is on your booking: an extra $300 off any showroom bed for guests',
-          mattressSale.active
-            ? '65 and older, on top of 30% off showroom beds through December 31.'
-            : '65 and older.',
+          ...(mattressSale.active
+            ? [
+                '$300 off is on your booking: an extra $300 off any showroom bed for guests',
+                '65 and older, on top of 30% off showroom beds through December 31.',
+              ]
+            : ['$300 off any showroom bed is on your booking, for guests 65 and older.']),
           'Your Sleep Guide takes it off your order at the visit.',
         ]
       : []),
@@ -1398,7 +1400,7 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
   const joinUrl = joinUrlFor(payload);
   const videoPrefix = joinUrl ? 'VIDEO CALL — link sent — ' : 'VIDEO CALL — send join link — ';
 
-  // Senior Booking: the store has to take the extra $300 off at the visit, so
+  // Senior Booking: the store has to take the $300 off at the visit, so
   // say so where nobody can miss it.
   const senior = seniorDiscount.active && isSeniorSource(payload.source);
 
@@ -1427,7 +1429,7 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
           ? '<strong>Video call — the customer has the join link</strong>'
           : '<strong>Video call — send the join link</strong>'
         : senior
-          ? '<strong>Senior Booking: extra $300 off any showroom bed (65 and older)</strong>'
+          ? '<strong>Senior Booking: $300 off any showroom bed (65 and older)</strong>'
           : pageName
             ? `In-person fitting (${pageName} page)`
             : 'In-person fitting',
@@ -1520,7 +1522,7 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
         ? 'NEW VIDEO CALL — the customer has the join link'
         : 'NEW VIDEO CALL — someone must send the join link'
       : senior
-        ? 'NEW SENIOR BOOKING — extra $300 off any showroom bed (65 and older)'
+        ? 'NEW SENIOR BOOKING — $300 off any showroom bed (65 and older)'
         : 'New showroom booking',
     '',
     `Type:       ${

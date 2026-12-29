@@ -23,18 +23,18 @@ export const sale: Sale = {
 };
 
 /**
- * The extra $300 off a showroom bed for guests 65 and older (/senior-booking,
- * its confirmation page and its emails). Printed as ending December 31, 2026.
- * True keeps it going without a sale, with no end date on it.
+ * $300 off a showroom bed for guests 65 and older (/senior-booking, its
+ * confirmation page and its emails). It runs with or without a sale, and has
+ * no end date.
  */
-export const seniorDiscount: { active: boolean } = { active: false };
+export const seniorDiscount: { active: boolean } = { active: true };
 
 /**
- * The extra 10% off showroom beds on Wednesdays and Saturdays (/sale-booking).
- * It was an extra on the sale price. True keeps it going without a sale, off
- * the regular price.
+ * 10% off showroom beds on Wednesdays and Saturdays (/sale-booking). It comes
+ * off the sale price during a sale and off the regular price otherwise, and
+ * has no end date.
  */
-export const midweekExtra: { active: boolean } = { active: false };
+export const midweekExtra: { active: boolean } = { active: true };
 
 /** Sale price for a regular price, rounded to the nearest whole dollar. */
 export function applySaleDiscount(regular: number): number {

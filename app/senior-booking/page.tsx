@@ -53,9 +53,9 @@ export default function SeniorBookingPage() {
               <span className="block text-3xl md:text-5xl mt-3">applied to your order.</span>
             </h1>
             <p className="text-lg md:text-xl text-gray-300 max-w-xl leading-relaxed mt-6">
-              Book your visit on this page and an extra $300 off any showroom bed is saved to your
-              booking.
-              {sale.active && ' It comes on top of 30% off every showroom bed through December 31.'}
+              {sale.active
+                ? 'Book your visit on this page and an extra $300 off any showroom bed is saved to your booking. It comes on top of 30% off every showroom bed through December 31.'
+                : 'Book your visit on this page and $300 off any showroom bed is saved to your booking.'}
             </p>
             <div className="mt-8">
               <a

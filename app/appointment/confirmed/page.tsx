@@ -133,9 +133,10 @@ export default async function AppointmentConfirmedPage({
               <span className="text-gold">$300 off</span> is on your booking.
             </p>
             <p className="mt-3 text-gray-300 leading-relaxed max-w-lg mx-auto">
-              An extra $300 off any showroom bed for guests 65 and
-              older{sale.active && ', on top of 30% off showroom beds through December 31'}. Your Sleep
-              Guide takes it off your order at the visit.
+              {sale.active
+                ? 'An extra $300 off any showroom bed for guests 65 and older, on top of 30% off showroom beds through December 31.'
+                : '$300 off any showroom bed for guests 65 and older.'}{' '}
+              Your Sleep Guide takes it off your order at the visit.
             </p>
           </div>
         )}

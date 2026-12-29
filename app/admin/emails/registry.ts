@@ -91,7 +91,7 @@ export const EMAIL_TEMPLATES: Record<string, EmailTemplateMeta> = {
   'admin-reservation-senior': {
     title: 'Internal — Senior Booking notification',
     description:
-      'The team notification for a booking from /senior-booking. Subject and Type say to take the extra $300 off while that discount is on (data/sale.ts).',
+      'The team notification for a booking from /senior-booking. Subject and Type say to take the $300 off while that discount is on (data/sale.ts).',
     recipient: 'RESERVATIONS_INBOX_EMAIL (team)',
     trigger: 'POST /api/reserve (source senior-booking)',
     render: () => renderAdminReservationEmail(SAMPLE_SENIOR_RESERVATION),
