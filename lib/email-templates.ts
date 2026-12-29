@@ -1,4 +1,5 @@
 import { env } from './env';
+import { sale as mattressSale, seniorDiscount } from '@/data/sale';
 import { elmhurstStore, formatAddress } from '@/data/store';
 import { formatSlot } from './slots';
 import { BOOKING_OFFERS, isSeniorSource, isVirtualSource, offerFromSource } from './consult';
@@ -591,7 +592,7 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
   const outlookUrl = calEvent ? outlookCalendarUrl(calEvent) : null;
 
   const noun = virtual ? 'call' : 'visit';
-  const senior = isSeniorSource(payload.source);
+  const senior = seniorDiscount.active && isSeniorSource(payload.source);
   const preheader = date
     ? `You're booked for ${date.full}${slotPretty ? ` at ${slotPretty}` : ''} — here are the details.`
     : `Your ${noun} is booked — here are the details.`;
@@ -617,7 +618,7 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
     : '';
 
   // Booked from /sale-booking: say the sale price is waiting at the visit.
-  const sale = offerFromSource(payload.source) === 'sale';
+  const sale = mattressSale.active && offerFromSource(payload.source) === 'sale';
   const saleCard = `
           <tr>
             <td class="px" style="padding:24px 40px 0 40px;">
@@ -646,7 +647,7 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
                     <div style="font-family:Georgia,'Times New Roman',serif;color:#F3A51D;font-size:11px;font-weight:700;letter-spacing:0.18em;text-transform:uppercase;">Senior discount</div>
                     <div style="margin-top:6px;font-family:Georgia,'Times New Roman',serif;color:#ffffff;font-size:26px;line-height:1.2;">$300 off is on your booking.</div>
                     <div style="margin-top:8px;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif;color:#d6dbe3;font-size:14px;line-height:1.5;">
-                      An extra $300 off any showroom bed for guests 65 and older, on top of 30% off showroom beds through December 31. Your Sleep Guide takes it off your order at the visit.
+                      An extra $300 off any showroom bed for guests 65 and older${mattressSale.active ? ', on top of 30% off showroom beds through December 31' : ''}. Your Sleep Guide takes it off your order at the visit.
                     </div>
                   </td>
                 </tr>
@@ -891,7 +892,9 @@ export function renderUserReservationEmail(payload: ReservationPayload): {
           '',
           'SENIOR DISCOUNT',
           '$300 off is on your booking: an extra $300 off any showroom bed for guests',
-          '65 and older, on top of 30% off showroom beds through December 31.',
+          mattressSale.active
+            ? '65 and older, on top of 30% off showroom beds through December 31.'
+            : '65 and older.',
           'Your Sleep Guide takes it off your order at the visit.',
         ]
       : []),
@@ -1397,12 +1400,12 @@ export function renderAdminReservationEmail(payload: ReservationPayload): {
 
   // Senior Booking: the store has to take the extra $300 off at the visit, so
   // say so where nobody can miss it.
-  const senior = isSeniorSource(payload.source);
+  const senior = seniorDiscount.active && isSeniorSource(payload.source);
 
   // Booked on one of the other booking landing pages (Sale, Elmhurst, Studio
   // Go, Sleep Tips): name the page so the team knows which ad it came from.
   const offer = offerFromSource(payload.source);
-  const pageName = offer && offer !== 'senior' ? BOOKING_OFFERS[offer].name : null;
+  const pageName = offer && !senior ? BOOKING_OFFERS[offer].name : null;
 
   const subject = `${
     virtual

@@ -1,19 +1,25 @@
 import type { Metadata } from 'next';
 import { SITE_URL, DEFAULT_OG_IMAGE } from '@/lib/site';
+import { sale, seniorDiscount } from '@/data/sale';
+
+const title = seniorDiscount.active
+  ? 'Senior Discount: $300 Off Your Bed | Busby Elmhurst'
+  : 'Book a Private Showroom Visit | Busby Elmhurst';
+const description = seniorDiscount.active
+  ? `Book a private visit to the Busby showroom in Elmhurst. Guests 65 and older get an extra $300 off any showroom bed${sale.active ? ', on top of 30% off through December 31' : ''}.`
+  : 'Book a free private visit to the Busby mattress showroom in Elmhurst. One visit at a time, with free parking right outside.';
 
 export const metadata: Metadata = {
-  title: 'Senior Discount: $300 Off Your Bed | Busby Elmhurst',
-  description:
-    'Book a private visit to the Busby showroom in Elmhurst. Guests 65 and older get an extra $300 off any showroom bed, on top of 30% off through December 31.',
+  title,
+  description,
   alternates: { canonical: `${SITE_URL}/senior-booking` },
   // Link cards in Instagram DMs and Facebook read these. Without them the page
   // shares as the home page.
   openGraph: {
     type: 'website',
     siteName: 'Busby',
-    title: 'Senior Discount: $300 Off Your Bed | Busby Elmhurst',
-    description:
-      'Book a private visit to the Busby showroom in Elmhurst. Guests 65 and older get an extra $300 off any showroom bed, on top of 30% off through December 31.',
+    title,
+    description,
     url: `${SITE_URL}/senior-booking`,
     images: [DEFAULT_OG_IMAGE],
   },

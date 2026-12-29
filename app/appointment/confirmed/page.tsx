@@ -15,6 +15,7 @@ import { parseMode, parseOffer } from '@/lib/consult';
 import { BOOKING_EVENT_ID_RE } from '@/lib/tracking-config';
 import { Video } from 'lucide-react';
 import BookingConfirmedTracker from '@/components/booking/BookingConfirmedTracker';
+import { sale, seniorDiscount } from '@/data/sale';
 
 export const metadata: Metadata = {
   title: 'Your consultation is booked | Busby Elmhurst Showroom',
@@ -123,7 +124,7 @@ export default async function AppointmentConfirmedPage({
           </p>
         </div>
 
-        {offer === 'senior' && (
+        {seniorDiscount.active && offer === 'senior' && (
           <div className="rounded-3xl bg-navy text-white p-8 mb-8 text-center">
             <p className="text-sm font-semibold uppercase tracking-[0.18em] text-gold">
               Senior discount
@@ -132,14 +133,14 @@ export default async function AppointmentConfirmedPage({
               <span className="text-gold">$300 off</span> is on your booking.
             </p>
             <p className="mt-3 text-gray-300 leading-relaxed max-w-lg mx-auto">
-              An extra $300 off any showroom bed for guests 65 and older, on top of 30% off
-              showroom beds through December 31. Your Sleep Guide takes it off your order at the
-              visit.
+              An extra $300 off any showroom bed for guests 65 and
+              older{sale.active && ', on top of 30% off showroom beds through December 31'}. Your Sleep
+              Guide takes it off your order at the visit.
             </p>
           </div>
         )}
 
-        {offer === 'sale' && (
+        {sale.active && offer === 'sale' && (
           <div className="rounded-3xl bg-navy text-white p-8 mb-8 text-center">
             <p className="text-sm font-semibold uppercase tracking-[0.18em] text-gold">
               Year-end sale
@@ -163,8 +164,8 @@ export default async function AppointmentConfirmedPage({
               Ask your Sleep Guide about Studio Go at your visit.
             </p>
             <p className="mt-3 text-gray-300 leading-relaxed max-w-lg mx-auto">
-              They can order it for you, or help you compare it with our showroom beds, which
-              are 30% off through December 31.
+              They can order it for you, or help you compare it with our showroom
+              beds{sale.active ? ', which are 30% off through December 31' : ''}.
             </p>
           </div>
         )}

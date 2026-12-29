@@ -3,6 +3,7 @@
 import { FormEvent, useEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { Check, Store, Video } from 'lucide-react';
 import { useHeldComparison } from '@/app/compare/heldComparison';
+import { sale, seniorDiscount } from '@/data/sale';
 import { bookingDateError, earliestBookingDate, formatSlot, latestBookingDate } from '@/lib/slots';
 import { openSlotsForDate } from '@/lib/availability';
 import { useBookingFunnel } from '@/hooks/useBookingFunnel';
@@ -83,8 +84,8 @@ type Status = 'idle' | 'submitting' | 'error';
 
 // Button text on the booking landing pages.
 const OFFER_SUBMIT_LABEL: Record<BookingOffer, string> = {
-  senior: 'Book my visit with $300 off',
-  sale: 'Book my sale visit',
+  senior: seniorDiscount.active ? 'Book my visit with $300 off' : 'Book my private visit',
+  sale: sale.active ? 'Book my sale visit' : 'Book my private visit',
   local: 'Book my private visit',
   'studio-go': 'Book my visit',
   'sleep-tips': 'Book my free visit',
